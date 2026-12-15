@@ -1,0 +1,122 @@
+*{box-sizing:border-box}
+:root{--acid:#ebff47;--big:Impact,'Arial Narrow','Arial Black',sans-serif;--edge:max(4vw,env(safe-area-inset-left),20px);font-family:Arial,'Microsoft YaHei',sans-serif;color:#fff;background:#111426}
+body{margin:0;min-height:100vh;min-height:100dvh;overflow:hidden;user-select:none;touch-action:none;-webkit-user-select:none}
+canvas#scene,.vignette{position:fixed;inset:0;width:100%;height:100%;pointer-events:none}
+.vignette{background:linear-gradient(180deg,#15122a33,transparent 18%,transparent 65%,#06092185),radial-gradient(ellipse at center,transparent 55%,#0c0a233d)}
+[data-mode=menu] .vignette{background:linear-gradient(90deg,#090c22c7 0%,#15132970 26%,transparent 59%),linear-gradient(180deg,#21152c52,transparent 19%,transparent 60%,#070b22bc)}
+button{font:inherit;font-weight:700;color:inherit;background:none;cursor:pointer;border:0;touch-action:none;-webkit-tap-highlight-color:transparent}
+button:focus-visible{outline:3px solid white;outline-offset:4px}
+button:hover{filter:brightness(1.13)}
+button:active{transform:scale(.97)}
+.top,.brand,nav,nav button,.eyebrow,.buttons,#guide,#guide span,.ghost,.race-head,#touch>div,#watch,.route,.dial>div{display:flex;align-items:center}
+.top{position:absolute;top:max(4.5vh,env(safe-area-inset-top),14px);left:var(--edge);right:var(--edge);justify-content:space-between;z-index:3}
+.brand{gap:11px;font:italic 900 14px Arial,sans-serif;letter-spacing:1.4px;text-shadow:0 2px 5px #23152c66}
+.brand svg{color:var(--acid);width:50px}
+nav{margin-left:auto;gap:8px}
+nav button,#watch button{font-size:14px;justify-content:center;background:#08122278;border-radius:50%;width:43px;height:43px;backdrop-filter:blur(12px)}
+nav button:hover,#watch button:hover{background:#202633c4}
+nav svg,.ghost svg{width:21px;fill:none;stroke:currentColor;stroke-width:1.8;stroke-linejoin:round;stroke-linecap:round}
+#loading,#count,#notice{position:absolute;top:50%;left:50%;transform:translate(-50%,-50%);text-align:center;pointer-events:none}
+#loading strong{font:italic 46px var(--big);color:var(--acid)}
+#loading p{font-size:15px;line-height:1.8}
+#hero{position:absolute;left:6.6vw;top:48%;transform:translateY(-50%);font-size:clamp(70px,min(11.7vw,17.4vh),245px)}
+.eyebrow{gap:14px;font:bold 14px/1.25 Arial,sans-serif;letter-spacing:2px}
+.eyebrow span:first-child{background:var(--acid);padding:4px 10px;color:#101328;font:bold italic 16px Arial;transform:skew(-12deg)}
+.divider{width:45px;height:1px;background:#ffffff91}
+h1,h2,p{margin:0}
+h1{font:1em/.86 var(--big);letter-spacing:-.032em;transform:skewX(-11deg);margin:.2em 0 .13em;filter:drop-shadow(0 6px 5px #31112026)}
+h1 span{display:block}
+h1 span+span{color:var(--acid);font-size:1.16em;line-height:.89}
+h2{font:italic 1000 clamp(26px,3.2vw,55px)/1.2 'Microsoft YaHei',sans-serif;letter-spacing:.24em}
+.buttons{margin-top:clamp(24px,5.7vh,70px);gap:10px}
+.primary,.secondary,.ghost{font-size:clamp(15px,1.22vw,21px);height:clamp(52px,7.4vh,76px);padding:0 clamp(22px,2.6vw,54px);clip-path:polygon(10px 0,100% 0,calc(100% - 10px) 100%,0 100%)}
+.primary{background:var(--acid);color:#0d1322;font-weight:900;letter-spacing:.07em}
+.primary:hover{background:white}
+.primary span{font:900 14px Arial;margin-left:18px;letter-spacing:-3px}
+.secondary,.ghost{background:#0c152bc4}
+.secondary:hover,.ghost:hover{background:#273344}
+.ghost{font-size:15px;gap:7px;padding:0 22px}
+.ghost svg{width:17px}
+#record{font-size:13px;margin-top:14px;letter-spacing:1px;font-weight:600;position:absolute;color:#fff8e8}
+#guide,#spec{position:absolute;bottom:max(5vh,env(safe-area-inset-bottom),15px)}
+#guide{left:var(--edge);gap:22px;font-size:13px;color:#fffdfa}
+#guide span{gap:5px}
+kbd{padding:4px 6px;border:1px solid #ffffff7a;border-radius:4px;background:#141b2f44;font:bold 12px Arial}
+#guide em{font-style:normal;color:var(--acid)}
+#spec{right:var(--edge);font:italic 800 23px Arial;letter-spacing:2px;text-align:right}
+#spec i{display:inline-block;width:5px;height:15px;transform:skew(-16deg);background:#ff633c;box-shadow:-8px 0 #ff633c;margin-right:10px}
+#spec span{color:var(--acid)}
+#spec p{font:700 11px Arial;letter-spacing:3px;margin-top:5px}
+.race-head{position:absolute;left:var(--edge);top:4vh;gap:25px;line-height:1;text-shadow:0 2px 6px #10122588}
+.race-head b,.dial b#speed{font:italic clamp(48px,5.6vw,94px)/1 var(--big)}
+.race-head em{font:bold italic 20px Arial}
+.time{display:grid;gap:5px;font-size:19px;letter-spacing:1px;font-variant-numeric:tabular-nums}
+.time span{font-size:13px;font-weight:700;letter-spacing:.15em}
+.route{position:absolute;width:30%;left:35%;top:7vh;height:4px;background:#17203066;transform:skew(-14deg)}
+.route span{position:absolute;left:0;right:0;height:100%;background:var(--acid);transform-origin:left}
+.route i{position:absolute;right:0;width:14px;height:14px;background:repeating-conic-gradient(#fff 0 25%,#101020 0 50%) 0 0/7px 7px}
+#map,.dial{position:absolute;bottom:6vh;filter:drop-shadow(0 2px 4px #15091688)}
+#map{left:var(--edge);width:clamp(95px,11vw,195px)}
+.dial{right:var(--edge);transform:skew(-6deg)}
+.dial>div{gap:12px}
+.dial i{font:900 italic 22px Arial;color:#16212e;background:#fff;padding:3px 9px}
+.dial small,.dial p{font:900 italic 12px Arial;letter-spacing:1px}
+.dial .meter{height:10px;background:#0005;margin:8px 0}
+#fuel{background:var(--acid);width:100%;height:100%;transform-origin:left}
+#percent{float:right}
+#notice{top:23%;font:italic 900 clamp(17px,2.3vw,31px) Arial,sans-serif;color:var(--acid);text-shadow:0 2px 8px #0007;white-space:nowrap}
+#count{font:italic clamp(85px,13vw,200px) var(--big);text-shadow:0 4px 26px #0007;color:var(--acid)}
+#watch{left:50%;bottom:5vh;transform:translateX(-50%);position:absolute;gap:14px;font-size:15px;font-weight:800;white-space:nowrap;text-shadow:0 2px 5px #101224}
+#watch button{border-radius:30px;width:auto;padding:0 20px}
+#touch{position:absolute;bottom:max(env(safe-area-inset-bottom),4vh);left:3%;width:94%;display:none;justify-content:space-between}
+#touch>div{gap:9px}
+#touch button{background:#08122296;border-radius:50%;width:clamp(50px,9vw,80px);aspect-ratio:1;border:1px solid #fff5}
+#touch [data-control=boost],#touch .pressed{background:var(--acid);color:#121722}
+#touch [data-control=boost].pressed{background:#fff}
+.sheet{position:absolute;inset:0;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:10px;backdrop-filter:blur(9px);background:#090d20a1}
+.sheet .eyebrow{color:var(--acid);font:italic 27px var(--big);letter-spacing:2px}
+.sheet h2{letter-spacing:.12em;margin-bottom:8px}
+.sheet p{margin:2px 0 16px;text-align:center;line-height:1.8}
+.sheet button{width:245px}
+body:not([data-mode=load]) #loading,body:not([data-mode=menu]) :is(#hero,#guide,#spec,.brand),body:not([data-mode=paused]) #stop,body:not([data-mode=end]) #result,body:not(:is([data-mode=run],[data-mode=count])) :is(#pause,#view),body:not(:is([data-mode=run],[data-mode=count],[data-mode=demo])) #hud,body:not(:is([data-mode=demo],[data-mode=replay])) #watch,#sound[aria-pressed=false] .on,#sound[aria-pressed=true] .off,[hidden]{display:none}
+@media(pointer:coarse),(max-width:900px){
+  body:is([data-mode=run],[data-mode=count]) #touch{display:flex}
+  #map,.dial{bottom:calc(8vh + clamp(50px,9vw,80px))}
+  #guide{display:none}
+  #spec{bottom:4vh}
+  .route{width:30%;left:37%}
+}
+@media (max-aspect-ratio: 4/5){
+  #hero{left:8%;top:16%;transform:none;font-size:clamp(62px,10vh,114px)}
+  #hero .buttons{position:fixed;bottom:10vh;left:6%;right:6%;justify-content:center}
+  #record{position:fixed;top:auto;bottom:5vh;left:0;width:100%;text-align:center}
+  #spec,.route{display:none}
+  .race-head{gap:10px;top:5vh}
+  .race-head b{font-size:38px}
+  .race-head em{font-size:13px}
+  .time{font-size:12px}
+  .time span{font-size:10px}
+  #map{width:80px}
+  nav button{width:33px;height:33px}
+  nav svg{width:17px}
+  nav{gap:5px}
+  .eyebrow{font-size:12px}
+  .brand{font-size:11px}
+  .brand svg{width:37px}
+  .dial i{font-size:16px}
+  #touch button{width:14vw;font-size:13px}
+  [data-mode=menu] .vignette{background:linear-gradient(180deg,#0a072976,transparent 55%,#121124a1)}
+}
+@media (max-height:540px) and (orientation:landscape){
+  #hero{font-size:15.6vh;top:52%}
+  .buttons{margin-top:17px}
+  .primary,.secondary,.ghost{height:42px}
+  .race-head b,.dial b#speed{font-size:38px}
+  .route{display:none}
+  #map{width:70px}
+  nav button{width:36px;height:36px}
+  .eyebrow{font-size:11px}
+  #guide{display:none}
+  #record{margin-top:5px;font-size:11px}
+  #notice{top:32%}
+}

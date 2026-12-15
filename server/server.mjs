@@ -1,4 +1,6 @@
 import { createServer } from 'node:http';
+import { GrowthAdvisor } from './growth-advisor.mjs';
+import { createPhoneReview } from './phone-review.mjs';
 import { readFile, mkdir, access } from 'node:fs/promises';
 import { extname, resolve, sep, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -17,6 +19,13 @@ import { PetVideoPipeline } from './pet-video-pipeline.mjs';
 import { ensureProjectLocalModel } from '../lib/local-model-runtime.mjs';
 import { SuperagentService } from '../integrations/dingtalk-superagent/service.mjs';
 import { WorkflowService } from '../integrations/dingtalk-superagent/workflow-service.mjs';
+import { DouyinOpenCli } from './douyin-open-cli.mjs';
+import { DouyinCliConsole } from './douyin-cli-console.mjs';
+import { createOriginalPosts } from './original-posts.mjs';
+import { listCoastCandidates } from './coast-series.mjs';
+import { AutopilotService } from './autopilot-service.mjs';
+import { createOpsAssistant } from '../integrations/dingtalk-superagent/ops-assistant.mjs';
+import { DingTalkStream } from '../integrations/dingtalk-superagent/stream-client.mjs';
 
 const root = resolve(fileURLToPath(new URL('../', import.meta.url)));
 const { version } = JSON.parse(await readFile(join(root, 'package.json'), 'utf8'));
@@ -49,7 +58,21 @@ const douyinTracking = new DouyinTracking(runtimeDir, {
 });
 const operations = new OperationsService(runtimeDir, { workspace: stateStore, automation, dailyProduction, tracking: douyinTracking, jobsStore });
 const superagent = new SuperagentService(runtimeDir);
-const development = new WorkflowService(runtimeDir);
+const douyinOpen = new DouyinOpenCli();
+const douyinConsole = new DouyinCliConsole({ runtimeDir, cli: douyinOpen });
+const originals = createOriginalPosts({ runtimeDir });
+const autopilot = new AutopilotService(runtimeDir,{workspace:stateStore,originals,automation,dailyProduction,douyinOpen});
+const advisor=new GrowthAdvisor(runtimeDir,{autopilot,douyinOpen,tracking:douyinTracking});
+autopilot.advisor=advisor;
+const phoneReview=createPhoneReview({autopilot,workspace:stateStore,advisor});
+const opsAssistant = createOpsAssistant({runtimeDir,autopilot});
+const opsMessage = opsAssistant.createStreamHandler();
+const development = new WorkflowService(runtimeDir, {
+  streamFactory: options => new DingTalkStream({
+    ...options, onMessage: (message,context) => /^运营(?:\s+|[：:]\s*|$)/.test(message.text)
+      ? opsMessage(message) : options.onMessage(message,context),
+  }),
+});
 dailyProduction.petPipeline = new PetVideoPipeline(runtimeDir, { workspace: stateStore, content: operations.content, text: operations.text, media: operations.media });
 const publicFiles = new Set(['index.html', 'app.css', 'app.js', 'state-sync.js', 'video-studio.js', 'workbuddy/connector/lib/workspace-model.mjs', 'workbuddy/connector/lib/video-projects.mjs']);
 for (const file of ['product.css', 'workspace-ui.js', 'content-library.js', 'publish-planner.js', 'data-center.js', 'dashboard.js', 'legacy-pages.js', 'workbuddy/connector/lib/workspace-actions.mjs']) publicFiles.add(file);
@@ -62,6 +85,17 @@ publicFiles.add('shared/publish-target.mjs');
 publicFiles.add('operations.js');
 publicFiles.add('operations-form.js');
 publicFiles.add('superagent-panel.js');
+publicFiles.add('douyin-open-panel.js');
+publicFiles.add('douyin-cli-console.js');
+publicFiles.add('douyin-cli-console.css');
+publicFiles.add('autopilot.js');
+publicFiles.add('autopilot.css');
+publicFiles.add('growth.css');
+publicFiles.add('growth.js');
+for(const file of ['advisor.js','advisor.css','advisor-lab.js','advisor-lab.css','growth-report.js','phone-pair.js','phone-pair.css'])publicFiles.add(file);
+for(const file of ['growth-game.html','growth-game.js','growth-game.css'])publicFiles.add(file);
+for (const file of ['coast.html','coast.js','coast.css','coast-world.js','coast-race.js','coast-car.js','coast-land.js','coast-city.js','coast-sound.js','vendor/three.module.min.js','vendor/three-LICENSE.txt']) publicFiles.add(file);
+for (const file of ['studio.css', 'pulse.css', 'icons.js', 'pulse-model.js', 'editorial.js', 'editorial-model.js', 'post-editor.js', 'post-pack.js']) publicFiles.add(file);
 // Keep browser URLs stable while serving only explicitly allowed source files.
 const publicPaths = new Map([...publicFiles].map(file => [file, resolve(root,
   file.startsWith('workbuddy/') || file.startsWith('shared/') ? file
@@ -100,6 +134,136 @@ const server = createServer(async (req, res) => {
   if (url.pathname.startsWith('/api/')) {
     if (!sameOrigin(req)) { sendJson(res, 403, { ok: false, message: '请求来源不受信任。' }); return; }
     try {
+      if(url.pathname.startsWith('/api/phone-review')){
+        await phoneReview.local(req,res,url);return;
+      }
+      if(url.pathname==='/api/advisor'){
+        if(req.headers['sec-fetch-site']==='cross-site'||url.search){sendJson(res,403,{ok:false,message:'仅限本机工作台。'});return;}
+        if(req.method==='GET'){sendJson(res,200,{ok:true,...await advisor.snapshot()});return;}
+        if(req.method!=='POST'||!/^application\/json(?:\s*;|$)/i.test(req.headers['content-type']||'')){
+          sendJson(res,415,{ok:false,message:'请使用工作台提交操作。'});return;
+        }
+        const input=await bodyJson(req,2*1024*1024+4096);
+        if(!['previewCreator','importCreator','experiment'].includes(input.action)&&Buffer.byteLength(JSON.stringify(input))>4096){
+          sendJson(res,413,{ok:false,message:'请求内容过大。'});return;
+        }
+        const result=await advisor.act(input,req.headers['if-match']);
+        sendJson(res,200,{ok:true,...result});return;
+      }
+      if (url.pathname === '/api/autopilot' || url.pathname.startsWith('/api/autopilot/')) {
+        const route=url.pathname.slice('/api/autopilot'.length);
+        if(req.headers['sec-fetch-site']==='cross-site')throw Object.assign(new Error('请求来源不受信任。'),{status:403});
+        if(url.search)throw Object.assign(new Error('不接受额外参数。'),{status:400});
+        if(req.method==='GET'&&!route){sendJson(res,200,{ok:true,...await autopilot.snapshot()});return;}
+        if(req.method==='GET'&&route==='/home'){
+          const home=await autopilot.home();
+          const advice=await advisor.brief(home.account).catch(()=>({error:true}));
+          sendJson(res,200,{ok:true,...home,advice});return;
+        }
+        if(req.method==='GET'&&route==='/readiness'){sendJson(res,200,{ok:true,...await autopilot.readiness()});return;}
+        const media=/^\/media\/([a-f0-9-]{36})\/(poster|video)$/.exec(route);
+        if(media&&['GET','HEAD'].includes(req.method)){
+          const {bytes}=await autopilot.media(media[1],media[2]);
+          const headers={'Content-Type':media[2]==='poster'?'image/png':'video/mp4','Accept-Ranges':'bytes','X-Content-Type-Options':'nosniff','Cache-Control':'private, no-store','Cross-Origin-Resource-Policy':'same-origin'};
+          const range=req.headers.range;
+          let start=0,end=bytes.length-1;
+          if(range){
+            const m=/^bytes=(\d*)-(\d*)$/.exec(range);
+            if(m && m[1]){start=Number(m[1]);if(m[2])end=Math.min(end,Number(m[2]));}
+            else if(m && m[2])start=Math.max(0,bytes.length-Number(m[2]));
+            if(!m||(!m[1]&&!m[2])||start>end||!Number.isSafeInteger(start)||!Number.isSafeInteger(end)){res.writeHead(416,{'Content-Range':'bytes */'+bytes.length}).end();return;}
+            headers['Content-Range']=`bytes ${start}-${end}/${bytes.length}`;
+          }
+          res.writeHead(range?206:200,{...headers,'Content-Length':end-start+1});
+          res.end(req.method==='HEAD'?undefined:bytes.subarray(start,end+1));return;
+        }
+        if(req.method==='POST' && ['/configure','/enable','/pause','/run','/cancel','/review','/handoff','/simulate','/growth','/coast-candidates'].includes(route)){
+          if(!/^application\/json(?:\s*;|$)/i.test(req.headers['content-type']||''))throw Object.assign(new Error('只支持 JSON。'),{status:415});
+          const input=await bodyJson(req,16384),revision=req.headers['if-match'];
+          if(route==='/coast-candidates'){
+            const result=await listCoastCandidates(autopilot,input,revision);
+            sendJson(res,200,{ok:true,...result});return;
+          }
+          if(route==='/simulate'){
+            if(typeof input.text!=='string'||input.text.length>600||Object.keys(input).length!==1)throw Object.assign(new Error('请输入一条模拟指令。'),{status:400});
+            const preview=await opsAssistant.simulate(input.text);
+            sendJson(res,200,{ok:true,reply:preview.reply,simulated:true});return;
+          }
+          const method=route.slice(1);
+          const toggle=['enable','pause'].includes(method);
+          if(toggle&&Object.keys(input).length)throw Object.assign(new Error('此操作不接受额外参数。'),{status:400});
+          const result=toggle?await autopilot[method](revision):await autopilot[method](input,revision);
+          sendJson(res,method==='run'?202:200,{ok:true,...result});return;
+        }
+        sendJson(res,404,{ok:false,message:'没有这个运营操作。'});return;
+      }
+      if (url.pathname === '/api/original-posts' || url.pathname.startsWith('/api/original-posts/')) {
+        const route = url.pathname.slice('/api/original-posts'.length);
+        if (req.headers['sec-fetch-site'] === 'cross-site') throw Object.assign(new Error('请求来源不受信任。'), { status: 403 });
+        if (url.search) throw Object.assign(new Error('不接受额外查询参数。'), { status: 400 });
+        if (!route && req.method === 'GET') { sendJson(res, 200, { ok: true, ...await originals.snapshot() }); return; }
+        const cover = /^\/([a-zA-Z0-9_-]+)\/cover$/.exec(route);
+        if (cover && ['GET', 'HEAD'].includes(req.method)) {
+          const { bytes, contentType } = await originals.image(cover[1]);
+          res.writeHead(200, { 'Content-Type': contentType, 'Content-Length': bytes.length, 'Cache-Control': 'private, no-store',
+            'X-Content-Type-Options': 'nosniff', 'Cross-Origin-Resource-Policy': 'same-origin', 'Content-Security-Policy': "default-src 'none'" });
+          res.end(req.method === 'HEAD' ? undefined : bytes); return;
+        }
+        if (!route && ['POST', 'PUT'].includes(req.method)) {
+          if (!/^application\/json(?:\s*;|$)/i.test(req.headers['content-type'] || '')) throw Object.assign(new Error('仅接受 JSON 格式。'), { status: 415 });
+          const revision = req.headers['if-match'];
+          if (typeof revision !== 'string') throw Object.assign(new Error('请先读取最新图文版本。'), { status: 428 });
+          const input = await bodyJson(req, 16 * 1024);
+          const created = req.method === 'POST';
+          const snapshot = created ? await originals.create(input, revision) : await originals.save(input, revision);
+          sendJson(res, created ? 201 : 200, { ok: true, ...snapshot }); return;
+        }
+        sendJson(res, 404, { ok: false, message: '没有这个图文操作。' }); return;
+      }
+      if (url.pathname === '/api/douyin-console' || url.pathname.startsWith('/api/douyin-console/')) {
+        if (req.headers['sec-fetch-site'] === 'cross-site') throw Object.assign(new Error('请求来源不受信任。'), { status: 403 });
+        if (url.search) throw Object.assign(new Error('此接口不接受查询参数。'), { status: 400 });
+        const route = url.pathname.slice('/api/douyin-console'.length);
+        if (req.method === 'GET' && route === '/catalog') { sendJson(res, 200, { ok: true, ...(await douyinConsole.catalog()) }); return; }
+        if (req.method === 'GET' && route === '/history') { sendJson(res, 200, { ok: true, ...(await douyinConsole.history()) }); return; }
+        if (req.method === 'POST' && ['/run', '/prepare', '/confirm'].includes(route)) {
+          if (!/^application\/json(?:\s*;|$)/i.test(req.headers['content-type'] || '')) throw Object.assign(new Error('此接口只接受 JSON 请求。'), { status: 415 });
+          const input = await bodyJson(req, 256 * 1024);
+          const allowed = route === '/confirm' ? ['confirmationId', 'confirmed'] : ['action', 'input'];
+          if (Object.keys(input).some(key => !allowed.includes(key))) throw Object.assign(new Error('请求包含未知字段。'), { status: 400 });
+          if (route !== '/confirm' && (typeof input.action !== 'string' || !input.input || typeof input.input !== 'object' || Array.isArray(input.input))) throw Object.assign(new Error('请选择功能并填写参数。'), { status: 400 });
+          if (route === '/confirm' && (typeof input.confirmationId !== 'string' || input.confirmed !== true)) throw Object.assign(new Error('请先核对方案，再明确确认执行。'), { status: 400 });
+          const result = route === '/run' ? await douyinConsole.run(input) : route === '/prepare' ? await douyinConsole.prepare(input) : await douyinConsole.confirm(input);
+          sendJson(res, 200, { ok: true, ...result }); return;
+        }
+        sendJson(res, 404, { ok: false, message: '官方工具接口不存在。' }); return;
+      }
+      if (url.pathname === '/api/douyin-open' || url.pathname.startsWith('/api/douyin-open/')) {
+        const route = url.pathname.slice('/api/douyin-open'.length);
+        if (req.headers['sec-fetch-site'] === 'cross-site') throw Object.assign(new Error('请求来源不受信任。'), { status: 403 });
+        if (url.search) throw Object.assign(new Error('此接口不接受查询参数。'), { status: 400 });
+        if (req.method === 'GET' && route === '/status') { sendJson(res, 200, { ok: true, ...(await douyinOpen.status()) }); return; }
+        if (req.method === 'GET' && route === '/auth/qr') {
+          const image = await douyinOpen.loginQr();
+          res.writeHead(200, { 'Content-Type': image.contentType, 'Content-Length': image.bytes.length, 'Cache-Control': 'no-store', 'X-Content-Type-Options': 'nosniff', 'Cross-Origin-Resource-Policy': 'same-origin' });
+          res.end(image.bytes); return;
+        }
+        if (req.method === 'POST' && ['/auth/begin', '/auth/complete', '/profile', '/videos'].includes(route)) {
+          if (!/^application\/json(?:\s*;|$)/i.test(req.headers['content-type'] || '')) throw Object.assign(new Error('此接口只接受 JSON 请求。'), { status: 415 });
+          const input = await bodyJson(req, 4096);
+          const allowed = route === '/auth/begin' ? ['acceptDefaultPermissions'] : route === '/videos' ? ['count', 'maxTime'] : [];
+          if (Object.keys(input).some(key => !allowed.includes(key))) throw Object.assign(new Error('请求包含未知字段。'), { status: 400 });
+          let result;
+          if (route === '/auth/begin') {
+            if (input.acceptDefaultPermissions !== true) throw Object.assign(new Error('请先确认官方 CLI 默认授权范围。'), { status: 400 });
+            result = await douyinOpen.loginBegin();
+          } else if (route === '/auth/complete') result = await douyinOpen.loginComplete();
+          else if (route === '/profile') result = await douyinOpen.profile();
+          else result = await douyinOpen.videos(input);
+          sendJson(res, 200, { ok: true, ...result }); return;
+        }
+        sendJson(res, 404, { ok: false, message: '接口不存在。' }); return;
+      }
       if (url.pathname === '/api/superagent/workflow' || url.pathname.startsWith('/api/superagent/workflow/')) {
         const route = url.pathname.slice('/api/superagent/workflow'.length);
         if (req.method === 'GET' && route === '') { sendJson(res, 200, { ok: true, ...(await development.snapshot()) }); return; }
@@ -222,8 +386,11 @@ const server = createServer(async (req, res) => {
               const draft = wb.value?.drafts?.find(d => d.id === draftId);
               if (!draft) throw Object.assign(new Error('工作台草稿不存在。'), { status: 404 });
               assertDouyinVideoDraft(draft);
+              if ((Object.hasOwn(input, 'workspaceAccount') && input.workspaceAccount !== wb.value.account) ||
+                  (Object.hasOwn(input, 'updatedAt') && input.updatedAt !== (draft.updatedAt || '')))
+                throw Object.assign(new Error('工作区账号或草稿版本不一致，请等待同步完成并核对后再送审。'), { status: 409 });
               if (draft.sourceProductionId) throw Object.assign(new Error('此成片由每日生产管理，请到每日自动生产查看，不能重复加入另一条发布队列。'), { status: 409 });
-              result = await automation.importDraft({ draftId, asset: draft.asset, title: draft.pubTitle || draft.title, caption: draft.caption, tags: draft.hashtags || draft.topics, contentDeclaration: draft.contentDeclaration, aiGenerated: draft.aiGenerated }, revision);
+              result = await autopilot.queueWorkspaceDraft(wb.value, draft, revision);
             }
             else {
             const match = /^\/items\/([a-f0-9-]{36})\/(edit|approve|cancel|reconcile)$/.exec(route);
@@ -320,7 +487,15 @@ const server = createServer(async (req, res) => {
       }
       if (req.method === 'GET' && url.pathname === '/api/activity') { sendJson(res, 200, { ok: true, activity: (await activityStore.read()).value.slice(-100).reverse() }); return; }
       sendJson(res, 404, { ok: false, message: 'API 不存在。' });
-    } catch (error) { if (res.headersSent || res.destroyed) { res.destroy(); return; } sendJson(res, error.status || 500, { ok: false, message: error instanceof SyntaxError ? 'JSON 格式不正确。' : error.message }); }
+    } catch (error) {
+      if (res.headersSent || res.destroyed) { res.destroy(); return; }
+      const details = {};
+      if (url.pathname.startsWith('/api/douyin-open/') || url.pathname.startsWith('/api/douyin-console/')) {
+        if (/^[A-Z_]{1,64}$/.test(error.code || '')) details.code = error.code;
+        if (Number.isInteger(error.retryAfterSeconds) && error.retryAfterSeconds >= 0 && error.retryAfterSeconds <= 300) details.retryAfterSeconds = error.retryAfterSeconds;
+      }
+      sendJson(res, error.status || 500, { ok: false, message: error instanceof SyntaxError ? 'JSON 格式不正确。' : error.message, ...details });
+    }
     return;
   }
   let pathname;
@@ -335,7 +510,9 @@ const server = createServer(async (req, res) => {
 server.on('error', error => { if (error.code === 'EADDRINUSE') { console.error(`端口 ${port} 已被占用。请关闭旧服务，或设置其他端口后重新运行。`); process.exitCode = 1; return; } throw error; });
 server.listen(port, host, () => {
   void development.start().catch(() => { console.error('开发代理初始化失败，请检查独立状态文件。'); });
-  void ensureProjectLocalModel(runtimeDir).catch(error => console.error('项目本地模型未就绪：' + error.message));
+  void ensureProjectLocalModel(runtimeDir).catch(error => console.error('项目本地模型未就绪：' + error.message))
+    .then(()=>autopilot.start()).catch(error=>{autopilot.lastError=error.message;console.error('自主运营初始化失败');})
+    .finally(()=>advisor.start());
   console.log(`豆蜂 WorkBuddy 运营工作台已就绪：${address}`);
   void Promise.all([
     automation.start().catch(error => { automation.lastError = error.message; console.error('自动发布调度未启动：' + error.message); }),
@@ -344,7 +521,10 @@ server.listen(port, host, () => {
   void operations.start().catch(error => { operations.runner.lastError = error.message; console.error('运营任务调度未启动：' + error.message); });
 });
 for (const signal of ['SIGINT', 'SIGTERM']) process.on(signal, () => {
+  advisor.stop();
+  phoneReview.close();
   void development.stop().catch(() => {});
+  void autopilot.stop().catch(() => {});
   automation.stop();
   dailyProduction.stop();
   douyinTracking.stop();

@@ -130,12 +130,13 @@ export function createDailyProduction({ notify, refreshWorkspace }) {
       <div class="form-actions"><button class="button button-green" data-daily="toggle" ${busy || !snapshot.config.enabled && (!authorized || hasUnsavedSettings()) ? 'disabled' : ''}>${snapshot.config.enabled ? '暂停生产计划' : isOnce() ? '开启单次生产' : '开启每日生产'}</button><button class="button button-light" data-daily="preview" ${isBusy() || hasUnsavedSettings() ? 'disabled' : ''}>仅生成一条预览</button><button class="button button-light" data-daily="export">导出运行记录</button></div>
     </section>`;
   }
+  let recordId='';
   function runMarkup(run) {
     const reviewState = platformState(run);
     const resolution = generationResolution(run);
     const platformLink = workLink(run.platformUrl);
     const link = platformLink || (run.status === 'published' ? workLink(run.publishedUrl) : '');
-    return `<article class="automation-item"><span class="pill">${esc(runLabel(run))}</span><h3>${esc(runTitle(run))}</h3>
+    return `<article class="automation-item${recordId&&run.id===recordId?' df-located':''}"><span class="pill">${esc(runLabel(run))}</span><h3>${esc(runTitle(run))}</h3>
       <small>${when(run.startedAt)}${run.previewOnly ? ' · 仅预览' : run.trigger === 'scheduler' ? ' · 定时触发' : ''}${run.binding?.executionMode === 'once' && !run.previewOnly ? ' · 单次计划' : ''}${run.binding?.retryOfRunId && !run.previewOnly ? ' · 重新授权的一次尝试' : ''}${run.seconds ? ` · ${esc(run.seconds)} 秒` : ''}</small><p>${reviewState ? '提交时回执：' : ''}${esc(run.message || '')}</p>
       ${reviewState ? `<p><b>平台审核：${platformLabels[reviewState]}</b></p><p class="form-hint">最近回采：${when(run.platformObservedAt || run.platformReview.observedAt)}。提交记录保留，用于防止重复发布。</p>` : ''}
       ${warningMarkup(run.warnings, '处理提示', `run-${run.id}`)}
@@ -149,10 +150,13 @@ export function createDailyProduction({ notify, refreshWorkspace }) {
   }
   function recordsMarkup() {
     const selected = snapshot.runs.filter(run => recordFilter === 'all' || recordFilter === 'problems' && (['failed', 'uncertain'].includes(run.status) || platformState(run) === 'rejected') || recordFilter === 'submitted' && ['submitted', 'published'].includes(run.status) || recordFilter === 'preview' && (run.previewOnly || run.status === 'preview'));
+    const visible=selected.slice(-30).reverse();
+    const target=recordId&&selected.find(r=>r.id===recordId);
+    if(target&&!visible.includes(target))visible.unshift(target);
     return `<section class="card daily-section"><div class="card-title"><h3>每天的执行结果</h3><span class="pill">${selected.length} 条记录</span></div>
       <div class="daily-filters" role="group" aria-label="筛选运行记录">${Object.entries(filters).map(([id, title]) => `<button class="button button-light" data-daily-filter="${id}" aria-pressed="${id === recordFilter}" ${busy ? 'disabled' : ''}>${title}</button>`).join('')}</div>
-      ${selected.slice(-30).reverse().map(runMarkup).join('') || '<p class="muted">暂无符合条件的记录。</p>'}
-      ${selected.length > 30 ? '<p class="form-hint">显示最近 30 条符合条件的记录，导出可保存全部记录。</p>' : ''}
+      ${visible.map(runMarkup).join('') || '<p class="muted">暂无符合条件的记录。</p>'}
+      ${selected.length > 30 ? '<p class="form-hint">显示最近 30 条记录和从首页定位的记录，导出可保存全部记录。</p>' : ''}
     </section>`;
   }
   function markup() {
@@ -400,5 +404,5 @@ export function createDailyProduction({ notify, refreshWorkspace }) {
     const root = document.querySelector('#daily-production-root');
     if (root && !pauseRefresh(root)) void load();
   }, 5000);
-  return { mount: load, render: () => `<div class="page-head"><div><p class="eyebrow">DAILY PRODUCTION</p><h1>每日自动生产</h1><p>一次设置，查看每天的内容采集、成片和发布结果。</p></div><button class="button button-light" data-daily="refresh" ${busy || loading ? 'disabled' : ''}>刷新</button></div><div id="daily-production-root">${markup()}</div>` };
+  return { mount(id=''){recordId=id;if(id)recordFilter='all';return load();}, render: () => `<div class="page-head"><div><p class="eyebrow">DAILY PRODUCTION</p><h1>每日自动生产</h1><p>一次设置，查看每天的内容采集、成片和发布结果。</p></div><button class="button button-light" data-daily="refresh" ${busy || loading ? 'disabled' : ''}>刷新</button></div><div id="daily-production-root">${markup()}</div>` };
 }

@@ -25,11 +25,16 @@ export function createAutomationWorkspace({ notify }) {
       <section class="card"><div class="card-title"><h3>视频发布队列</h3><span class="pill">${snapshot.items.length} 条</span></div><div class="automation-toolbar"><button class="button button-green" data-auto="scan" ${!c.folder || settingsDirty ? 'disabled' : ''}>扫描视频文件夹</button><button class="button button-light" data-auto="export">导出发布记录</button><select id="auto-filter" aria-label="筛选发布队列"><option value="active" ${filter === 'active' ? 'selected' : ''}>待处理</option><option value="approved" ${filter === 'approved' ? 'selected' : ''}>已批准</option><option value="history" ${filter === 'history' ? 'selected' : ''}>提交与发布记录</option><option value="all" ${filter === 'all' ? 'selected' : ''}>全部</option></select></div><div id="automation-items">${itemsMarkup()}</div></section></div>
       <section class="card automation-log"><div class="card-title"><h3>最近执行记录</h3><small>每 15 秒检查到期任务</small></div>${snapshot.events.slice(-10).reverse().map(e => `<article><small>${when(e.at)}</small><p>${esc(e.message)}</p></article>`).join('') || '<p class="muted">设置、审批和执行结果会记录在这里。</p>'}<p class="form-hint">审批时会保存视频副本。迁移时请复制整个 runtime 目录；“数据管理”的工作区 JSON 不包含此队列和视频文件。</p></section>`;
   }
+  let recordId='', locatePage=false;
   function itemsMarkup() {
     const items = snapshot.items.filter(i => filter === 'all' || filter === 'approved' && i.status === 'approved' || filter === 'history' && ['submitted','published'].includes(i.status) || filter === 'active' && !['submitted','published','cancelled'].includes(i.status));
+    if(locatePage){
+      const at=items.findIndex(i=>i.id===recordId);
+      if(at>=0){page=Math.floor(at/10)+1;locatePage=false;}
+    }
     const pages = Math.max(1, Math.ceil(items.length / 10)); page = Math.min(page, pages);
     if (!items.length) return '<div class="automation-empty"><b>从一条视频开始</b><p>保存文件夹后点击扫描，再预览视频、填写文案并批准排期。</p><p>扫描到的内容不会直接发布。</p></div>';
-    return items.slice((page - 1) * 10, page * 10).map(item => `<article class="automation-item"><div class="chip-list"><span class="pill ${['approved','published','submitted'].includes(item.status) ? 'green' : ['failed','uncertain','missed'].includes(item.status) ? 'orange' : ''}">${automationStatuses[item.status]}</span><span class="pill">${size(item.sourceSize)}</span></div><h3>${esc(item.title)}</h3><small>${esc(item.fileName)}</small><p>计划：${when(item.scheduledAt)}${item.approval ? ` · 抖音号 ${esc(item.approval.accountId)}` : ''}</p>${item.message ? `<p>${esc(item.message)}</p>` : ''}<div class="row-actions"><button class="button button-light" data-auto="review" data-id="${item.id}">${editableStatuses.includes(item.status) ? '预览 / 编辑 / 审批' : '查看内容'}</button>${item.status === 'approved' ? `<button class="text-link" data-auto="cancel" data-id="${item.id}">撤销批准</button>` : ''}${['uncertain','submitted'].includes(item.status) ? `<button class="button button-light" data-auto="reconcile" data-id="${item.id}">核实发布结果</button>` : ''}${item.status === 'published' && /^https:\/\/(?:www\.|v\.)?douyin\.com\//.test(item.publishedUrl || '') ? `<a class="text-link" href="${esc(item.publishedUrl)}" target="_blank" rel="noopener noreferrer">查看作品 ↗</a>` : ''}</div></article>`).join('') + `<div class="pagination"><button class="button button-light" data-auto="previous" ${page <= 1 ? 'disabled' : ''}>上一页</button><span>${page} / ${pages}</span><button class="button button-light" data-auto="next" ${page >= pages ? 'disabled' : ''}>下一页</button></div>`;
+    return items.slice((page - 1) * 10, page * 10).map(item => `<article class="automation-item${recordId&&item.id===recordId?' df-located':''}"><div class="chip-list"><span class="pill ${['approved','published','submitted'].includes(item.status) ? 'green' : ['failed','uncertain','missed'].includes(item.status) ? 'orange' : ''}">${automationStatuses[item.status]}</span><span class="pill">${size(item.sourceSize)}</span></div><h3>${esc(item.title)}</h3><small>${esc(item.fileName)}</small><p>计划：${when(item.scheduledAt)}${item.approval ? ` · 抖音号 ${esc(item.approval.accountId)}` : ''}</p>${item.message ? `<p>${esc(item.message)}</p>` : ''}<div class="row-actions"><button class="button button-light" data-auto="review" data-id="${item.id}">${editableStatuses.includes(item.status) ? '预览 / 编辑 / 审批' : '查看内容'}</button>${item.status === 'approved' ? `<button class="text-link" data-auto="cancel" data-id="${item.id}">撤销批准</button>` : ''}${['uncertain','submitted'].includes(item.status) ? `<button class="button button-light" data-auto="reconcile" data-id="${item.id}">核实发布结果</button>` : ''}${item.status === 'published' && /^https:\/\/(?:www\.|v\.)?douyin\.com\//.test(item.publishedUrl || '') ? `<a class="text-link" href="${esc(item.publishedUrl)}" target="_blank" rel="noopener noreferrer">查看作品 ↗</a>` : ''}</div></article>`).join('') + `<div class="pagination"><button class="button button-light" data-auto="previous" ${page <= 1 ? 'disabled' : ''}>上一页</button><span>${page} / ${pages}</span><button class="button button-light" data-auto="next" ${page >= pages ? 'disabled' : ''}>下一页</button></div>`;
   }
   function update() { const root = document.querySelector('#automation-root'); if (root) root.innerHTML = markup(); }
   async function load() {
@@ -102,5 +107,9 @@ export function createAutomationWorkspace({ notify }) {
   });
   // Refresh status without discarding text being edited.
   setInterval(() => { if (document.querySelector('#automation-root') && !document.querySelector('dialog[open]') && !settingsDirty && !loading && !operation) void load(); }, 15000);
-  return { render: view, mount: load };
+  return { render: view, mount(id=''){
+    recordId=id;locatePage=!!id;
+    if(id)filter='all';
+    return load();
+  } };
 }

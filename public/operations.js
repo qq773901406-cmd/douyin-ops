@@ -6,6 +6,7 @@ const statuses = { paused: '待执行', scheduled: '已排期', running: '执行
 const when = value => value ? new Date(value).toLocaleString('zh-CN', { timeZone: 'Asia/Shanghai', hour12: false }) : '—';
 export function createOperations({ notify, go, refreshWorkspace }) {
   let snapshot, kind = 'workflow.news', timer, busy = false, error = '', formDraft = {}, generation = 0, lastCompleted = null;
+  let recordId='';
   const pendingKey = 'doufeng.operations.pending.v1';
   let pendingAttempt = null, restorePending = true;
   try { pendingAttempt = JSON.parse(sessionStorage.getItem(pendingKey) || 'null'); } catch {}
@@ -42,7 +43,10 @@ export function createOperations({ notify, go, refreshWorkspace }) {
   function paint() {
     const el = root(); if (!el || !snapshot) return;
     el.querySelector('[data-ops-status]').textContent = error || `调度${snapshot.scheduler.running ? '运行中' : '未启动'} · ${snapshot.tasks.filter(t => t.enabled).length}个已启用任务 · ${snapshot.scheduler.busy ? '正在执行' : '空闲'}${snapshot.scheduler.error ? ' · ' + snapshot.scheduler.error : ''}`;
-    el.querySelector('[data-ops-list]').innerHTML = snapshot.tasks.length ? [...snapshot.tasks].reverse().slice(0, 60).map(task => {
+    const visible=[...snapshot.tasks].reverse().slice(0,60);
+    const target=recordId&&snapshot.tasks.find(t=>t.id===recordId);
+    if(target&&!visible.includes(target))visible.unshift(target);
+    el.querySelector('[data-ops-list]').innerHTML = visible.length ? visible.map(task => {
       const run = snapshot.runs.find(r => r.id === task.lastRunId), attempted = snapshot.runs.some(r => r.taskId === task.id);
       const terminal = task.schedule.type === 'once' && attempted || ['unknown', 'interrupted', 'running'].includes(task.status);
       const output = run?.output, media = output?.asset;
@@ -50,7 +54,7 @@ export function createOperations({ notify, go, refreshWorkspace }) {
       const recovered = originalWanTaskId && snapshot.runs.some(row => row.status === 'completed' && row.output?.originalTaskId === originalWanTaskId);
       const summary = recovered ? '已有视频已由恢复任务下载并完成核验；原中断回执保留在详情中。' : task.kind === 'media.wan' && task.status === 'unknown' ? '生成结果尚未完成本地核验。可查看回执，或恢复下载已返回的视频。' : output?.summary || (run?.error ? String(run.error).slice(0, 160) + (run.error.length > 160 ? '…（完整原因见回执）' : '') : run?.progress?.message) || '已记录执行意图，正在处理。';
       const recovery = task.kind === 'media.wan' && task.status === 'unknown' && !recovered ? `<button class="button button-light" data-operation-kind="media.wanRecover" data-source-task-id="${esc(task.id)}">恢复已有视频下载</button>` : '';
-      return `<article class="card"><div class="card-title"><h3>${esc(task.name)}</h3><span class="pill ${recovered || task.status === 'completed' ? 'green' : ['failed', 'unknown', 'requires_action', 'interrupted'].includes(task.status) ? 'orange' : ''}">${esc(recovered ? '已恢复下载' : statuses[task.status] || task.status)}</span></div><p class="muted">${esc(snapshot.catalog.find(c => c.kind === task.kind)?.label || task.kind)} · ${task.schedule.type === 'once' ? '单次' : task.schedule.type === 'daily' ? '每天' : '每周'} · 下次 ${esc(when(task.nextRunAt))}</p>${run ? `<p>${esc(summary)}</p><p class="form-hint">开始 ${esc(when(run.startedAt))} · 结束 ${esc(when(run.finishedAt))}</p>` : ''}<div class="form-actions">${!terminal ? `<button class="button button-light" data-ops="run" data-id="${esc(task.id)}" ${busy ? 'disabled' : ''}>立即执行</button>` : ''}${task.enabled || task.status === 'running' ? `<button class="button button-light" data-ops="cancel" data-id="${esc(task.id)}">${task.status === 'running' ? '取消执行' : '暂停'}</button>` : task.readOnly && !terminal ? `<button class="button button-light" data-ops="resume" data-id="${esc(task.id)}">启用排期</button>` : ''}<button class="button button-light" data-ops="details" data-id="${esc(task.id)}">参数与回执</button>${recovery}${media ? `<a class="button button-light" href="/api/media?path=${encodeURIComponent(media)}" target="_blank" rel="noopener">预览成片</a>` : ''}</div></article>`;
+      return `<article class="card${recordId&&task.id===recordId?' df-located':''}"><div class="card-title"><h3>${esc(task.name)}</h3><span class="pill ${recovered || task.status === 'completed' ? 'green' : ['failed', 'unknown', 'requires_action', 'interrupted'].includes(task.status) ? 'orange' : ''}">${esc(recovered ? '已恢复下载' : statuses[task.status] || task.status)}</span></div><p class="muted">${esc(snapshot.catalog.find(c => c.kind === task.kind)?.label || task.kind)} · ${task.schedule.type === 'once' ? '单次' : task.schedule.type === 'daily' ? '每天' : '每周'} · 下次 ${esc(when(task.nextRunAt))}</p>${run ? `<p>${esc(summary)}</p><p class="form-hint">开始 ${esc(when(run.startedAt))} · 结束 ${esc(when(run.finishedAt))}</p>` : ''}<div class="form-actions">${!terminal ? `<button class="button button-light" data-ops="run" data-id="${esc(task.id)}" ${busy ? 'disabled' : ''}>立即执行</button>` : ''}${task.enabled || task.status === 'running' ? `<button class="button button-light" data-ops="cancel" data-id="${esc(task.id)}">${task.status === 'running' ? '取消执行' : '暂停'}</button>` : task.readOnly && !terminal ? `<button class="button button-light" data-ops="resume" data-id="${esc(task.id)}">启用排期</button>` : ''}<button class="button button-light" data-ops="details" data-id="${esc(task.id)}">参数与回执</button>${recovery}${media ? `<a class="button button-light" href="/api/media?path=${encodeURIComponent(media)}" target="_blank" rel="noopener">预览成片</a>` : ''}</div></article>`;
     }).join('') : '<div class="card empty">还没有运营任务。选择功能后，可先执行一次验证，再设置周期。</div>';
   }
   async function load({ editor: refreshEditor = false } = {}) {
@@ -128,6 +132,17 @@ export function createOperations({ notify, go, refreshWorkspace }) {
   });
   return { handleClick, handleSubmit(event) { if (event.target.id !== 'operations-form') return false; void submit(event); return true; },
     render() { return `<section id="operations-root"><div class="page-head"><div><p class="eyebrow">AUTOMATION</p><h1>运营任务中心</h1><p>采集、研究、制作、回采和备份的执行记录放在一起。</p></div><div class="form-actions"><button class="button button-light" data-ops="environment">制作环境</button><button class="button button-light" data-ops="refresh">刷新</button></div></div><p role="status" data-ops-status>正在连接任务调度器…</p><section class="card" data-ops-editor>${snapshot ? editor() : '正在加载…'}</section><div class="section-row"><h2>任务与执行结果</h2></div><div class="grid grid-2" data-ops-list></div></section>`; },
-    async mount() { clearTimeout(timer); await load({ editor: true }); const poll = async () => { if (!root()) return; await load(); timer = setTimeout(poll, 3000); }; timer = setTimeout(poll, 3000); },
+    async mount(id='') {
+      clearTimeout(timer);
+      const host=root();
+      recordId=id;
+      const poll=async()=>{
+        if(!host?.isConnected)return;
+        await load();
+        if(host.isConnected)timer=setTimeout(poll,3000);
+      };
+      await load({editor:true});
+      if(host?.isConnected)timer=setTimeout(poll,3000);
+    },
   };
 }

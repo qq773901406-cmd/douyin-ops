@@ -1,0 +1,30 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="theme-color" content="#f6f7f3">
+  <title>豆蜂 · 手机审稿</title>
+  <link rel="stylesheet" href="/phone.css">
+  <script defer src="/phone.js"></script>
+</head>
+<body>
+  <header>
+    <div class="brand">
+      <svg viewBox="0 0 44 44" aria-hidden="true"><rect width="44" height="44" rx="14" fill="#174e38"/><g transform="rotate(-24 22 22)"><path fill="#f4ffe6" d="M22 19C8 19 8 6 15 7c4 0 6 7 7 12Zm1 0C37 19 37 6 30 7c-4 0-6 7-7 12Z"/><path fill="#ceef83" d="M11 22c4-4 17-4 22 0 1 7-3 11-11 14-8-3-12-7-11-14Z"/><path fill="none" stroke="#174e38" stroke-width="3.1" d="M9 24q13 4 26 0M11 29q11 4 22 0"/></g></svg>
+      <div><b>豆蜂</b><small id="account">手机审稿</small></div>
+    </div>
+    <div id="session" hidden><time></time><button id="exit" type="button">断开</button></div>
+  </header>
+  <main id="main"><p>正在打开审稿台…</p></main>
+  <div id="notice" role="status"></div>
+  <dialog aria-labelledby="confirm-title">
+    <form>
+      <h2 id="confirm-title"></h2><strong id="draft-title"></strong><p id="explain"></p>
+      <label for="note">审稿意见 <small>可选</small></label>
+      <textarea id="note" rows="3" maxlength="500" placeholder="写下要保留或重做的地方"></textarea>
+      <div class="actions"><button type="button" id="cancel">取消</button><button class="primary" id="submit">确认操作</button></div>
+    </form>
+  </dialog>
+</body>
+</html>

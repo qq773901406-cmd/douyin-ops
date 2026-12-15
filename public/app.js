@@ -11,7 +11,13 @@ import { createDailyProduction } from './daily-production.js';
 import { createDouyinTracking } from './douyin-tracking.js';
 import { createOperations } from './operations.js';
 import { createSuperagentPanel } from './superagent-panel.js';
-import { dashboard } from './dashboard.js';
+import { createDouyinOpenPanel } from './douyin-open-panel.js';
+import { createDouyinCliConsole } from './douyin-cli-console.js';
+import { createEditorial } from './editorial.js';
+import { createAutopilot } from './autopilot.js';
+import { createAdvisor } from './advisor.js';
+import './phone-pair.js';
+import { icon, mark } from './icons.js';
 import { renderLegacyPage } from './legacy-pages.js';
 import { esc, request, download, localDay, createFormMemory } from './workspace-ui.js';
 
@@ -34,10 +40,35 @@ function remove(collection, id) {
   try { moveToTrash(state, collection, id); save(); render(); notify('已移入回收站'); return true; }
   catch (error) { notify(error.message); return false; }
 }
+function route(value){
+  const [name,params]=value.split('?',2);
+  const key=name==='autopilot'?'run':recordPages.has(name)?'record':'';
+  const id=key?new URLSearchParams(params).get(key):'';
+  return {name,id:id||''};
+}
+function pageHash(name,id){
+  const key=name==='autopilot'?'run':recordPages.has(name)?'record':'';
+  return '#'+name+(key&&id?'?'+key+'='+encodeURIComponent(id):'');
+}
+async function mountRecordPage(name){
+  const root=$('#view').firstElementChild;
+  const {id}=route(location.hash.slice(1));
+  await recordPages.get(name).mount(id);
+  if(!id||!root?.isConnected||page!==name)return;
+  const row=$('#view article.df-located');
+  if(!row){notify('当前列表未找到该记录，请刷新后核对。');return;}
+  row.tabIndex=-1;
+  row.focus({preventScroll:true});
+  row.scrollIntoView({block:'center'});
+}
 function go(next, fromHistory = false) {
+  const target=route(next);
+  next=target.name;
   page = Object.hasOwn(pages, next) ? next : 'home';
-  if (!fromHistory && location.hash !== `#${page}`) history.pushState(null, '', `#${page}`);
+  const hash=pageHash(page,target.id);
+  if (!fromHistory && location.hash !== hash) history.pushState(null, '', hash);
   render(); $('#view').focus({ preventScroll: true }); $('#sidebar').classList.remove('open');
+  window.scrollTo(0,0);
   if (page === 'live') void refreshRuntime(true);
 }
 function track(id) {
@@ -50,13 +81,19 @@ function track(id) {
 const studio = createVideoStudio({ getState: () => state, save, go, openDraft: id => planner.open(id), notify, esc });
 const planner = createPublishPlanner({ getState: () => state, save, render, notify, go, remove, track });
 const shop = createShopWorkspace({ getState: () => state, save, render, notify, go, openDraft: id => planner.open(id), openVideo: id => studio.open(id), remove });
-const library = createContentLibrary({ getState: () => state, save, render, notify, openVideo: id => studio.open(id), openDraft: id => planner.open(id), openProduct: id => shop.edit(id), remove });
+const editorial = createEditorial({ getState: () => state, notify, refreshWorkspace: () => sync.refreshSaved() });
+const autopilot = createAutopilot({notify,refreshWorkspace:()=>sync.refreshSaved()});
+const advisor=createAdvisor({notify,getAccount:()=>state.account});
+const library = createContentLibrary({ getState: () => state, save, render, notify, openVideo: id => studio.open(id), openDraft: id => planner.open(id), openProduct: id => shop.edit(id), openPost: editorial.edit, remove });
 const dataCenter = createDataCenter({ getState: () => state, getSync: () => sync, save, render, notify });
 const automation = createAutomationWorkspace({ notify });
 const dailyProduction = createDailyProduction({ notify, refreshWorkspace: () => sync.refreshSaved() });
 const douyinTracking = createDouyinTracking({ notify, refreshWorkspace: () => sync.refreshSaved() });
 const operations = createOperations({ notify, go, refreshWorkspace: () => sync.refreshSaved() });
+const recordPages=new Map([['automation',automation],['production',dailyProduction],['operations',operations]]);
 const superagent = createSuperagentPanel({ notify });
+const douyinOpen = createDouyinOpenPanel({ notify });
+const douyinConsole = createDouyinCliConsole({ notify, onAccountChanged: () => douyinOpen.mount() });
 const sync = createStateSync({ getState: () => state, setState(value, { initial = false } = {}) {
   state = value; studio.reset({ preserveEditor: initial }); planner.reset({ preserveEditor: initial }); shop.reset({ preserveEditor: initial });
   if (!initial) memory.reset();
@@ -78,46 +115,79 @@ navNames.automation = '每日自动发布';
 navNames.production = '每日自动生产';
 navNames.operations = '运营任务中心';
 navNames.superagent = 'AI 开发代理';
-const pages = { home: () => dashboard(state), video: studio.render, publish: planner.render, knowledge: library.render, data: dataCenter.render, shop: shop.render };
+navNames.autopilot = 'AI 自主运营';
+navNames.growth = '涨粉实验室';
+navNames.advisor='涨粉决策';
+Object.assign(navNames, { douyin:'抖音工作台', insights:'作品复盘', tools:'抖音官方工具' });
+const pages = { home: () => editorial.start('home'), video: studio.render, publish: planner.render, knowledge: library.render, data: dataCenter.render, shop: shop.render };
 pages.automation = automation.render;
+pages.autopilot = autopilot.render;
+pages.growth = autopilot.render;
+pages.advisor=advisor.render;
 pages.production = dailyProduction.render;
 pages.operations = operations.render;
 pages.superagent = superagent.render;
 for (const name of ['account', 'research', 'ideas', 'remix', 'comments', 'tracking', 'live', 'settings']) pages[name] = () => renderLegacyPage(name, { state, runtime, head, card, btn, field, metric, empty });
+const accountDiagnosis = pages.account;
+pages.account = () => douyinOpen.render() + accountDiagnosis();
+pages.douyin = () => editorial.start('douyin');
+pages.insights = () => editorial.start('insights');
+pages.tools = () => editorial.start('tools') + douyinOpen.render() + douyinConsole.render();
 
 function connectionStatus() {
   $('#connection-status').innerHTML = `<span class="status-dot ${runtime.online ? 'connected' : ''}"></span>${runtime.online ? '本地服务已连接' : '本地服务未连接'}`;
 }
 function render() {
+  advisor.unmount();
+  autopilot.unmount();
+  editorial.unmount();
+  douyinOpen.unmount();
+  douyinConsole.unmount();
   $('#side-account').textContent = state.account; $('#page-title').textContent = navNames[page];
+  $('.profile-mini .avatar').textContent = Array.from(state.account || '蜂')[0].toUpperCase();
   document.title = `${navNames[page]} · 豆蜂`;
   try { $('#view').innerHTML = pages[page](); memory.restore(); }
   catch (error) {
     console.error(error);
     $('#view').innerHTML = `${head('WORKSPACE', '暂时无法显示页面', '可以导出当前数据，或打开数据管理恢复备份。')}<div class="notice orange">${esc(error.message)}</div><div class="form-actions">${btn('导出当前数据', 'export-data')}<button class="button button-green" data-go="data">数据管理</button></div>`;
   }
-  for (const el of $$('.nav-item')) { el.classList.toggle('active', el.dataset.page === page); if (el.dataset.page === page) el.setAttribute('aria-current', 'page'); else el.removeAttribute('aria-current'); }
+  const active = ['tools','insights'].includes(page) ? 'douyin' : page;
+  for (const el of $$('.nav-item')) { el.classList.toggle('active', el.dataset.page === active); if (el.dataset.page === active) el.setAttribute('aria-current', 'page'); else el.removeAttribute('aria-current'); }
+  editorial.mount(page);
+  if(page==='advisor')advisor.mount();
+  if (page === 'autopilot' || page === 'growth') autopilot.mount(page,route(location.hash.slice(1)).id);
   connectionStatus(); if (page === 'data') void dataCenter.mount();
-  if (page === 'automation') void automation.mount();
-  if (page === 'production') void dailyProduction.mount();
+  if (recordPages.has(page)) void mountRecordPage(page);
   if (page === 'tracking') void douyinTracking.mount();
-  if (page === 'operations') void operations.mount();
   if (page === 'superagent') void superagent.mount();
+  if (page === 'account' || page === 'tools') void douyinOpen.mount();
+  if (page === 'tools') void douyinConsole.mount();
   const automaticPages = { account: ['content.diagnosis', '自动诊断'], research: ['content.research', '自动采集研究'], ideas: ['content.ideas', '从来源生成脚本'], remix: ['content.remix', '自动分析参考'], comments: ['content.comments', '采集评论并拟稿'], video: ['media.wan', '自动生成与剪辑'], shop: ['content.productResearch', '自动研究商品'], tracking: ['content.insights', '生成数据复盘'], data: ['backup.full', '完整素材与回执备份'] };
   if (automaticPages[page]) { const [kind, label] = automaticPages[page]; const entry = document.createElement('div'); entry.className = 'form-actions'; entry.innerHTML = `<button type="button" class="button button-green" data-operation-kind="${kind}">${label}</button>`; $('#view').prepend(entry); }
 }
 async function refreshRuntime(checkBrowser = false) {
-  if (refreshing) return; refreshing = true;
+  if (refreshing) {
+    if(checkBrowser&&refreshing==='health')refreshing='pending';
+    return;
+  }
+  refreshing = checkBrowser?'full':'health';
   try {
-    const [health, jobs, activity] = await Promise.all([request('/api/health'), request('/api/jobs'), request('/api/activity')]);
+    const details=checkBrowser||page==='live';
+    const [health, jobs, activity] = await Promise.all([request('/api/health'), details?request('/api/jobs'):null, details?request('/api/activity'):null]);
     runtime.online = true; runtime.workbuddy = health.workbuddy || runtime.workbuddy;
-    runtime.jobs = jobs.jobs || []; runtime.activity = activity.activity || [];
+    if(details){runtime.jobs = jobs.jobs || []; runtime.activity = activity.activity || [];}
     if (checkBrowser) {
       try { runtime.browserSkill = await request('/api/browser-skill/status', { signal: AbortSignal.timeout(25000) }); }
       catch (error) { runtime.browserSkill = { installed: false, connected: false, message: error.message }; }
     }
   } catch (error) { runtime.online = false; if (page === 'live') notify(error.message); }
-  finally { refreshing = false; connectionStatus(); if (page === 'live' && !document.activeElement?.closest('form')) render(); }
+  finally {
+    const pending=refreshing==='pending';
+    refreshing=false;
+    connectionStatus();
+    if(page==='live'&&pending)void refreshRuntime(true);
+    else if (page === 'live' && !document.activeElement?.closest('form')) render();
+  }
 }
 async function runConnector(input, label) {
   if (connectorBusy) { notify('上一个浏览器操作仍在执行'); return; }
@@ -135,12 +205,16 @@ function addRecord(type, category, title, summary, extra = {}) {
 
 document.addEventListener('click', async event => {
   try {
+    if (await douyinOpen.handleClick(event)) return;
+    if (await douyinConsole.handleClick(event)) return;
     if (await superagent.handleClick(event)) return;
     if (await operations.handleClick(event)) return;
     if (await studio.handleClick(event)) return;
     const target = event.target;
     const nav = target.closest('[data-page]'); if (nav) { go(nav.dataset.page); return; }
-    const link = target.closest('[data-go]'); if (link) { go(link.dataset.go); return; }
+    const link = target.closest('[data-go]'); if (link) {
+      go(pageHash(link.dataset.go,link.dataset.run||link.dataset.record).slice(1)); return;
+    }
     const video = target.closest('[data-open-video]'); if (video) { studio.open(video.dataset.openVideo); return; }
     const del = target.closest('[data-delete]'); if (del) { const [collection, id] = del.dataset.delete.split(':'); remove(collection, id); return; }
     const copy = target.closest('[data-copy]'); if (copy) { await navigator.clipboard.writeText(copy.dataset.copy); notify('已复制'); return; }
@@ -161,7 +235,13 @@ document.addEventListener('click', async event => {
       if (state.records.some(item => item.sourceIdeaId === idea.id)) { notify('这个选题已在内容库中'); return; }
       addRecord('选题', '选题', idea.title, `钩子：${idea.hook || ''}\n脚本：${idea.script || ''}\n结尾：${idea.cta || ''}`, { sourceIdeaId: idea.id }); save(); notify('选题已加入内容库');
     } else if (action === 'export-data') { download(state, `doufeng-${localDay()}.json`); notify('已导出当前数据，不包含素材文件'); }
-    else if (action === 'sidebar-toggle') $('#sidebar').classList.toggle('open');
+    else if (action === 'sidebar-toggle') {
+      if (matchMedia('(max-width:760px)').matches) $('#sidebar').classList.toggle('open');
+      else {
+        const collapsed = $('.shell').classList.toggle('mini');
+        try { localStorage.setItem('doufeng.nav.collapsed', String(collapsed)); } catch {}
+      }
+    }
   } catch (error) { notify(error.message); }
 });
 
@@ -199,6 +279,9 @@ const formHandlers = {
   'record-form'(x) { if (!x.recordTitle.trim()) throw new Error('请填写标题'); addRecord('手动记录', x.category, x.recordTitle, x.recordSummary || ''); }
 };
 document.addEventListener('submit', async event => {
+  if(event.target.matches('[data-quick-plan]')){
+    event.preventDefault();await advisor.quick(event.target,go);return;
+  }
   if (operations.handleSubmit(event)) return;
   if (studio.handleSubmit(event) || planner.handleSubmit(event)) return;
   const form = event.target; if (!(form instanceof HTMLFormElement) || form.closest('dialog')) return;
@@ -229,5 +312,21 @@ document.addEventListener('change', event => {
 document.addEventListener('keydown', event => { if (event.key === 'Escape') $('#sidebar').classList.remove('open'); });
 window.addEventListener('hashchange', () => go(location.hash.slice(1) || 'home', true));
 window.addEventListener('unhandledrejection', event => { console.error(event.reason); notify('操作未完成，请重试。未提交的内容仍可继续编辑。'); });
-if (Object.hasOwn(pages, location.hash.slice(1))) page = location.hash.slice(1);
-render(); void sync.initialize(); void refreshRuntime(page === 'live');
+for (const button of $$('.nav-item')) {
+  const label = navNames[button.dataset.page];
+  button.title = label; button.setAttribute('aria-label', label);
+  button.innerHTML = `<span class="nav-icon">${icon(button.dataset.page)}</span>${esc(label)}`;
+}
+$('.brand-mark').innerHTML=mark;
+$('.mobile-menu').innerHTML=icon('panel');
+$('.profile-mini button').innerHTML=icon('settings');
+$('.global-search').innerHTML=icon('search',16)+'搜索工作区 <kbd>Ctrl K</kbd>';
+$('#connection-status').onclick=()=>{const reload=$('[data-sync="reload"]'); if (!reload.hidden) reload.click(); else notify($('[data-sync-message]').textContent);};
+try { $('.shell').classList.toggle('mini',localStorage.getItem('doufeng.nav.collapsed')==='true'); } catch {}
+const first=route(location.hash.slice(1)).name;
+if (Object.hasOwn(pages, first)) page = first;
+// The initial state read normally calls render(). A second mount here used to
+// launch every dashboard request twice. Offline and recovery paths still render.
+$('#view').innerHTML='<div class="df-empty" data-boot role="status">正在打开本地工作区…</div>';
+void sync.initialize().finally(()=>{if($('#view [data-boot]'))render();});
+void refreshRuntime(page === 'live');

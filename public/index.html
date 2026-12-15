@@ -3,12 +3,21 @@
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
-  <meta name="theme-color" content="#101413" />
+  <meta name="theme-color" content="#174e38" />
   <title>豆蜂 · 抖音运营工作台</title>
+  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 40 40'%3E%3Crect width='40' height='40' rx='10' fill='%23174e38'/%3E%3Ctext x='20' y='30' text-anchor='middle' font-size='29' font-weight='bold' fill='white'%3E蜂%3C/text%3E%3C/svg%3E" />
   <link rel="stylesheet" href="./app.css" />
   <link rel="stylesheet" href="./product.css" />
   <link rel="stylesheet" href="./shop.css" />
   <link rel="stylesheet" href="./automation.css" />
+  <link rel="stylesheet" href="./douyin-cli-console.css" />
+  <link rel="stylesheet" href="./studio.css" />
+  <link rel="stylesheet" href="./pulse.css" />
+  <link rel="stylesheet" href="./autopilot.css" />
+  <link rel="stylesheet" href="./growth.css" />
+  <link rel="stylesheet" href="./advisor.css" />
+  <link rel="stylesheet" href="./advisor-lab.css" />
+  <link rel="stylesheet" href="./phone-pair.css" />
 </head>
 <body>
   <div class="shell">
@@ -17,9 +26,13 @@
       <div class="workspace-label">工作区 <span class="online-dot"></span> 本地模式</div>
       <nav id="nav" aria-label="主导航">
         <button class="nav-item active" data-page="home"><span class="nav-icon">⌂</span> 总览</button>
+        <button class="nav-item" data-page="advisor"><span class="nav-icon"></span> 涨粉决策</button>
+        <button class="nav-item" data-page="growth"><span class="nav-icon"></span> 涨粉实验室</button>
+        <button class="nav-item" data-page="autopilot"><span class="nav-icon"></span> AI 自主运营</button>
         <button class="nav-item" data-page="shop"><span class="nav-icon">▧</span> 电商选品 <small class="nav-new">NEW</small></button>
         <div class="nav-caption">内容运营</div>
         <button class="nav-item" data-page="operations"><span class="nav-icon">⚡</span> 运营任务中心 <small class="nav-new">NEW</small></button>
+        <button class="nav-item" data-page="douyin"><span class="nav-icon">◈</span> 抖音工作台</button>
         <button class="nav-item" data-page="account"><span class="nav-icon">◉</span> 账号诊断</button>
         <button class="nav-item" data-page="research"><span class="nav-icon">⌕</span> 推荐流研究</button>
         <button class="nav-item" data-page="ideas"><span class="nav-icon">✳</span> 选题与脚本</button>
@@ -38,10 +51,11 @@
         <button class="nav-item" data-page="settings"><span class="nav-icon">⚙</span> 账号与设置</button>
         <button class="nav-item" data-page="live"><span class="nav-icon">⌘</span> 应用接入</button>
       </nav>
-      <div class="sidebar-bottom"><div class="profile-mini"><div class="avatar">蜂</div><div><b id="side-account">我的账号</b><small>个人创作空间</small></div><button class="icon-button" data-go="settings" aria-label="账号设置">⚙</button></div><div class="sidebar-foot">v4.2.0 · 内容与电商工作台</div></div>
+      <div class="sidebar-bottom"><div class="profile-mini"><div class="avatar">蜂</div><div><b id="side-account">我的账号</b><small>个人创作空间</small></div><button class="icon-button" data-go="settings" aria-label="账号设置">⚙</button></div><div class="sidebar-foot">豆蜂工作台 · v4.6.0</div></div>
     </aside>
+    <button class="nav-scrim" data-action="sidebar-toggle" aria-label="关闭导航"></button>
     <main class="main">
-      <header class="topbar"><div class="crumb"><button class="icon-button mobile-menu" data-action="sidebar-toggle" aria-label="打开导航">☰</button><span>工作区</span><i>/</i><b id="page-title">总览</b></div><div class="top-actions"><button class="button button-light global-search" data-open-search aria-label="搜索整个工作区，快捷键 Ctrl K">⌕ 搜索 <kbd>Ctrl K</kbd></button><span class="connection" id="connection-status"><span class="status-dot"></span>正在连接本地服务</span></div></header>
+      <header class="topbar"><div class="crumb"><button class="icon-button mobile-menu" data-action="sidebar-toggle" aria-label="切换导航">☰</button><span>工作区</span><i>/</i><b id="page-title">总览</b></div><div class="top-actions"><button class="button button-light global-search" data-open-search aria-label="搜索整个工作区，快捷键 Ctrl K">⌕ 搜索 <kbd>Ctrl K</kbd></button><button type="button" class="connection" id="connection-status" title="载入最新工作区数据"><span class="status-dot"></span>正在连接本地服务</button></div></header>
       <div id="sync-status" class="sync-status">
         <span data-sync-message role="status" aria-live="polite">正在读取工作区…</span>
         <div class="sync-actions">

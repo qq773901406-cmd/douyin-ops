@@ -1,4 +1,4 @@
-import { copyFile, mkdir, readFile, realpath, rmdir, stat, unlink } from 'node:fs/promises';
+import { chmod, copyFile, mkdir, readFile, realpath, rmdir, stat, unlink } from 'node:fs/promises';
 import { constants } from 'node:fs';
 import { createHash, randomUUID } from 'node:crypto';
 import { basename, extname, isAbsolute, join, resolve } from 'node:path';
@@ -65,6 +65,26 @@ async function localFile(path, extensions) {
 }
 const images = new Set(['.png', '.jpg', '.jpeg', '.webp']);
 const videos = new Set(['.mp4', '.mov', '.mkv', '.webm', '.m4v']);
+
+// This is evidence of an observation, not a screenshot or a submission intent.
+// Structure validation cannot authenticate platform content; the caller must
+// describe the actual user submission and independently verified result.
+async function browserObservation(path, title) {
+  const source = await localFile(path, new Set(['.json']));
+  if (source.size > 4 * 1024 * 1024) fail('浏览器观察证据超过 4 MiB。');
+  const raw = await readFile(source.path);
+  if (createHash('sha256').update(raw).digest('hex') !== source.sha256) fail('浏览器观察证据读取期间发生变化。');
+  let document;
+  try { document = JSON.parse(raw.toString('utf8').replace(/^\uFEFF/, '')); }
+  catch { fail('浏览器观察证据必须是有效 JSON。'); }
+  const observation = document?.observation ?? document;
+  if (!observation || typeof observation !== 'object' || Array.isArray(observation)
+    || typeof observation.observation_id !== 'string' || !/^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$/i.test(observation.observation_id)
+    || typeof observation.text !== 'string' || !/^@vom \d+/m.test(observation.text) || !/RootWebArea\b/.test(observation.text)
+    || !observation.text.normalize('NFC').includes(title)) fail('需要真实 BrowserSkill observe 或 cooperate.observation 的 observation_id 和含本条标题的可见 DOM 文本。');
+  if (document?.truncated === true || observation.truncated === true) fail('浏览器观察证据已截断，请保存完整观察结果。');
+  return { ...source, observationId: observation.observation_id };
+}
 
 // Local workflow state only. This class never opens a browser or submits a video.
 export class BilibiliWorkflow {
@@ -167,6 +187,57 @@ export class BilibiliWorkflow {
       job.status = status;
       job.receipt = { ...job.receipt, ...(link || {}), observedAt: now(), evidence: proof, note: detail };
       event(job, status, detail);
+      return job;
+    });
+    return result.result;
+  }
+  async recordUserSubmission(id, { accountName, accountUid, browserId, status, url, evidenceJson, note }) {
+    if (!['submitted', 'published'].includes(status)) fail('用户投稿登记结果只能是 submitted 或 published。');
+    const link = videoUrl(url);
+    const observedAccount = { name: text(accountName, '当前可见账号', 100), uid: text(accountUid, '当前可见 UID', 20) };
+    if (!/^[1-9]\d{0,19}$/.test(observedAccount.uid)) fail('当前可见 UID 必须为数字。');
+    const observedBrowser = text(browserId, '当前浏览器实例', 200);
+    const detail = text(note, '用户实际提交及平台核实说明', 2000);
+    if (!/用户/.test(detail) || !/亲自|手动|自行/.test(detail) || !/提交|投稿/.test(detail) || !/核实|核对|观察/.test(detail)) fail('说明必须明确用户亲自或手动投稿，以及已核实的平台结果；不能倒填 Agent 提交意图。');
+    const result = await this.store.update(async state => {
+      const job = state.jobs.find(j => j.id === id);
+      if (!job) fail('未找到这条 B 站流程记录。');
+      const recorded = ['submitted', 'published'].includes(job.status) && job.receipt?.actor === 'user';
+      if (job.status !== 'prepared' && !recorded) fail(`当前状态 ${job.status} 不允许登记用户投稿；submitting / uncertain 必须保留原保护。`);
+      if (job.receipt?.bvid && job.receipt.bvid !== link.bvid) fail('作品编号与已保存的用户投稿回执不一致。');
+      if (job.attempt || job.history.some(entry => entry.action === 'begin-submit')) fail('已有 Agent 提交意图，不能改写为用户投稿。');
+      if (job.account.name !== observedAccount.name || (job.account.uid && job.account.uid !== observedAccount.uid) || job.browserId !== observedBrowser) fail('当前可见账号、UID 或浏览器与准备记录不一致。');
+      if (recorded && (job.receipt.accountObserved?.name !== observedAccount.name || job.receipt.accountObserved?.uid !== observedAccount.uid || job.receipt.browserObserved !== observedBrowser)) fail('当前账号或浏览器与用户投稿回执不一致。');
+      rejectDuplicate(duplicate(state.jobs, job));
+      // A UID newly visible after preparation must also participate in duplicate
+      // detection, and remain bound even if the account nickname later changes.
+      rejectDuplicate(duplicate(state.jobs, { ...job, account: { ...job.account, uid: observedAccount.uid } }));
+      if (state.jobs.some(other => other.id !== id && other.receipt?.bvid === link.bvid)) fail('该作品编号已经登记到另一条任务，不能重复归属。');
+      for (const path of [job.video.sourcePath, job.video.path]) {
+        const asset = await localFile(path, videos);
+        if (asset.sha256 !== job.video.sha256) fail('原视频或准备副本的 SHA-256 不一致，不能登记用户投稿。');
+      }
+      const source = await browserObservation(evidenceJson, job.title);
+      // Exact retries and attempts to downgrade an already public work do not
+      // add evidence/history or change the first observed timestamp.
+      if (recorded && (job.status === status || job.status === 'published')) return job;
+      const directory = join(this.directory, 'evidence');
+      await mkdir(directory, { recursive: true });
+      const saved = join(directory, `${randomUUID()}.json`);
+      await copyFile(source.path, saved, constants.COPYFILE_EXCL);
+      if (await hashFile(saved) !== source.sha256 || await hashFile(source.path) !== source.sha256) {
+        await unlink(saved); fail('浏览器观察证据复制期间发生变化。');
+      }
+      await chmod(saved, 0o444);
+      const observedAt = now();
+      const proof = { kind: 'browser-observation-json', path: saved, sha256: source.sha256, observationId: source.observationId, readOnly: true };
+      const previous = job.receipt;
+      if (!job.account.uid) job.account.uid = observedAccount.uid;
+      job.status = status;
+      job.receipt = { ...link, actor: 'user', observedAt, accountObserved: observedAccount, browserObserved: observedBrowser, evidence: proof, note: detail,
+        ...(previous ? { previousObservations: [...(previous.previousObservations || []), { status: 'submitted', observedAt: previous.observedAt, evidence: previous.evidence, note: previous.note }] } : {}) };
+      event(job, 'record-user-submission', detail);
+      Object.assign(job.history.at(-1), { actor: 'user', observedAt, status });
       return job;
     });
     return result.result;

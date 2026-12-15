@@ -43,6 +43,11 @@ export class LegacyJobBridge {
     for (const task of state.tasks.filter(task => task.idempotencyKey?.startsWith(prefix))) {
       if (!activeIds.has(task.idempotencyKey.slice(prefix.length)) && (task.enabled || task.status === 'running')) await this.runner.cancel(task.id);
     }
+    // An empty legacy ledger has no results to persist. Still reconcile removed tasks above.
+    if (jobs.length === 0) {
+      this.lastError = '';
+      return { jobs, scheduler: { running: !!this.timer, error: '' } };
+    }
     for (const job of jobs) {
       const key = `${prefix}${job.id}`;
       let task = state.tasks.find(item => item.idempotencyKey === key);

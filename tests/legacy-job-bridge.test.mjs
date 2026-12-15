@@ -18,6 +18,18 @@ async function fixture(t, { execute, clock = () => new Date('2026-10-23T22:00:00
   return { jobsStore, runner, bridge };
 }
 
+test('空的旧队列不会反复申请写锁，仍能停用已移除的计划', async t => {
+  const { jobsStore, runner, bridge } = await fixture(t);
+  await bridge.sync();
+  assert.equal((await runner.snapshot()).tasks[0].enabled, true);
+  await jobsStore.update(jobs => { jobs.length = 0; });
+  jobsStore.update = async () => assert.fail('空队列不能申请写锁');
+  const result = await bridge.sync();
+  assert.deepEqual(result.jobs, []);
+  assert.equal((await runner.snapshot()).tasks[0].enabled, false);
+  assert.equal((await bridge.sync()).scheduler.error, '');
+});
+
 test('旧单次计划创建真实本地任务，回执自动回写旧入口，单次完成后暂停', async t => {
   const { jobsStore, runner, bridge } = await fixture(t, { getBinding: async () => ({ browserId: 'current-browser', accountId: 'account' }) });
   await bridge.sync(); const tasks = (await runner.snapshot()).tasks;

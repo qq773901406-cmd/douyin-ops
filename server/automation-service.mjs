@@ -1,6 +1,6 @@
-import { mkdir, readdir, readFile, stat, realpath, copyFile, open, unlink } from 'node:fs/promises';
+import { chmod, mkdir, readdir, readFile, stat, realpath, copyFile, open, unlink } from 'node:fs/promises';
 import { constants } from 'node:fs';
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { basename, extname, isAbsolute, join, resolve } from 'node:path';
 import { JsonStore } from '../workbuddy/connector/lib/json-store.mjs';
 import { defaultAutomation, normalizeAutomation, nextSlot, nextReadySlot, shanghaiDay, validatePublishText, validateContentDeclaration, editableStatuses } from '../shared/automation-model.mjs';
@@ -11,6 +11,39 @@ const error = (message, status = 400) => Object.assign(new Error(message), { sta
 const videoExtensions = new Set(['.mp4', '.mov', '.webm']);
 const stamp = () => new Date().toISOString();
 const TICK_INTERVAL_MS = 15000;
+const observedDigest = value => createHash('sha256').update(JSON.stringify(value)).digest('hex');
+const observedText = (value, label) => {
+  if (typeof value !== 'string' || !value.trim() || value.length > 2000) throw error(`${label}需要非空文本，最长 2000 字。`);
+  return value.trim();
+};
+function observedWorkUrl(value, required = false) {
+  if (!value && !required) return '';
+  let url; try { url = new URL(value); } catch {}
+  if (!url || url.protocol !== 'https:' || !['www.douyin.com', 'douyin.com'].includes(url.hostname) || url.port || url.username || url.password || !/^\/video\/\d+\/?$/.test(url.pathname)) throw error('请提供本条真实的 https://www.douyin.com/video/数字编号 作品链接。');
+  return `https://www.douyin.com/video/${url.pathname.split('/')[2]}`;
+}
+function ownsObservedWork(item, url) {
+  const workId = url.split('/').at(-1);
+  if ([item.platformWorkId, item.boundWorkId].some(value => value && String(value) === workId)) return true;
+  return [item.publishedUrl, item.platformUrl, item.boundUrl].some(value => {
+    try { return !!value && observedWorkUrl(value) === url; } catch { return false; }
+  });
+}
+async function readObservedEvidence(path, title) {
+  if (typeof path !== 'string' || !isAbsolute(path) || /^\\\\/.test(path)) throw error('观察证据需要本机 JSON 的完整路径。');
+  const source = await realpath(path), info = await stat(source);
+  if (/^\\\\/.test(source) || extname(source).toLowerCase() !== '.json' || !info.isFile() || !info.size || info.size > 4 * 1024 ** 2) throw error('观察证据必须是非空、至多 4 MiB 的本机 JSON 文件。');
+  const raw = await readFile(source); let value;
+  try { value = JSON.parse(raw.toString('utf8').replace(/^\uFEFF/, '')); } catch { throw error('观察证据不是有效 JSON。'); }
+  const observation = value?.observation ?? value;
+  if (!observation || typeof observation !== 'object' || Array.isArray(observation)
+    || !/^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$/i.test(observation.observation_id || '')
+    || typeof observation.text !== 'string' || !/^@vom \d+/m.test(observation.text) || !/RootWebArea\b/.test(observation.text)
+    || !observation.text.normalize('NFC').includes(title.normalize('NFC')) || value.truncated === true || observation.truncated === true) throw error('需要完整 BrowserSkill observation_id 和含本条标题的可见 DOM 文本。');
+  // These checks establish the evidence format, not platform truth. The caller
+  // must inspect the current draft, video preview and publication settings.
+  return { source, sha256: createHash('sha256').update(raw).digest('hex'), observationId: observation.observation_id };
+}
 function log(state, id, message) { state.events.push({ id: randomUUID(), itemId: id || '', at: stamp(), message }); state.events = state.events.slice(-300); }
 function declarationFor(input, item = {}) {
   const previous = validateContentDeclaration(item.contentDeclaration);
@@ -107,11 +140,12 @@ export class AutomationService {
     });
     return { added, found: entries.length };
   }
-  async importDraft(input, revision) {
+  async importDraft(input, revision, verifyCopy) {
     const { value, revision: actual } = await this.store.read();
     if (revision !== actual) throw error('队列已有更新，请刷新后导入。', 409);
     if (!value.config.folder) throw error('请先在自动发布中设置视频文件夹。');
     const draftId = String(input?.draftId || '');
+    if (draftId && value.items.some(i => i.sourceDraftId === draftId)) throw error('该草稿已在自动发布队列中，请查看原记录。', 409);
     const asset = String(input?.asset || '').trim();
     if (!asset || !isAbsolute(asset)) throw error('草稿缺少有效的素材路径。');
     const ext = extname(asset).toLowerCase();
@@ -131,9 +165,12 @@ export class AutomationService {
     try {
       const copied = await stat(target);
       const incoming = { id: randomUUID(), sourceDraftId: draftId, sourcePath: target, fileName: basename(target), sourceSize: copied.size, sourceMtime: copied.mtimeMs, title: content.title, caption: content.caption, contentDeclaration, ...(input.aiGenerated === true ? { aiGenerated: true } : {}), status: 'pending', scheduledAt: '', approval: null, createdAt: stamp(), message: '已从工作台草稿导入，请预览并审批。' };
-      await this.update(revision, state => {
+      await this.update(revision, async state => {
         if (draftId && state.items.some(i => i.sourceDraftId === draftId)) throw error('该草稿已在自动发布队列中。', 409);
         if (state.items.length >= 2000) throw error('队列已达到 2000 条，请先归档历史记录。');
+        // An upload or the workspace may change while the file is being copied.
+        // Validate the actual pending copy before it becomes visible in the queue.
+        if (verifyCopy) await verifyCopy(target);
         state.items.push(incoming);
         log(state, incoming.id, `已从工作台草稿导入「${content.title}」，请在每日自动发布中预览并审批。`);
       });
@@ -164,6 +201,7 @@ export class AutomationService {
     const content = validatePublishText(input.title, input.caption);
     await this.update(revision, state => {
       const item = state.items.find(i => i.id === id);
+      if (item?.observedSubmission) throw error('本条已有观察续交意图，不能编辑或解除提交保护。', 409);
       if (!item || !editableStatuses.includes(item.status)) throw error('请先撤销批准，或选择待审批条目。', 409);
       Object.assign(item, content, { contentDeclaration: declarationFor(input, item), status: 'pending', approval: null, scheduledAt: '', message: '' }); log(state, id, '已保存待审批内容。');
     });
@@ -174,6 +212,7 @@ export class AutomationService {
     if (expectedSha256 !== undefined && (typeof expectedSha256 !== 'string' || !/^[a-f0-9]{64}$/.test(expectedSha256))) throw error('验收视频 SHA256 必须是 64 位小写十六进制。');
     const current = await this.store.read(); if (current.revision !== revision) throw error('队列已有更新，请刷新后审批。', 409);
     const { config, items } = current.value, item = items.find(i => i.id === id);
+    if (item?.observedSubmission) throw error('本条已有观察续交意图，不能重新审批。', 409);
     if (!item || !editableStatuses.includes(item.status)) throw error('此条目不能再次批准。', 409);
     if (!config.accountId || !config.verifiedAt || !config.browserId) throw error('请先检查浏览器并识别目标抖音号。');
     const content = validatePublishText(input.title, input.caption);
@@ -206,6 +245,7 @@ export class AutomationService {
   async cancel(id, revision) {
     await this.update(revision, state => {
       const item = state.items.find(i => i.id === id);
+      if (item?.observedSubmission) throw error('本条已有观察续交意图，不能撤销或解除提交保护。', 409);
       if (!item || !['pending', 'approved', 'failed', 'missed', 'cancelled'].includes(item.status)) throw error('正在执行或已有发布结果的记录不能撤销，请先核实结果。', 409);
       item.status = 'pending'; item.approval = null; item.scheduledAt = ''; item.message = '已撤销批准，可重新编辑。'; log(state, id, item.message);
     });
@@ -219,11 +259,96 @@ export class AutomationService {
     }
     await this.update(revision, state => {
       const item = state.items.find(i => i.id === id);
+      if (item?.observedSubmission) throw error('本条已有观察续交意图，请使用 finish-observed-submit 保存同一意图的真实回执。', 409);
       if (!item || !['uncertain', 'submitted'].includes(item.status)) throw error('此记录不需要人工核实。', 409);
       if (input.result === 'published') { item.status = 'published'; item.publishedUrl = url; item.message = '用户已核实发布结果。'; }
       else { item.status = 'pending'; item.approval = null; item.scheduledAt = ''; item.message = '用户确认未发布，需重新审批后执行。'; }
       log(state, id, item.message);
     });
+  }
+  async saveObservedEvidence(source) {
+    const directory = join(this.directory, 'evidence');
+    await mkdir(directory, { recursive: true });
+    const path = join(directory, `${randomUUID()}.json`);
+    await copyFile(source.source, path, constants.COPYFILE_EXCL);
+    if (await hashFile(path) !== source.sha256 || await hashFile(source.source) !== source.sha256) {
+      await unlink(path); throw error('浏览器观察证据复制期间发生变化。');
+    }
+    await chmod(path, 0o444);
+    return { kind: 'browser-observation-json', path, sha256: source.sha256, observationId: source.observationId, readOnly: true };
+  }
+  // Bookkeeping only: the caller has recovered and inspected the SAME platform
+  // draft. Neither method starts the scheduler or calls a browser/publisher.
+  async beginObservedSubmit(id, input, revision) {
+    if (!input || ['reviewed', 'draftVideoConfirmed', 'noSubmissionObserved', 'publicVisible', 'immediateVisible'].some(key => input[key] !== true)) throw error('请先实际核实原草稿视频预览、完整文案、AI 声明、公开可见和立即发布，确认尚未投稿。');
+    const content = validatePublishText(input.title, input.caption);
+    const authorization = observedText(input.authorization, '本条既有用户授权'), note = observedText(input.note, '原草稿恢复与核实说明');
+    if (!/^[a-f0-9]{64}$/.test(input.expectedSha256 || '')) throw error('需要本条验收视频的 SHA256。');
+    if (this.busy || this.stopping) throw error('发布执行器尚未完全退出，不能登记续交意图。', 409);
+    const release = await this.lease();
+    try {
+      await this.checkDailyProduction(input.accountId);
+      const saved = await this.update(revision, async state => {
+        const item = state.items.find(row => row.id === id), a = item?.approval;
+        if (!item || item.status !== 'failed' || item.submitStartedAt || item.observedSubmission) throw error('仅允许尚无提交意图的原 failed 条目登记一次观察续交；已有意图不能重试。', 409);
+        if (!/浏览器步骤 fill 未完成/.test(item.message || '') || !/reason=cooperation_sync_required/.test(item.message) || !/effectState=unknown/.test(item.message)) throw error('只允许已核实的 fill 协作中断恢复原草稿，不能恢复上传或其他未知步骤。', 409);
+        if (item.evidence || ['publishedUrl', 'platformWorkId', 'platformUrl', 'boundWorkId', 'boundUrl', 'reconciledAt', 'reconciledResult'].some(key => item[key])) throw error('本条已有平台作品、提交证据或核实记录，不能新增提交意图。', 409);
+        if (state.config.enabled || !state.config.verifiedAt || state.config.accountId !== input.accountId || state.config.browserId !== input.browserId) throw error('发布必须保持暂停，当前已核验账号和浏览器必须与本次一致。', 409);
+        if (!a || a.accountId !== input.accountId || a.browserId !== input.browserId || a.sha256 !== input.expectedSha256
+          || a.title !== content.title || a.caption !== content.caption || item.title !== a.title || item.caption !== a.caption
+          || validateContentDeclaration(input.contentDeclaration) !== validateContentDeclaration(a.contentDeclaration)
+          || validateContentDeclaration(item.contentDeclaration) !== validateContentDeclaration(a.contentDeclaration)
+          || a.scheduledAt !== item.scheduledAt || !Number.isFinite(Date.parse(a.scheduledAt))
+          || (a.scheduleMode || 'daily-time') !== (item.scheduleMode || 'daily-time')) throw error('原审批、账号、浏览器、文案、AI 声明或素材哈希不一致。', 409);
+        if (state.items.some(row => row.id !== id && ['approved', 'running', 'uncertain'].includes(row.status))) throw error('还有其他已批准、运行中或结果不明的条目，不能续交。', 409);
+        if (state.items.some(row => row.id !== id && row.approval?.accountId === a.accountId && row.approval?.sha256 === a.sha256 && ['approved', 'running', 'submitted', 'published', 'uncertain'].includes(row.status))) throw error('同账号相同视频已有提交或发布记录，不能重复续交。', 409);
+        const today = shanghaiDay(Date.now());
+        if (state.items.some(row => row.id !== id && row.approval?.accountId === a.accountId && ['submitted', 'published'].includes(row.status) && shanghaiDay(Date.parse(row.submitStartedAt || row.startedAt || row.scheduledAt)) === today)) throw error('该账号今天已有提交记录，不能再次续交。', 409);
+        const asset = await realpath(a.asset);
+        if (!isInside(await realpath(this.mediaDir), asset) || await hashFile(asset) !== a.sha256 || await hashFile(await this.sourceFile(item, state.config.folder)) !== a.sha256) throw error('原视频或审批素材副本的 SHA256 已变化。', 409);
+        const source = await readObservedEvidence(input.evidenceJson, item.title);
+        const proof = await this.saveObservedEvidence(source);
+        const at = stamp();
+        const previousExecution = Object.fromEntries(['status', 'startedAt', 'submitStartedAt', 'finishedAt', 'message', 'evidence', 'publishedUrl'].filter(key => Object.hasOwn(item, key)).map(key => [key, structuredClone(item[key])]));
+        item.observedSubmission = { intentId: randomUUID(), actor: 'agent-browser', startedAt: at, approvalHash: observedDigest(a), sourceDraftId: item.sourceDraftId || '', accountId: a.accountId, browserId: a.browserId, sha256: a.sha256, authorization, note, evidence: proof, previousExecution, outcome: null, receipts: [] };
+        item.status = 'running'; item.startedAt = at; item.submitStartedAt = at;
+        delete item.finishedAt;
+        item.message = '已记录同一草稿的单次观察续交意图；调度保持暂停，结果不明时禁止再次点击或重试。';
+        log(state, id, item.message);
+        return structuredClone(item);
+      });
+      return saved.result;
+    } finally { await release(); }
+  }
+  async finishObservedSubmit(id, input, revision) {
+    if (!input || !['submitted', 'published', 'uncertain'].includes(input.status) || typeof input.intentId !== 'string') throw error('需要同一 intentId 和 submitted/published/uncertain 结果。');
+    const note = observedText(input.note, '本条实际平台观察结果');
+    const url = observedWorkUrl(input.url, input.status === 'published');
+    const release = await this.lease();
+    try {
+      const saved = await this.update(revision, async state => {
+        const item = state.items.find(row => row.id === id), intent = item?.observedSubmission;
+        if (!item || !intent || intent.intentId !== input.intentId || intent.actor !== 'agent-browser' || !['running', 'uncertain', 'submitted', 'published'].includes(item.status)) throw error('没有可收束的同一观察续交意图，不能补造提交过程。', 409);
+        if (state.config.enabled) throw error('发布调度必须保持暂停才能保存观察续交结果。', 409);
+        if (state.config.accountId !== intent.accountId || state.config.browserId !== intent.browserId) throw error('当前账号或浏览器绑定已变化，不能归档到不同绑定。', 409);
+        if (observedDigest(item.approval) !== intent.approvalHash || item.submitStartedAt !== intent.startedAt || (item.sourceDraftId || '') !== intent.sourceDraftId) throw error('审批或提交意图绑定已变化，不能归档到另一任务。', 409);
+        const existingUrl = intent.receipts.findLast(receipt => receipt.url)?.url || '';
+        if (url && existingUrl && url !== existingUrl || item.publishedUrl && url && observedWorkUrl(item.publishedUrl) !== url) throw error('作品链接与本意图已有回执不一致。', 409);
+        if (url && state.items.some(row => row.id !== id && ownsObservedWork(row, url))) throw error('该作品链接已归属另一条队列记录。', 409);
+        if (item.status === 'published' && input.status !== 'published' || item.status === 'submitted' && input.status === 'uncertain') throw error('已确认的提交或发布结果不能降级。', 409);
+        const source = await readObservedEvidence(input.evidenceJson, item.title);
+        if (intent.outcome === input.status && (url || existingUrl) === existingUrl) return structuredClone(item);
+        const proof = await this.saveObservedEvidence(source), at = stamp();
+        const receipt = { actor: 'agent-browser', intentId: intent.intentId, status: input.status, observedAt: at, evidence: proof, note, ...(url ? { url } : {}) };
+        intent.outcome = input.status; intent.receipts.push(receipt);
+        item.status = input.status; item.finishedAt = at; item.message = note;
+        item.evidence = { ...proof, actor: 'agent-browser', observedAt: at, intentId: intent.intentId };
+        if (url) item.publishedUrl = url;
+        log(state, id, `观察续交回执 ${input.status}：${note}`);
+        return structuredClone(item);
+      });
+      return saved.result;
+    } finally { await release(); }
   }
   async toggle(enabled, revision) {
     if (typeof enabled !== 'boolean') throw error('开关值无效。');

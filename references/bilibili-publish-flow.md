@@ -93,6 +93,16 @@ node scripts/bilibili-workflow.mjs finish --id <任务ID> --status published --u
 
 只执行与当前结果相符的命令；已记录 `submitted` 的任务可在核实通过后升为 `published`。响应丢失时使用 `finish --status uncertain --evidence ... --note ...`，省略 `--url`，不重传或重按投稿。
 
+### 用户自行完成投稿后的登记
+
+若本条仍为 `prepared`，但用户已亲自完成最终投稿，先实际核对账号、作品链接及审核状态，再用下列命令登记既有结果。不要倒填 `begin-submit`、重传视频或再次点击投稿：
+
+```text
+node scripts/bilibili-workflow.mjs record-user-submission --id <原准备任务ID> --account-name "<当前可见昵称>" --account-uid <当前可见UID> --browser-id <当前实例> --status <submitted|published> --url "<已核实作品链接>" --evidence-json "<真实BrowserSkill观察JSON完整路径>" --note "用户亲自投稿；已核实本条账号、标题、作品编号及平台状态，具体证据为……"
+```
+
+`--evidence-json` 仅供此命令使用；接受实际 `observe` 的 `{observation_id,text}` 或 `cooperate` 的 `observation` 对象，要求完整可见 DOM 文本含本条标题。命令校验原视频及准备副本哈希、账号与浏览器，保存只读 JSON 副本、SHA-256 和观察 ID，标为 `browser-observation-json`，不是截图。结构检查不能验证平台内容真实性，执行者仍须依据实际页面核实 URL 和发布状态。回执记录 `actor: user` 与当前 `observedAt`，不伪造先前提交意图。仅接受原 `prepared` 任务或本命令已登记的同一 BVID；同结果重放不重复记账，可将本命令的 `submitted` 升为 `published`，不能更换 BVID 或降级。`submitting`、`uncertain` 及其他命令的保护保持不变。
+
 恢复时 `show --id ...`，再到平台查看已有作品和草稿。`submitting` 与 `uncertain` 先核实；有 BVID 就沿用并保存结果。只有用户明确确认完全未投稿、平台核实也无对应作品时，才能执行 `confirm-not-submitted --id ... --authorization "<本次确认>" --evidence ... --note ...`，之后重新准备。已取得 BVID 的记录不支持此回退。
 
 尚未开始提交的清单需要改视频、文案或账号时，先 `abandon --id ... --note "修改清单"`，再 `prepare` 新清单。不要直接改 `jobs.json`、清锁或用工作区导入制造授权。

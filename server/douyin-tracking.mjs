@@ -366,7 +366,7 @@ export class DouyinTracking {
     finally { try { if (release) await release(); } finally { this.busy = false; } }
   }
 
-  async performChecks(ref, { automatic = false } = {}) {
+  async performChecks(ref, { automatic = false, windowIds } = {}) {
     const results = [];
       let targets = (await this.targets()).filter(target => ref ? target.ref === ref : target.boundWorkId || automaticStatuses.has(target.status));
       if (ref && !targets.length) throw fail('没有可回采的提交记录。');
@@ -383,6 +383,10 @@ export class DouyinTracking {
           results.push({ ref: target.ref, error: '作品与当前已确认的账号或浏览器不同，本轮未打开其他窗口。' });
           return false;
         });
+      }
+      if(windowIds){
+        targets=targets.filter(t=>t.boundWorkId&&windowIds.has(t.boundWorkId));
+        if(!targets.length)return {results:[],projections:[]};
       }
       let batch;
       if (targets.length && typeof this.collectBatch === 'function') {
@@ -416,11 +420,27 @@ export class DouyinTracking {
           results.push({ ref: target.ref, ...result });
         } catch (error) { results.push({ ref: target.ref, error: error.message }); }
       }
-      const projections = await this.projectPending(ref);
+      const projections = windowIds ? [] : await this.projectPending(ref);
+      if(windowIds)for(const target of targets)projections.push(...await this.projectPending(target.ref));
       this.error = [...results, ...projections].filter(row => row.error).map(row => `${row.ref}：${row.error}`).join('\n');
       return { results, projections };
   }
 
+  // Window reviews only inspect existing, already bound targets under the
+  // current automatic tracking authorization. Never discover new targets here.
+  async collectWindow(ids){
+    if(!ids.length||this.busy||this.stopping)return;
+    this.busy=true;
+    let release;
+    try{
+      const matched=(await this.targets()).some(t=>t.boundWorkId&&ids.includes(t.boundWorkId));
+      if(!matched)return;
+      release=await this.automation.lease();
+      if(!(await this.store.read()).value.config?.enabled)return;
+      const {results}=await this.performChecks('',{automatic:true,windowIds:new Set(ids)});
+      return {failed:results.some(r=>r.error)};
+    }finally{try{await release?.();}finally{this.busy=false;}}
+  }
   async checkNow(ref) {
     if (this.busy || this.stopping) throw fail('回采正在执行或已停止，请稍后再试。', 503);
     if (typeof this.inspect !== 'function' && typeof this.collectBatch !== 'function') throw fail('尚未接入已验证的抖音页面读取器。', 503);

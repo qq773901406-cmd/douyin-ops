@@ -1,0 +1,64 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, viewport-fit=cover">
+  <meta name="theme-color" content="#111222">
+  <title>落日海岸 ｜ SUNSET COAST · 豆蜂车会</title>
+  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 40 40'%3E%3Crect width='40' height='40' rx='9' fill='%23111222'/%3E%3Cpath d='M4 30 15 10H24L13 30ZM17 30 28 10H37L26 30Z' fill='%23ebff47'/%3E%3C/svg%3E">
+  <link rel="stylesheet" href="./coast.css">
+  <script type="module" src="./coast.js"></script>
+</head>
+<body data-mode="load">
+  <canvas id="scene" aria-label="落日海岸，三维公路竞速"></canvas>
+  <div class="vignette"></div>
+  <div class="top">
+    <div class="brand"><svg viewBox="0 0 72 36" width="50" aria-hidden="true"><path fill="currentColor" d="M0 34 18 2H41L36 11H22L20 15H31L26 23H15L9 34ZM26 34 44 2H71L66 11H49L46 16H60L55 24H42L36 34Z"/></svg> MOTOR CLUB</div>
+    <nav>
+      <button id="view" aria-label="切换镜头 (C)" title="切换镜头 C"><svg viewBox="0 0 24 24"><path d="M3 7h4l2-3h6l2 3h4v13H3z"/><circle cx="12" cy="13" r="4"/></svg></button>
+      <button id="sound" aria-label="音效" aria-pressed="false" title="音效 M"><svg viewBox="0 0 24 24"><path d="M3 9h4l6-5v16l-6-5H3z"/><path class="on" d="M16 8q4 4 0 8M19 5q7 7 0 14"/><path class="off" d="m17 10 5 5m-5 0 5-5"/></svg></button>
+      <button id="full" aria-label="全屏" title="全屏"><svg viewBox="0 0 24 24"><path d="M9 4H4v5m0 6v5h5m6 0h5v-5m0-6V4h-5"/></svg></button>
+      <button id="pause" aria-label="暂停 (Esc)" title="暂停 Esc"><svg viewBox="0 0 24 24"><path stroke-width="4" d="M8 4v16m8-16v16"/></svg></button>
+    </nav>
+  </div>
+  <div id="loading" role="status"><strong>SUNSET COAST</strong><p id="load-text">正在准备赛道…</p></div>
+  <section id="hero">
+    <div class="eyebrow"><span>01</span> 沿海冲刺<span class="divider"></span>2.74 KM</div>
+    <h1><span>SUNSET</span><span>COAST</span></h1>
+    <h2>落日海岸</h2>
+    <div class="buttons">
+      <button class="primary" id="go">开始比赛 <span>❯❯</span></button>
+      <button id="demo" class="ghost"><svg viewBox="0 0 24 24"><path fill="currentColor" d="M7 4v16l12-8z"/></svg>看试驾</button>
+    </div>
+    <p id="record"></p>
+  </section>
+  <div id="guide"><span><kbd>←</kbd><kbd>→</kbd> 转向</span><span><kbd>空格</kbd> 漂移</span><span><kbd>Shift</kbd> 氮气</span><span><kbd>↓</kbd> 制动</span><span><kbd>C</kbd> 镜头</span><em>自动加速</em></div>
+  <aside id="spec"><i></i> R / 06 <span>GT</span><p>V8 &nbsp; / &nbsp; RWD</p></aside>
+  <div id="hud">
+    <section class="race-head">
+      <div><b id="rank">6</b><em> / 6</em></div>
+      <div class="time"><strong id="clock">00:00.000</strong><span id="zone"></span></div>
+    </section>
+    <div class="route"><i></i><span></span></div>
+    <div class="dial"><div><i id="gear">1</i><b id="speed">000</b> <small>KM/H</small></div>
+      <div class="meter"><span id="fuel"></span></div><p>NITRO <b id="percent">75%</b></p>
+    </div>
+    <canvas id="map" width="360" height="440" aria-label="赛道弯道与车辆位置"></canvas>
+    <div id="notice" role="status"></div>
+  </div>
+  <div id="touch">
+    <div><button data-control="left" aria-label="左转">❮</button><button data-control="right" aria-label="右转">❯</button></div>
+    <div><button data-control="brake">制动</button><button data-control="drift">漂移</button><button data-control="boost">氮气</button></div>
+  </div>
+  <div id="watch"><span>实机试驾</span><button id="exit">退出 ✕</button></div>
+  <div id="count"></div>
+  <section class="sheet" id="stop">
+    <div class="eyebrow">PIT STOP</div><h2>比赛暂停</h2>
+    <button class="primary" id="resume">继续比赛</button><button class="secondary" id="restart">重新起跑</button><button class="secondary" id="home">返回首页</button>
+  </section>
+  <section class="sheet" id="result">
+    <div class="eyebrow" id="badge">FINISH</div><h2 id="result-title"></h2><p id="details"></p>
+    <button class="primary" id="again">再跑一次</button><button class="secondary" id="replay">冲线回放</button><button class="secondary" id="leave">返回首页</button>
+  </section>
+</body>
+</html>

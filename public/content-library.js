@@ -1,4 +1,4 @@
-import { esc, dialog, dateTime, csv } from './workspace-ui.js';
+import { esc, dialog, dateTime, csv, request } from './workspace-ui.js';
 import { collectionLabels, recordTitle, validateMetric } from '../workbuddy/connector/lib/workspace-actions.mjs';
 
 const specs = {
@@ -9,7 +9,7 @@ const specs = {
   metrics: [['mTitle', '视频标题'], ['plays', '播放量', 'number'], ['likes', '点赞', 'number'], ['mComments', '评论', 'number'], ['shares', '分享', 'number'], ['completion', '完播率（%）', 'number'], ['reflection', '复盘结论', 'textarea']]
 };
 
-export function createContentLibrary({ getState, save, render, notify, openVideo, openDraft, openProduct, remove }) {
+export function createContentLibrary({ getState, save, render, notify, openVideo, openDraft, openProduct, openPost, remove }) {
   let collection = 'records', query = '', category = '', page = 1;
   const perPage = 12;
   function matches(item, term) { return JSON.stringify(item).normalize('NFKC').toLocaleLowerCase().includes(term.normalize('NFKC').toLocaleLowerCase().trim()); }
@@ -50,12 +50,19 @@ export function createContentLibrary({ getState, save, render, notify, openVideo
   function search() {
     const el = dialog('搜索工作区', '<div class="field"><label for="global-query">标题、正文、角色或制作工具</label><input id="global-query" type="search" placeholder="输入关键词开始查找" autocomplete="off"></div><div id="global-results" class="search-results"></div>', { wide: true });
     const input = el.querySelector('input');
+    let originals, note = '正在读取图文…';
     const update = () => {
       const term = input.value.trim(); const all = [];
+      if (term) for (const item of originals?.posts || []) if (matches([item.title,item.caption,item.account],term)) all.push({key:'originals',item});
       if (term) for (const key of Object.keys(collectionLabels)) for (const item of getState()[key]) if (matches(item, term)) all.push({ key, item });
-      el.querySelector('#global-results').innerHTML = term ? `<p class="form-hint">共 ${all.length} 条匹配，最多显示 60 条。</p>${all.slice(0, 60).map(({ key, item }, index) => `<button class="search-result" data-result="${index}"><span class="pill">${collectionLabels[key]}</span><span>${esc(recordTitle(item))}</span><span>→</span></button>`).join('') || '<div class="empty">没有匹配内容</div>'}` : '<div class="empty">搜索覆盖选题、视频、发布草稿和运营记录。</div>';
-      for (const button of el.querySelectorAll('[data-result]')) button.onclick = () => { const found = all[Number(button.dataset.result)]; el.close(); edit(found.key, found.item.id); };
+      el.querySelector('#global-results').innerHTML = term ? `<p class="form-hint">共 ${all.length} 条匹配，最多显示 60 条。${note}</p>${all.slice(0, 60).map(({ key, item }, index) => `<button class="search-result" data-result="${index}"><span class="pill">${key==='originals'?'抖音图文':collectionLabels[key]}</span><span>${esc(recordTitle(item))}</span><span>→</span></button>`).join('') || '<div class="empty">没有匹配内容</div>'}` : '<div class="empty">搜索覆盖图文、选题、视频、发布草稿和运营记录。</div>';
+      for (const button of el.querySelectorAll('[data-result]')) button.onclick = () => {
+        const found = all[Number(button.dataset.result)]; el.close();
+        if(found.key==='originals') openPost(originals,found.item.key);
+        else edit(found.key, found.item.id);
+      };
     };
+    request('/api/original-posts').then(data=>{originals=data;note='';},()=>{note='图文暂未加载。';}).finally(()=>{if(el.open)update();});
     input.oninput = event => { if (!event.isComposing) update(); }; input.oncompositionend = update; update(); input.focus();
   }
   document.addEventListener('click', event => {
