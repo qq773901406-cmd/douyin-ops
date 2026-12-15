@@ -24,6 +24,7 @@ import { DouyinCliConsole } from './douyin-cli-console.mjs';
 import { createOriginalPosts } from './original-posts.mjs';
 import { listCoastCandidates } from './coast-series.mjs';
 import { AutopilotService } from './autopilot-service.mjs';
+import { TodayDesk } from './today-desk.mjs';
 import { createOpsAssistant } from '../integrations/dingtalk-superagent/ops-assistant.mjs';
 import { DingTalkStream } from '../integrations/dingtalk-superagent/stream-client.mjs';
 
@@ -64,6 +65,7 @@ const originals = createOriginalPosts({ runtimeDir });
 const autopilot = new AutopilotService(runtimeDir,{workspace:stateStore,originals,automation,dailyProduction,douyinOpen});
 const advisor=new GrowthAdvisor(runtimeDir,{autopilot,douyinOpen,tracking:douyinTracking});
 autopilot.advisor=advisor;
+const todayDesk=new TodayDesk(autopilot);
 const phoneReview=createPhoneReview({autopilot,workspace:stateStore,advisor});
 const opsAssistant = createOpsAssistant({runtimeDir,autopilot});
 const opsMessage = opsAssistant.createStreamHandler();
@@ -92,6 +94,9 @@ publicFiles.add('autopilot.js');
 publicFiles.add('autopilot.css');
 publicFiles.add('growth.css');
 publicFiles.add('growth.js');
+publicFiles.add('workspace-navigation.js');
+publicFiles.add('editor-desk.js');
+publicFiles.add('today-desk.js');
 for(const file of ['advisor.js','advisor.css','advisor-lab.js','advisor-lab.css','growth-report.js','phone-pair.js','phone-pair.css'])publicFiles.add(file);
 for(const file of ['growth-game.html','growth-game.js','growth-game.css'])publicFiles.add(file);
 for (const file of ['coast.html','coast.js','coast.css','coast-world.js','coast-race.js','coast-car.js','coast-land.js','coast-city.js','coast-sound.js','vendor/three.module.min.js','vendor/three-LICENSE.txt']) publicFiles.add(file);
@@ -155,6 +160,7 @@ const server = createServer(async (req, res) => {
         if(req.headers['sec-fetch-site']==='cross-site')throw Object.assign(new Error('请求来源不受信任。'),{status:403});
         if(url.search)throw Object.assign(new Error('不接受额外参数。'),{status:400});
         if(req.method==='GET'&&!route){sendJson(res,200,{ok:true,...await autopilot.snapshot()});return;}
+        if(req.method==='GET'&&route==='/today'){sendJson(res,200,{ok:true,...await todayDesk.view()});return;}
         if(req.method==='GET'&&route==='/home'){
           const home=await autopilot.home();
           const advice=await advisor.brief(home.account).catch(()=>({error:true}));
@@ -177,9 +183,23 @@ const server = createServer(async (req, res) => {
           res.writeHead(range?206:200,{...headers,'Content-Length':end-start+1});
           res.end(req.method==='HEAD'?undefined:bytes.subarray(start,end+1));return;
         }
-        if(req.method==='POST' && ['/configure','/enable','/pause','/run','/cancel','/review','/handoff','/simulate','/growth','/coast-candidates'].includes(route)){
+        if(req.method==='POST' && ['/configure','/enable','/pause','/run','/cancel','/review','/handoff','/simulate','/growth','/coast-candidates','/refine','/today'].includes(route)){
           if(!/^application\/json(?:\s*;|$)/i.test(req.headers['content-type']||''))throw Object.assign(new Error('只支持 JSON。'),{status:415});
           const input=await bodyJson(req,16384),revision=req.headers['if-match'];
+          if(route==='/today'){
+            const cancel=new AbortController();
+            res.once('close',()=>cancel.abort());
+            const result=await todayDesk.decide(input,revision,cancel.signal);
+            if(!res.destroyed)sendJson(res,result.stage==='revising'?202:200,{ok:true,...result});
+            return;
+          }
+          if(route==='/refine'){
+            const cancel=new AbortController();
+            res.once('close',()=>cancel.abort());
+            const result=await autopilot.editor.suggest(input,revision,cancel.signal);
+            if(!res.destroyed)sendJson(res,200,{ok:true,...result});
+            return;
+          }
           if(route==='/coast-candidates'){
             const result=await listCoastCandidates(autopilot,input,revision);
             sendJson(res,200,{ok:true,...result});return;

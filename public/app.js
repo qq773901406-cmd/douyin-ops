@@ -18,6 +18,7 @@ import { createAutopilot } from './autopilot.js';
 import { createAdvisor } from './advisor.js';
 import './phone-pair.js';
 import { icon, mark } from './icons.js';
+import { navNames,navigation,sectionFor } from './workspace-navigation.js';
 import { renderLegacyPage } from './legacy-pages.js';
 import { esc, request, download, localDay, createFormMemory } from './workspace-ui.js';
 
@@ -40,14 +41,18 @@ function remove(collection, id) {
   try { moveToTrash(state, collection, id); save(); render(); notify('已移入回收站'); return true; }
   catch (error) { notify(error.message); return false; }
 }
+function routeKey(name){
+  if(name==='advisor'||name==='growth')return 'tab';
+  return name==='autopilot'?'run':recordPages.has(name)?'record':'';
+}
 function route(value){
-  const [name,params]=value.split('?',2);
-  const key=name==='autopilot'?'run':recordPages.has(name)?'record':'';
+  const [name,params]=value.split('?',2),key=routeKey(name);
   const id=key?new URLSearchParams(params).get(key):'';
-  return {name,id:id||''};
+  return {name,id:key==='tab'?sectionFor(name,id):id||''};
 }
 function pageHash(name,id){
-  const key=name==='autopilot'?'run':recordPages.has(name)?'record':'';
+  const key=routeKey(name);
+  if(key==='tab')id=sectionFor(name,id);
   return '#'+name+(key&&id?'?'+key+'='+encodeURIComponent(id):'');
 }
 async function mountRecordPage(name){
@@ -84,7 +89,8 @@ const shop = createShopWorkspace({ getState: () => state, save, render, notify, 
 const editorial = createEditorial({ getState: () => state, notify, refreshWorkspace: () => sync.refreshSaved() });
 const autopilot = createAutopilot({notify,refreshWorkspace:()=>sync.refreshSaved()});
 const advisor=createAdvisor({notify,getAccount:()=>state.account});
-const library = createContentLibrary({ getState: () => state, save, render, notify, openVideo: id => studio.open(id), openDraft: id => planner.open(id), openProduct: id => shop.edit(id), openPost: editorial.edit, remove });
+const library = createContentLibrary({ getState: () => state, save, render, notify, openVideo: id => studio.open(id), openDraft: id => planner.open(id), openProduct: id => shop.edit(id), openPost: editorial.edit, remove,
+  openTool:(name,section)=>go(pageHash(name,section).slice(1)) });
 const dataCenter = createDataCenter({ getState: () => state, getSync: () => sync, save, render, notify });
 const automation = createAutomationWorkspace({ notify });
 const dailyProduction = createDailyProduction({ notify, refreshWorkspace: () => sync.refreshSaved() });
@@ -109,16 +115,6 @@ function field(label, name, placeholder = '', type = 'text', value = '', cls = '
   const bounds = type === 'number' ? ['completion', 'retention', 'conversion'].includes(name) ? 'min="0" max="100" step="0.01"' : 'min="0" step="1"' : '';
   return `<div class="field ${cls}"><label for="${name}">${label}</label>${type === 'textarea' ? `<textarea id="${name}" name="${name}" placeholder="${esc(placeholder)}" maxlength="20000" ${required}>${esc(value)}</textarea>` : `<input id="${name}" name="${name}" type="${type}" placeholder="${esc(placeholder)}" value="${esc(value)}" maxlength="2000" ${required} ${bounds}>`}</div>`;
 }
-const navNames = { home: '总览', account: '账号诊断', research: '推荐流研究', ideas: '选题与脚本', video: '视频制作台', remix: '爆款拆解', publish: '发布计划', comments: '评论回复', tracking: '效果追踪', knowledge: '内容库', data: '数据管理', live: '应用接入', settings: '账号与设置' };
-navNames.shop = '电商选品';
-navNames.automation = '每日自动发布';
-navNames.production = '每日自动生产';
-navNames.operations = '运营任务中心';
-navNames.superagent = 'AI 开发代理';
-navNames.autopilot = 'AI 自主运营';
-navNames.growth = '涨粉实验室';
-navNames.advisor='涨粉决策';
-Object.assign(navNames, { douyin:'抖音工作台', insights:'作品复盘', tools:'抖音官方工具' });
 const pages = { home: () => editorial.start('home'), video: studio.render, publish: planner.render, knowledge: library.render, data: dataCenter.render, shop: shop.render };
 pages.automation = automation.render;
 pages.autopilot = autopilot.render;
@@ -143,19 +139,20 @@ function render() {
   editorial.unmount();
   douyinOpen.unmount();
   douyinConsole.unmount();
-  $('#side-account').textContent = state.account; $('#page-title').textContent = navNames[page];
+  const section=route(location.hash.slice(1)).id;
+  const label=page==='growth'&&section==='account'?'账号数据':navNames[page];
+  $('#side-account').textContent = state.account; $('#page-title').textContent = label;
   $('.profile-mini .avatar').textContent = Array.from(state.account || '蜂')[0].toUpperCase();
-  document.title = `${navNames[page]} · 豆蜂`;
+  document.title = `${label} · 豆蜂`;
   try { $('#view').innerHTML = pages[page](); memory.restore(); }
   catch (error) {
     console.error(error);
     $('#view').innerHTML = `${head('WORKSPACE', '暂时无法显示页面', '可以导出当前数据，或打开数据管理恢复备份。')}<div class="notice orange">${esc(error.message)}</div><div class="form-actions">${btn('导出当前数据', 'export-data')}<button class="button button-green" data-go="data">数据管理</button></div>`;
   }
-  const active = ['tools','insights'].includes(page) ? 'douyin' : page;
-  for (const el of $$('.nav-item')) { el.classList.toggle('active', el.dataset.page === active); if (el.dataset.page === active) el.setAttribute('aria-current', 'page'); else el.removeAttribute('aria-current'); }
+  $('#nav').innerHTML=navigation(page,section);
   editorial.mount(page);
   if(page==='advisor')advisor.mount();
-  if (page === 'autopilot' || page === 'growth') autopilot.mount(page,route(location.hash.slice(1)).id);
+  if (page === 'autopilot' || page === 'growth') autopilot.mount(page,section);
   connectionStatus(); if (page === 'data') void dataCenter.mount();
   if (recordPages.has(page)) void mountRecordPage(page);
   if (page === 'tracking') void douyinTracking.mount();
@@ -213,7 +210,7 @@ document.addEventListener('click', async event => {
     const target = event.target;
     const nav = target.closest('[data-page]'); if (nav) { go(nav.dataset.page); return; }
     const link = target.closest('[data-go]'); if (link) {
-      go(pageHash(link.dataset.go,link.dataset.run||link.dataset.record).slice(1)); return;
+      go(pageHash(link.dataset.go,link.dataset.run||link.dataset.record||link.dataset.section).slice(1)); return;
     }
     const video = target.closest('[data-open-video]'); if (video) { studio.open(video.dataset.openVideo); return; }
     const del = target.closest('[data-delete]'); if (del) { const [collection, id] = del.dataset.delete.split(':'); remove(collection, id); return; }
@@ -312,15 +309,10 @@ document.addEventListener('change', event => {
 document.addEventListener('keydown', event => { if (event.key === 'Escape') $('#sidebar').classList.remove('open'); });
 window.addEventListener('hashchange', () => go(location.hash.slice(1) || 'home', true));
 window.addEventListener('unhandledrejection', event => { console.error(event.reason); notify('操作未完成，请重试。未提交的内容仍可继续编辑。'); });
-for (const button of $$('.nav-item')) {
-  const label = navNames[button.dataset.page];
-  button.title = label; button.setAttribute('aria-label', label);
-  button.innerHTML = `<span class="nav-icon">${icon(button.dataset.page)}</span>${esc(label)}`;
-}
 $('.brand-mark').innerHTML=mark;
 $('.mobile-menu').innerHTML=icon('panel');
 $('.profile-mini button').innerHTML=icon('settings');
-$('.global-search').innerHTML=icon('search',16)+'搜索工作区 <kbd>Ctrl K</kbd>';
+$('.global-search').innerHTML=icon('search',16)+'搜索功能与内容 <kbd>Ctrl K</kbd>';
 $('#connection-status').onclick=()=>{const reload=$('[data-sync="reload"]'); if (!reload.hidden) reload.click(); else notify($('[data-sync-message]').textContent);};
 try { $('.shell').classList.toggle('mini',localStorage.getItem('doufeng.nav.collapsed')==='true'); } catch {}
 const first=route(location.hash.slice(1)).name;

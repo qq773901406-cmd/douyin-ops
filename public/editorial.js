@@ -4,18 +4,23 @@ import { dayOf, postState, displayTime, formatCount, monthGrid, workSeries, fiel
 import { openEditor } from './post-editor.js';
 import { dashboard, attentionPanel, calendarPanel } from './dashboard.js';
 import { buildPulse } from './pulse-model.js';
+import { playToday,decideToday } from './today-desk.js';
 
-const tabs = {douyin:'图文作品',insights:'作品复盘',tools:'官方工具'};
+const tabs = {douyin:'图文作品',insights:'作品曲线',tools:'官方工具'};
 const filters = {all:'全部',waiting:'待处理',planned:'已计划',published:'已发布'};
 const symbol = (attr,label,name,active=false) => `<button class="df-icon${active?' chosen':''}" ${attr} aria-label="${label}" title="${label}">${icon(name,17)}</button>`;
-const heading = (page, account) => `<div class="df-top df-between"><div class="df-inline">
-  <h1>${page==='home'?'运营总览':'抖音工作台'}</h1>
-  <span class="df-account">${icon(page==='home'?'publish':'user',14)}${esc(page==='home'?dayOf():account)}</span></div>
+const heading = (page, account, today=dayOf()) => page==='home'
+  ? `<div class="df-top df-between pulse-heading">
+    <div class="df-inline"><h1>今天</h1><time datetime="${today}">${today.slice(5).replace('-',' 月 ')} 日</time></div>
+    <div class="df-inline">${symbol('data-refresh','刷新数据','refresh')}<button class="df-btn" data-phone-pair>${icon('live',16)}手机审稿</button></div>
+  </div>`
+  : `<div class="df-top df-between"><div class="df-inline">
+  <h1>${page==='tools'?'抖音官方工具':tabs[page]}</h1>
+  <span class="df-account">${icon('user',14)}${esc(account)}</span></div>
   <div class="df-inline">${page==='tools'?'':symbol('data-refresh','刷新数据','refresh')}
-  ${page==='home'?`<button class="df-btn" data-phone-pair>${icon('live',16)}手机审稿</button><button class="df-btn" data-go="video">${icon('video',16)}制作视频</button>`:''}
-  ${['home','douyin'].includes(page)?`<button class="df-btn" data-go="autopilot">${icon('autopilot',16)}AI 自主运营</button>`:''}
-  <button class="df-btn primary" data-create>${icon('plus',17)}新建图文</button></div></div>
-  ${page==='home'?'':`<div class="df-tabs">${Object.entries(tabs).map(([id,name])=>`<button data-go="${id}" ${page===id?'aria-current="page"':''}>${name}</button>`).join('')}</div>`}`;
+  ${page==='douyin'?`<button class="df-btn" data-go="insights">作品曲线</button><button class="df-btn primary" data-create>${icon('plus',17)}新建图文</button>`:''}
+  ${page==='insights'?'<button class="df-btn" data-go="advisor" data-section="reviews">作品复盘</button>':''}
+  </div></div>`;
 
 function galleryCards(posts,filter,search,list) {
   const visible = posts.filter(p=>(filter==='all'||postState(p)[0]===filter) && [p.title,p.caption,p.account].some(s=>s?.toLowerCase().includes(search.trim().toLowerCase())));
@@ -108,34 +113,21 @@ function insights(ui,works) {
 
 export function createEditorial({getState,notify,refreshWorkspace}) {
   const ui={filter:'all',search:'',list:false,date:dayOf(),dayIndex:0,expanded:false,bucket:'all'};
-  let host, page, controller, snapshot, automation, production, operations, works, autopilot, covers, pulse;
-  function observeCovers(){
-    covers?.disconnect();
-    const reveal=img=>{img.src=img.dataset.coverSrc;delete img.dataset.coverSrc;};
-    const images=host.querySelectorAll('img[data-cover-src]');
-    if(!('IntersectionObserver' in window)){images.forEach(reveal);return;}
-    covers=new IntersectionObserver(entries=>{
-      for(const e of entries)if(e.isIntersecting&&e.target.dataset.coverSrc){
-        covers.unobserve(e.target);reveal(e.target);
-      }
-    },{rootMargin:'60px 0px'});
-    images.forEach(img=>covers.observe(img));
-  }
+  let host, page, controller, snapshot, automation, production, operations, works, autopilot, pulse, today, timer;
   const query = selector=>host.querySelector(selector);
   const start = current=>`<section class="df" id="df-workspace">${heading(current,getState().account)}${current==='tools'?'':'<div data-body><div class="df-empty" role="status">正在读取本地记录…</div></div>'}</section>`;
   function paint() {
     if (!host?.isConnected || !query('[data-body]')) return;
     const state=getState(),records=snapshot?.posts||[];
     // Local drafts are append-only in the store. Keep the newest additions within reach.
-    const posts=[...records.filter(p=>p.key.startsWith('local_')).reverse(),...records.filter(p=>!p.key.startsWith('local_'))];
+    const posts=page==='home'?records:[...records.filter(p=>p.key.startsWith('local_')).reverse(),...records.filter(p=>!p.key.startsWith('local_'))];
     const notes=snapshot?.warnings||[];
-    const warning=!snapshot?'<div class="df-note df-alert" role="alert">图文记录读取失败，请检查本地服务后刷新。</div>':notes.map(n=>`<div class="df-note df-alert">${esc(n)}</div>`).join('');
+    const warning=!snapshot&&page!=='home'?'<div class="df-note df-alert" role="alert">图文记录读取失败，请检查本地服务后刷新。</div>':notes.map(n=>`<div class="df-note df-alert">${esc(n)}</div>`).join('');
     let content='';
     if (page==='home') {
       pulse=buildPulse({state,posts:snapshot?.posts,automation,production,operations,autopilot});
-      ui.bucket ||= pulse.attention.some(r=>r.page==='autopilot'&&r.kind==='review')?'review':'all';
-      content=dashboard({state,pulse,posts,automation,production,autopilot:pulse.available.autopilot?autopilot:null,
-        dayIndex:ui.dayIndex,expanded:ui.expanded,bucket:ui.bucket});
+      content=dashboard({pulse,automation,production,autopilot:pulse.available.autopilot?autopilot:null,
+        dayIndex:ui.dayIndex,expanded:ui.expanded,bucket:ui.bucket,today,selected:ui.pick});
     } else if (page==='douyin') {
       if(snapshot) content=gallery(ui,posts,automation);
     } else {
@@ -143,10 +135,29 @@ export function createEditorial({getState,notify,refreshWorkspace}) {
       content=insights(ui,works);
     }
     query('[data-body]').innerHTML=warning+content;
-    if(page==='home')observeCovers();
   }
-  function unmount() {controller?.abort();covers?.disconnect();host=null;}
-  async function load(refresh=false) {
+  function unmount() {clearTimeout(timer);controller?.abort();host=null;}
+  function watch(signal){
+    clearTimeout(timer);
+    if(signal.aborted||page!=='home'||!host?.isConnected)return;
+    const active=autopilot?.runs?.some(r=>r.status==='running'||r.status==='delivering');
+    const changed=today&&today.revision!==autopilot?.revision;
+    timer=setTimeout(async()=>{
+      if(signal.aborted||!host?.isConnected)return;
+      if(document.hidden||ui.saving||query('form:focus-within')||query('video:not([hidden])')?.paused===false||
+         document.querySelector('dialog[open]'))return watch(signal);
+      try{
+        const home=await request('/api/autopilot/home',{signal:AbortSignal.any([signal,AbortSignal.timeout(12000)])});
+        if(signal.aborted||ui.saving)return;
+        if(!autopilot||home.revision!==autopilot.revision||home.account!==autopilot.account||
+           home.scheduler?.today!==autopilot.scheduler?.today||today?.stage==='active'&&!active||
+           today&&home.revision!==today.revision)return void load(true,true);
+      }catch{}
+      watch(signal);
+    },active||changed?2300:60000);
+  }
+  async function load(refresh=false,silent=false) {
+    clearTimeout(timer);
     controller?.abort();
     controller=new AbortController();
     const {signal}=controller;
@@ -156,14 +167,80 @@ export function createEditorial({getState,notify,refreshWorkspace}) {
     try {
       const responses=await Promise.allSettled([read('original-posts'),page!=='insights'?read('automation'):null,
         page==='home'?read('daily-production'):null,page==='home'?read('operations'):null,
-        page==='home'?read('autopilot/home'):null,refresh?refreshWorkspace():null]);
+        page==='home'?read('autopilot/home'):null,page==='home'?read('autopilot/today'):null,refresh?refreshWorkspace():null]);
       if(signal.aborted) return;
-      [snapshot,automation,production,operations,autopilot]=responses.map(r=>r.status==='fulfilled'?r.value:null);
+      [snapshot,automation,production,operations,autopilot,today]=responses.map(r=>r.status==='fulfilled'?r.value:null);
+      if(today&&(!today.ok||today.account!==autopilot?.account||today.account!==getState().account))today=null;
       paint();
-      if(refresh) notify(responses.some(r=>r.status==='rejected')?'部分数据未能更新，请检查本地服务':'已重新读取本地记录');
+      watch(signal);
+      if(refresh&&!silent) notify(responses.some(r=>r.status==='rejected')?'部分数据未能更新，请检查本地服务':'已重新读取本地记录');
     } catch(e) {
       if(!signal.aborted) { console.error(e);query('[data-body]').innerHTML='<div class="df-alert">暂时无法显示，请刷新重试。</div>'; }
     } finally {if(button && !signal.aborted)button.disabled=false;}
+  }
+  async function onToday(button){
+    const {signal}=controller;
+    if(ui.saving||signal.aborted||!today)return;
+    const action=button.dataset.today;
+    if(action==='more'){
+      const open=button.getAttribute('aria-expanded')!=='true';
+      query('.td-caption').dataset.short=String(!open);
+      button.setAttribute('aria-expanded',String(open));
+      button.textContent=open?'收起文案':'展开完整文案';
+      return;
+    }
+    if(action==='alerts'){
+      const section=query('[data-day-inbox]');
+      section.open=true;
+      section.querySelector('[data-bucket="blocked"]')?.click();
+      return;
+    }
+    if(action==='pick'){
+      ui.pick=button.dataset.pick;
+      const open=['day-plan','day-inbox'].filter(k=>query('[data-'+k+']')?.open);
+      const plan=query('[name=instruction]')?.value;
+      paint();
+      for(const k of open)query('[data-'+k+']').open=true;
+      if(plan!=null&&query('[name=instruction]'))query('[name=instruction]').value=plan;
+      query('[data-pick][aria-pressed=true]')?.focus({preventScroll:true});
+      return;
+    }
+    const row=today.choices.find(r=>r.id===query('[data-current]')?.dataset.current);
+    if(!row||getState().account!==today.account||today.revision!==autopilot.revision)return void load(true,true);
+    if(action==='watch')return playToday(host,row,signal);
+    if(!['revise','queue','draft'].includes(action))return;
+    const status=query('[data-today-status]');
+    const refresh=query('[data-refresh]');
+    ui.saving=true;
+    clearTimeout(timer);
+    const controls=[...host.querySelectorAll('.td-stage button:not(:disabled),[data-refresh]:not(:disabled)')];
+    controls.forEach(b=>b.disabled=true);
+    status.textContent=action==='revise'?'正在根据预审建议改写标题和文案，原版会保留…':'正在核对原稿和成片，请稍候…';
+    let reload=false;
+    try{
+      const result=await decideToday(today,row,action,signal);
+      if(signal.aborted)return;
+      ui.pick=result.stage==='revising'?result.id:'';
+      notify(result.message||(result.method==='rules'?'已用本地规则改稿，正在制作新版。':'正在制作新版本，完成后自动显示。'));
+      reload=true;
+    }catch(e){
+      if(signal.aborted)return;
+      const unknown=!e.status;
+      const message=unknown?'未收到处理结果，请刷新并核对原记录，切勿重复提交。':e.message;
+      status.textContent=message;
+      notify(message);
+      if(unknown||e.status===409){
+        if(refresh)refresh.disabled=false;
+        watch(signal);
+        return;
+      }
+    }finally{
+      if(!signal.aborted){
+        ui.saving=false;
+        if(reload)void load(true,true);
+        else if(!refresh||refresh.disabled){controls.forEach(b=>b.disabled=false);watch(signal);}
+      }
+    }
   }
   function edit(record,key,date) {
     const post=key?record.posts.find(p=>p.key===key):null;
@@ -181,6 +258,7 @@ export function createEditorial({getState,notify,refreshWorkspace}) {
     const button=event.target.closest('button');
     if(!button) return;
     const d=button.dataset;
+    if(page==='home'&&d.today)return onToday(button);
     if('refresh' in d) return load(true);
     if(page==='home' && (d.bucket || 'expand' in d)){
       if(d.bucket){ui.bucket=d.bucket;ui.expanded=false;}
@@ -225,7 +303,7 @@ export function createEditorial({getState,notify,refreshWorkspace}) {
     host=document.getElementById('df-workspace');
     if(!host) return;
     page=current;
-    if(page==='home'){ui.bucket='';ui.expanded=false;}
+    if(page==='home'){ui.bucket='all';ui.expanded=false;ui.dayIndex=0;ui.pick='';ui.saving=false;}
     snapshot=null;
     host.onclick=onClick;
     host.onfocusin=e=>{if(e.target.name==='instruction'&&e.target.value==='帮我安排明天的内容')e.target.select();};

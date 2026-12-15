@@ -51,8 +51,15 @@ test('growth skips readiness, the review renders before checks, late responses u
   const {root,section,calls,pending,desk}=harness(t);
   desk.mount('growth');
   await flush();
-  assert.match(root.innerHTML,/涨粉实验室/);
+  assert.match(root.innerHTML,/连载与投票/);
+  assert.doesNotMatch(root.innerHTML,/data-ap="gf-count"/);
   assert.deepEqual(calls,['/api/autopilot']);
+  desk.mount('growth','account');
+  await flush();
+  assert.match(root.innerHTML,/data-ap="gf-count"/);
+  assert.match(root.innerHTML,/data-key="account" aria-pressed="true"/);
+  assert.doesNotMatch(root.innerHTML,/data-ap="gf-create"/);
+  assert.deepEqual(calls,['/api/autopilot','/api/autopilot']);
   desk.mount('autopilot','second');
   await flush();
   assert.match(root.innerHTML,/<h3>second<\/h3>/);

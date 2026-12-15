@@ -13,7 +13,9 @@ import { growthView, updateGrowth, seriesTopic, episodeCopy, attachEpisode, comp
 import { gateFor, checkCoastDaily } from './coast-series.mjs';
 import { readCoastVotes } from './coast-votes.mjs';
 import { renderCoast } from './coast-render.mjs';
+import { reuseCoastMedia } from './coast-edit-reuse.mjs';
 import { episodeKey } from './growth-decisions.mjs';
+import { EditorDesk } from './editor-desk.mjs';
 
 const reject = (message, status=400) => Object.assign(new Error(message),{status});
 const conflict = message => reject(message,409);
@@ -86,13 +88,14 @@ export function agenda(state, now, account) {
 }
 
 export class AutopilotService {
-  constructor(runtimeDir,{workspace,originals,automation,dailyProduction,douyinOpen,now=Date.now,brain=composeContent,render=renderEdition,renderRace=renderCoast,readVotes=readCoastVotes,plan=buildStrategy,feed=collectNews,inspect=inspectBrain,renderer=inspectRenderer,interval=30000}={}) {
+  constructor(runtimeDir,{workspace,originals,automation,dailyProduction,douyinOpen,now=Date.now,brain=composeContent,render=renderEdition,renderRace=renderCoast,readVotes=readCoastVotes,plan=buildStrategy,feed=collectNews,inspect=inspectBrain,renderer=inspectRenderer,interval=30000,refine}={}) {
     Object.assign(this,{renderRace,readVotes});
     this.douyinOpen=douyinOpen;
     Object.assign(this,{workspace,originals,automation,dailyProduction,brain,render,plan,feed,inspect,renderer,now,interval});
     this.runtimeDir=resolve(runtimeDir);
     this.root=join(this.runtimeDir,'autopilot');
     this.store=new JsonStore(join(this.root,'ledger.json'),initial(),validateLedger);
+    this.editor=new EditorDesk(this,refine);
     this.timer=null; this.inFlight=null; this.lastError=''; this.stopping=false;
   }
   async context(s, extra=[]) {
@@ -110,10 +113,12 @@ export class AutopilotService {
     const now=this.now(),p=s.growth?.find(row=>row.account===account);
     const coast=gateFor(s,account);
     const week=p?.weeks?.at(-1);
+    const hints=await this.editor.evidence(s,account,{}, {summary:true});
     const runs=s.runs.filter(r=>r.account===account&&['running','delivering','review','uncertain','accepted'].includes(r.status))
       .map(r=>r.status==='accepted'?{id:r.id,status:r.status,postKey:r.postKey,draftId:r.draftId}
         :{id:r.id,status:r.status,title:r.content?.title||r.topic?.title||'本地创作',startedAt:r.startedAt,
-          video:!!r.checksums?.video,poster:!!r.checksums?.poster,episode:r.episode?.episode,series:r.episode?.seriesName});
+          video:!!r.checksums?.video,poster:!!r.checksums?.poster,episode:r.episode?.episode,series:r.episode?.seriesName,
+          ...(hints[r.id]?{editorHint:hints[r.id]}:{})});
     const latest=s.runs.find(r=>r.account===account);
     const issue=['failed','interrupted'].includes(latest?.status)?{id:latest.id,title:latest.content?.title||latest.topic?.title||'本地创作',status:latest.status}:null;
     return {revision,account,runs,issue,enabled:s.config.enabled,time:s.config.time,
@@ -126,17 +131,19 @@ export class AutopilotService {
   async snapshot() {
     const {value:s,revision}=await this.store.read();
     const [{state,originals,strategy},queue]=await Promise.all([this.context(s),this.automation?.store.read().catch(()=>null)]);
+    const growth=growthView(s,state,originals.posts,this.now());
+    const reviews=await this.editor.evidence(s,state.account,growth);
     const runs=s.runs.map(row=>{
       const {owner,checksums,account,...r}=row;
       const entry=queue?.value?.items?.find(i=>i.sourceDraftId===r.draftId && r.draftId);
       const handoffBlocked=row.status==='accepted' && row.draftId && !entry
         ? this.editionQueueIssue(s,state,state.drafts?.find(d=>d.id===row.draftId),row,true) : '';
-      return {...r,accountChanged:!!account && account!==state.account,
+      return {...r,...(reviews[r.id]?{editor:reviews[r.id]}:{}),accountChanged:!account||account!==state.account,
         handoffBlocked,
         queueStatus:entry?.status||'',posterUrl:checksums?.poster?'/api/autopilot/media/'+r.id+'/poster':'',
         videoUrl:checksums?.video?'/api/autopilot/media/'+r.id+'/video':''};
     });
-    return {revision,config:s.config,runs,events:s.events.slice(0,25),strategy,growth:growthView(s,state,originals.posts,this.now()),
+    return {revision,config:s.config,runs,events:s.events.slice(0,25),strategy,growth,
       scheduler:{...agenda(s,this.now(),state.account),running:!!this.timer,error:this.lastError},
       account:state.account,persona:state.persona,audience:state.audience,queueReady:!!queue?.value?.config?.folder,
       warnings:originals.warnings||[],counts:{review:runs.filter(r=>r.status==='review').length,accepted:runs.filter(r=>r.status==='accepted').length,issues:runs.filter(r=>['failed','interrupted','uncertain'].includes(r.status)).length}};
@@ -216,18 +223,20 @@ export class AutopilotService {
         });
         return;
       }
-      const topic=slot?.plan.kind==='topic'?{subject:slot.plan.title,feedback:slot.plan.hook}:{};
+      const topic=slot?.automatic&&slot.plan.topicId?{topicId:slot.plan.topicId,feedback:slot.plan.hook}:
+        slot?.plan.kind==='topic'?{subject:slot.plan.title,feedback:slot.plan.hook}:{};
       if(!this.stopping) await this.run(topic,revision,'daily',slot);
     }catch(e){if(e.status!==409)this.lastError=warning(e);}
     finally{this.ticking=false;}
   }
   async stop() {
     this.stopping=true;clearInterval(this.timer);this.timer=null;
+    this.editor.stop();
     this.inFlight?.controller.abort();
     await this.inFlight?.done;
   }
   async run(input,revision,trigger='manual',scheduled=null) {
-    keys(input,['topicId','retryId','feedback','subject','editId','edit','series','replaceId']);
+    keys(input,['topicId','retryId','feedback','subject','editId','edit','series','replaceId','proposal']);
     const topicId=text(input.topicId??'',180), retryId=text(input.retryId??'',64), feedback=text(input.feedback??'',500);
     const subject=text(input.subject??'',80);
     const editId=text(input.editId??'',64);
@@ -235,16 +244,21 @@ export class AutopilotService {
     if(input.series!==undefined && (input.series!==true||subject||topicId||retryId||editId||trigger!=='manual'))throw reject('系列创作不能同时指定其他来源。');
     if(replaceId&&!input.series)throw reject('仅手动系列创作可选择要更新的稿件。');
     if([subject,topicId,retryId,editId].filter(Boolean).length>1)throw reject('请选择一个来源。');
-    if(!!editId!==Object.hasOwn(input,'edit') || editId && (feedback || trigger!=='manual'))throw reject('直接改稿必须选择原始待审稿。');
-    if(editId)keys(input.edit,['title','caption','hook','beats','tags','cta']);
+    const assisted=Object.hasOwn(input,'proposal');
+    if(assisted&&(!editId||typeof input.proposal!=='string'||!idPattern.test(input.proposal)||Object.keys(input).some(k=>!['editId','proposal'].includes(k))))
+      throw reject('精修版本只能应用到对应的原始稿件。');
+    if(!!editId!==(assisted||Object.hasOwn(input,'edit')) || editId && (feedback || trigger!=='manual'))throw reject('直接改稿必须选择原始待审稿。');
+    if(editId&&!assisted)keys(input.edit,['title','caption','hook','beats','tags','cta']);
     if(this.inFlight||this.stopping)throw conflict('当前无法启动新批次。');
     const id=randomUUID(), now=this.now();
     const {value:wb}=await this.workspace.read();
     const seriesPosts=!subject&&!retryId&&!editId&&!topicId?(await this.originals.snapshot()).posts:[];
     const claimed=await this.change(revision,async s=>{
       if(scheduled){
-        if(trigger!=='daily'||scheduled.account!==wb.account||scheduled.plan.date!==dayOf(now)||s.runs.some(r=>r.advisorPlanId===scheduled.plan.id))throw conflict('待执行计划已变化。');
-        await this.advisor.verifySlot(scheduled);
+        if(trigger!=='daily'||scheduled.account!==wb.account||scheduled.plan.date!==dayOf(now)||
+          (!scheduled.automatic&&s.runs.some(r=>r.advisorPlanId===scheduled.plan.id)))throw conflict('待执行计划已变化。');
+        await this.advisor.verifySlot(scheduled,s);
+        if((await this.workspace.read()).value.account!==wb.account||dayOf(this.now())!==scheduled.plan.date)throw conflict('待执行计划已变化。');
         if(scheduled.plan.kind==='series'&&scheduled.plan.episodeKey!==episodeKey(growthView(s,wb,seriesPosts,now)))throw conflict('系列进度已更新，请重新核对计划。');
       }
       const slot=agenda(s,now,wb.account);
@@ -256,10 +270,17 @@ export class AutopilotService {
       if(parent && (parent.status!=='review'||parent.account!==wb.account))throw conflict('只能编辑当前账号的待审稿。');
       const replaced=replaceId?find(s,replaceId):null;
       if(replaced && (replaced.status!=='review'||replaced.account!==wb.account||replaced.episode))throw conflict('请指定本工作区的非系列待审稿。');
-      const edit=parent && editedContent(input.edit,parent.topic);
+      const proposal=assisted?this.editor.resolve(input.proposal,parent,s.config):null;
+      const fields=proposal?.edit||input.edit;
+      const edit=parent && editedContent(fields,parent.topic);
       if(edit){
         validatePublishText(edit.title,edit.caption);
-        if(Object.keys(input.edit).every(k=>JSON.stringify(edit[k])===JSON.stringify(parent.content[k])))throw reject('请先修改稿件内容。');
+        if(Object.keys(fields).every(k=>JSON.stringify(edit[k])===JSON.stringify(parent.content[k])))throw reject('请先修改稿件内容。');
+        if(proposal){
+          edit.refinedBy=proposal.method;
+          edit.notice=proposal.notice;
+          edit.refinementReason=proposal.reason;
+        }
       }
       if(s.runs.length>=300){
         const idx=s.runs.findLastIndex(r=>terminal.has(r.status)||r.status==='accepted'&&!r.episode?.coast);
@@ -270,7 +291,11 @@ export class AutopilotService {
         startedAt:stamp(now),retryId,feedback:feedback||prior?.note||prior?.feedback||'',topic:subject?{
           id:'brief-'+hash(subject).slice(0,24),title:subject,source:'指定选题',url:'',angle:feedback||'用具体的细节展开，不编造事实。',reason:'本轮指定的创作方向，不参与自动排序。'
         }:prior?.topic||null};
-      if(scheduled)row.advisorPlanId=scheduled.plan.id;
+      if(scheduled?.automatic){
+        const {key,method,title,reason,source,kind}=scheduled.plan;
+        row.dailyPick={key,method,title,reason,source,kind};
+        if(row.topic)Object.assign(row.topic,{source,reason});
+      }else if(scheduled)row.advisorPlanId=scheduled.plan.id;
       if(edit) Object.assign(row,{editedFrom:parent.id,format:parent.format,topic:parent.topic,content:edit,stage:'render'});
       if((parent||prior)?.episode)row.episode=(parent||prior).episode;
       if(!row.topic&&!topicId&&!retryId){
@@ -322,6 +347,8 @@ export class AutopilotService {
         if((r.editedFrom||r.replaces) && patch.status==='review'){
           const parent=find(s,r.editedFrom||r.replaces);
           if(parent.status!=='review'||parent.account!==r.account)throw conflict('原稿状态已变化，请重新核对。');
+          if(r.editedFrom&&parent.advisorPlanId)r.advisorPlanId=parent.advisorPlanId;
+          if(r.editedFrom&&parent.dailyPick)r.dailyPick=parent.dailyPick;
           Object.assign(parent,{status:'rejected',supersededBy:id,note:r.replaces?'旧稿保留，已改为系列新稿。':'保留旧版，已生成修订稿。',reviewedAt:stamp(this.now())});
         }
         if(patch.status==='review')completeEpisode(s,r);
@@ -354,7 +381,13 @@ export class AutopilotService {
         if(prior)config.previousDraft={title:prior.content.title,caption:prior.content.caption};
       }
       const flags=[];
-      const content=attachEpisode(await episodeCopy({run,brain:this.brain,runtimeDir:this.runtimeDir,topic,strategy,config,now:this.now(),signal}),run.episode,flags);
+      const initial=await episodeCopy({run,brain:this.brain,runtimeDir:this.runtimeDir,topic,strategy,config,now:this.now(),signal});
+      const check=await this.editor.preflight({run:{...run,topic,content:initial},ledger:state,originals:originals.posts,signal});
+      if(check){
+        const {note,original}=check;
+        await step({preflight:{note,original}},note);
+      }
+      const content=attachEpisode(check?.next||initial,run.episode,flags);
       const {title,caption}=validatePublishText(content.title,content.caption);
       if([...title].length>20 || !caption || !['model','rules','edited'].includes(content.method)||!Array.isArray(content.beats)||content.beats.length!==3)throw reject('文案未通过标题、正文或分镜结构校验。');
       const norm=s=>String(s||'').normalize('NFKC').replace(/[\p{P}\s]/gu,'').toLowerCase();
@@ -367,15 +400,17 @@ export class AutopilotService {
       if(/第一名|百分之百|100%|保证|稳赚|立刻见效|全网最好|绝对有效/.test(title+caption))flags.push('文案包含绝对化表达，请核实或改写。');
       if(topic.url)flags.push('涉及外部素材，收稿前请核对原始出处。');
       await step({content,flags,stage:'render'},(run.editedFrom?'已校验修订稿':content.method==='model'?'本机模型完成写稿':'已生成规则稿')+'，开始排版');
+      let reused;
       if(run.episode?.coast){
         config.format='both';
-        await this.renderRace({runtimeDir:this.runtimeDir,runId:id,episode:run.episode,signal});
+        if(run.editedFrom)reused=await reuseCoastMedia(this,run,find(state,run.editedFrom),signal);
+        if(!reused)await this.renderRace({runtimeDir:this.runtimeDir,runId:id,episode:run.episode,signal});
       }else await this.render({runtimeDir:this.runtimeDir,runId:id,content,topic,day:run.day,format:config.format,signal});
       const checksums={};
       for(const kind of config.format==='both'?['poster','video']:['poster']){
         signal.throwIfAborted();
-        const {bytes}=await this.file(id,kind);
-        checksums[kind]=hash(bytes);
+        const {bytes}=await this.file(id,kind,reused?.[kind]);
+        checksums[kind]=reused?.[kind]??hash(bytes);
       }
       await step({checksums,status:'review',stage:'review',finishedAt:stamp(this.now())},'成品已校验，等待审稿');
     }catch(e){
@@ -526,7 +561,7 @@ export class AutopilotService {
         throw conflict('送审时账号、草稿或批次已变化，请刷新核对。');
     });
   }
-  async handoff(input,revision) {
+  async handoff(input,revision,expectedQueueVersion) {
     keys(input,['id','action','platforms']);
     const {value:s,revision:current}=await this.store.read();
     if(!revision||current!==revision)throw conflict('批次已变化，请刷新后操作。');
@@ -539,6 +574,7 @@ export class AutopilotService {
     if(input.action==='queue'){
       if(input.platforms!==undefined)throw reject('队列操作只支持抖音。');
       const {revision:queueVersion}=await this.automation.store.read();
+      if(expectedQueueVersion!==undefined&&expectedQueueVersion!==queueVersion)throw conflict('发布队列有变化，请核对后再送审。');
       await this.queueWorkspaceDraft(wb,d,queueVersion,current);
       message='视频已进入抖音待审批队列，未投稿';
     }else if(input.action==='package'){

@@ -1,10 +1,10 @@
 import {dialog,esc,request} from './workspace-ui.js';
 import {icon} from './icons.js';
 import {displayTime} from './editorial-model.js';
-import {growthDesk,growthBar,growthClick} from './growth.js';
+import {growthDesk,growthClick} from './growth.js';
 
 const endpoint='/api/autopilot';
-const panes={today:'今日工作台',strategy:'选题与复盘',history:'创作记录',ding:'钉钉管家'};
+const panes={today:'审稿台',strategy:'选题池',history:'创作记录'};
 const labels={running:'创作中',review:'等待审稿',shelved:'已暂存',delivering:'正在收稿',accepted:'已收稿',rejected:'已退回',failed:'生成失败',interrupted:'已中断',uncertain:'核对收稿',cancelled:'已停止'};
 const steps={select:'分析素材、选择角度',write:'编写标题与脚本',render:'绘制海报、渲染成品',review:'等待审阅'};
 const states={pending:'等待审批',approved:'已审批',running:'执行中',submitted:'已提交',published:'已发布',uncertain:'待核实',cancelled:'已取消',failed:'未成功'};
@@ -14,12 +14,12 @@ const attr=s=>esc(s||'');
 const b=(action,label,glyph='',style='',value='')=>`<button type="button" class="df-btn ${style}" data-ap="${action}" data-value="${attr(value)}">${glyph?icon(glyph,16):''}${label}</button>`;
 const link=(page,label)=>`<button class="ap-link" data-go="${page}">${label} ${icon('arrow',14)}</button>`;
 const status=r=>`<span class="df-tag ${r.status==='accepted'?'green':running(r)?'blue':['uncertain','failed','interrupted'].includes(r.status)?'red':'amber'}">${labels[r.status]}</span>`;
-const metric=(value,label)=>`<div><b>${value}</b><span>${label}</span></div>`;
-const method=r=>!r.content?'':r.content.method==='edited'?'直接改稿':r.content.method==='model'?esc(r.content.model):'本地规则稿';
+const method=r=>!r.content?'':r.content.refinedBy==='model'?'本机 AI 精修':r.content.refinedBy==='rules'?'本地规则精修':
+  r.content.method==='edited'?'直接改稿':r.content.method==='model'?esc(r.content.model):'本地规则稿';
 const badge=(ok,label,detail)=>`<span class="ap-check ${ok?'ok':''}" title="${attr(detail)}"><i></i>${esc(label)}</span>`;
 const ownRun=r=>!!r&&!r.accountChanged;
 const waiting=s=>s.runs.filter(r=>ownRun(r)&&r.status==='review');
-const handoffs=s=>JSON.stringify(s?.runs.filter(r=>ownRun(r)&&r.draftId).map(r=>[r.id,r.queueStatus,r.handoffBlocked]));
+const handoffs=s=>JSON.stringify(s?.runs.filter(r=>ownRun(r)&&(r.draftId||r.editor)).map(r=>[r.id,r.queueStatus,r.handoffBlocked,r.editor]));
 function missingTopics(c) {
   const key=value=>value.normalize('NFKC').toLowerCase();
   const present=new Set([...`${c.title} ${c.caption}`.matchAll(/[#＃]([^\s#＃，。！？、,.!?:：；;]+)/gu)].map(m=>key(m[1])));
@@ -45,11 +45,12 @@ function inbox(runs,current) {
     </button>`;
   }).join('')}</nav>`;
 }
-function mainAction(s,active) {
+function mainAction(s,active,current) {
   const c=s.growth?.coast;
-  if(active&&ownRun(active))return b('open','查看进度','production','primary',active.id);
+  if(active&&ownRun(active))return active.id===current?.id?'':b('open','查看进度','production','primary',active.id);
   if(c?.selected&&c.stage!=='ready'){
     if(c.runId&&['review','shelved','uncertain'].includes(c.stage)){
+      if(c.runId===current?.id)return link('growth','连载与投票');
       return b('open',c.stage==='review'?'审阅本集':c.stage==='shelved'?'查看暂存稿':'核对收稿','eye','primary',c.runId);
     }
     const label=c.stage==='bind'?'绑定已发布作品':c.stage==='voting'?'查看投票':'查看连载';
@@ -57,10 +58,19 @@ function mainAction(s,active) {
   }
   return b('run','立即创作','plus','primary');
 }
+const modelReady=(c,env)=>env.brain.ready && (!c.model || env.brain.models.includes(c.model));
+function readinessNote(s,env) {
+  const c=s.config;
+  if(!env)return '检查中…';
+  if(!env.brain||!env.renderer)return '未读取';
+  if(!env.renderer.poster||((s.growth?.coast?.selected||c.format==='both')&&!env.renderer.video))return '媒体依赖需检查';
+  if(c.mode!=='rules'&&!modelReady(c,env))return '模型不可用';
+  return s.queueReady?'':'视频目录未设置';
+}
 function capability(c,env) {
   if(!env)return '<p role="status">正在检查本机模型与媒体依赖…</p>';
-  if(!env.brain||!env.renderer)return `<p>本机能力暂未读取。${b('check-env','重新检查','refresh','ap-link')}</p>`;
-  const ready=env.brain.ready && (!c.model || env.brain.models.includes(c.model));
+  if(!env.brain||!env.renderer)return '<p>本机能力暂未读取，请重新检查。</p>';
+  const ready=modelReady(c,env);
   return `<div>${badge(c.mode==='rules'||ready,c.mode==='rules'?'离线规则':ready?'本机模型可用':'模型不可用',env.brain.message)}<small>${esc(c.mode==='rules'?'未请求模型':c.model||env.brain.models[0]||'未检测到')}</small></div>
     <div>${badge(env.renderer.poster,'海报排版',env.renderer.message)}${badge(env.renderer.video,'视频编码',env.renderer.message)}</div>`;
 }
@@ -68,45 +78,48 @@ const stepsBar=r=>{
   const index=r?.status==='accepted'?4:r?.status==='review'||r?.status==='delivering'?3:({select:0,write:1,render:2})[r?.stage]??0;
   return `<div class="ap-track">${['选题','写稿','制作','审阅','收稿'].map((t,i)=>`<span class="${i<index||r?.status==='accepted'?'done':i===index?'here':''}"><i>${i<index||r?.status==='accepted'?icon('check',12):i+1}</i>${t}</span>`).join('')}</div>`;
 };
-function planCard(s,env) {
+function planCard(s,env,expanded) {
   const c=s.config, next=s.scheduler.nextAt;
   const coast=s.growth?.coast;
   const waiting=s.scheduler.due || s.scheduler.reason==='等待下一次创作';
   return `<aside class="ap-rail">
     <section class="ap-plan"><div class="df-between"><b>每日创作</b><span class="ap-power ${c.enabled?'on':''}">${c.enabled?'已开启':'已暂停'}</span></div>
       <div class="ap-time">${esc(c.time)} <small>北京时间</small></div>
-      <div class="ap-wave" aria-hidden="true">${[5,8,11,16,24,12,8,15,29,20,10,6,11,18,12,23,29,14,20,30,36,18,10,14,21,9,5,8].map((v,i)=>`<i style="height:${v}px;opacity:${.25+i/40}"></i>`).join('')}</div>
-      <p>${coast?.selected?'赛车连载 · 实机视频与海报':c.format==='both'?'单图海报 + 15 秒竖版视频':'单图海报'} · 每日最多一批</p>
+      <p>${coast?.selected?'赛车连载 · 视频与海报':c.format==='both'?'单图海报 + 15 秒竖版视频':'单图海报'} · 仅生成本地稿件</p>
       <p>${c.enabled?waiting?(s.scheduler.due?'正在等候本轮调度':'下次创作 '+when(next)):esc(s.scheduler.reason):'可手动创作，审稿后存入本地草稿。'}</p>
-      <div class="ap-actions">${b(c.enabled?'pause':'enable',c.enabled?'暂停每日计划':'开启每日计划',c.enabled?'pause':'automation','ap-solid')}${b('settings','调整','settings','ap-ghost')}</div>
+      <div class="ap-actions">${b('settings','创作策略','settings')}${b(c.enabled?'pause':'enable',c.enabled?'暂停计划':'开启计划',c.enabled?'pause':'automation','ap-link')}</div>
     </section>
-    <section class="df-card ap-box ap-system">
-      <h2>运行环境</h2>
+    <details class="df-card ap-box ap-system" ${expanded?'open':''}>
+      <summary>环境与接入 <small data-readiness-note>${readinessNote(s,env)}</small></summary>
       <section class="ap-readiness">${capability(c,env)}</section>
       <div>${badge(s.queueReady,s.queueReady?'已配置视频目录':'尚未设置视频目录')}${link('automation','视频队列')}</div>
-      <p>${s.config.refreshNews?'每批读取公开订阅与本地资料。':'使用工作区资料，未启用外部订阅。'}本地收稿不会对外发布。</p>
-    </section>
+      <p>${s.config.refreshNews?'每批读取公开订阅与本地资料。':'使用工作区资料，未启用外部订阅。'}</p>
+      <div class="ap-actions">${b('check-env','重新检查','refresh','ap-link')}${b('ding','钉钉指令预览','right','ap-link')}</div>
+    </details>
   </aside>`;
 }
-function topics(s,full=false) {
-  return `<section class="df-card ap-box ap-topics"><div class="df-between"><h2>${full?'选题池':'下一批选题'}</h2><div class="ap-actions">${b('custom','指定选题','edit','ap-link')}${full?`<small>近七天已避开 ${s.strategy.repeatExcluded||0} 个重复选题</small>`:b('pane','查看全部','right','ap-link','strategy')}</div></div>
-  ${s.strategy.candidates.slice(0,full?6:3).map((t,i)=>`<article>
+function topics(s) {
+  return `<section class="df-card ap-box ap-topics"><div class="df-between"><h2>候选选题</h2><div class="ap-actions">${b('custom','指定选题','edit')}${b('settings','创作策略','','ap-link')}</div></div>
+  <small>近七天已避开 ${s.strategy.repeatExcluded||0} 个重复选题</small>
+  ${s.strategy.candidates.slice(0,6).map((t,i)=>`<article>
     <div class="ap-index">${String(i+1).padStart(2,'0')}</div><div><strong>${esc(t.title)}</strong>
     <div class="ap-meta"><span>${esc(t.source)}</span> · 优先级 ${esc(t.score)} ${t.url && /^https:\/\//i.test(t.url)?`<a href="${attr(t.url)}" target="_blank" rel="noopener noreferrer">原始来源 ${icon('external',13)}</a>`:''}</div>
-    ${full?`<p>${esc(t.angle)}</p><small>${esc(t.reason)}</small>`:''}</div>
+    <p>${esc(t.angle)}</p><small>${esc(t.reason)}</small></div>
     ${b('topic','创作','plus','',t.id)}</article>`).join('')||'<p>暂无新选题，请在创作策略里补充主题。</p>'}
-    ${full?'<p>分数用于本机排序，不代表平台热度或播放预测。</p>':''}</section>`;
+    <p>分数用于本机排序，不代表平台热度或播放预测。</p></section>`;
 }
 function runCard(r,s) {
   if(!r)return `<section class="df-card ap-box ap-first"><span>${icon('production',30)}</span>
-    <h2>从第一份创作开始</h2><p>豆蜂会根据账号定位和历史表现选题、写稿、制作，再交给你审阅。</p>${stepsBar()}${b('run','生成第一批作品','plus','primary')}</section>`;
+    <h2>第一份稿件会显示在这里</h2><p>豆蜂会根据账号定位和历史表现选题、写稿、制作，再交给你审阅。</p>${stepsBar()}</section>`;
   const c=r.content;
   const busy=running(r);
   const accepted=r.status==='accepted';
   const ready=r.status==='review';
   const filename=esc(c?.title||'豆蜂创作');
-  return `<section class="df-card ap-box ap-current"><div class="df-between"><h2>${s.runs[0]?.id===r.id?'最新创作':'批次详情'}</h2><small>${r.trigger==='daily'?'每日计划':'手动创作'} · ${when(r.startedAt)}</small></div>
-  ${stepsBar(r)}
+  const canRefine=ready&&ownRun(r)&&r.editor&&c;
+  const previous=r.editedFrom&&s.runs.find(x=>x.id===r.editedFrom&&ownRun(x)&&x.supersededBy===r.id&&x.content);
+  return `<section class="df-card ap-box ap-current"><div class="df-between"><h2>${ready?'当前稿件':s.runs.find(ownRun)?.id===r.id?'最新创作':'批次详情'}</h2><small>${r.trigger==='daily'?'每日计划':'手动创作'} · ${when(r.startedAt)}</small></div>
+  ${busy?stepsBar(r):''}
   <div class="ap-review">
     ${r.posterUrl?`<button class="ap-poster" data-ap="preview" data-value="${r.id}" aria-label="放大海报"><img src="${attr(r.posterUrl)}" alt="${filename}">${r.videoUrl?`<span>${icon('video',15)} 00:15</span>`:''}</button>`:`<div class="ap-placeholder ${busy?'busy':''}">${icon(busy?'production':'image',32)}<b>${busy?esc(steps[r.stage]):labels[r.status]}</b></div>`}
     <div class="ap-copy">
@@ -116,14 +129,17 @@ function runCard(r,s) {
       ${r.error?`<p class="df-alert">${esc(r.error)}</p>`:''}
       ${c?`<p class="ap-excerpt">${esc(c.caption)}</p><div class="ap-tags">${missingTopics(c).map(tag=>`<span>${esc(tag)}</span>`).join('')}</div>`:`<p>${esc(r.topic?.angle||'选择适合账号的新方向，完成后在这里审稿。')}</p>`}
       ${r.note?`<div class="ap-meta">编辑意见 · ${esc(r.note)}</div>`:''}
+      ${canRefine?`<div class="ec-tip">${icon('advisor',16)} <span>${esc(r.editor.note)}</span></div>`:''}
       <div class="ap-actions">
       ${r.posterUrl?b('preview','查看成品','eye','',r.id):''}
-      ${c&&ownRun(r)?b('copy-post','复制发布文案','copy','',r.id):''}
-      ${ready&&!r.accountChanged?b('edit','直接改稿','','',r.id):''}
-      ${r.status==='running'?b('cancel','停止创作','pause','',r.id):r.accountChanged?'<span class="ap-warning">此稿属于其他账号，请切回原账号后处理。</span>':ready?b('shelve','暂存','','',r.id)+b('reject','退回','','',r.id)+b('accept','收至草稿','check','primary',r.id):r.status==='shelved'?b('restore','恢复待审','refresh','primary',r.id):accepted?'':r.status==='uncertain'?b('reconcile','核对并补齐','refresh','',r.id):busy?'':b('retry','重新创作','refresh','primary',r.id)}
+      ${c&&ownRun(r)&&!ready?b('copy-post','复制发布文案','copy','',r.id):''}
+      ${canRefine?b('refine','智能改稿','autopilot','',r.id):ready&&ownRun(r)?b('edit','直接改稿','','',r.id):''}
+      ${r.status==='running'?b('cancel','停止创作','pause','',r.id):r.accountChanged?'<span class="ap-warning">此稿属于其他账号，请切回原账号后处理。</span>':ready?b('accept','收至草稿','check','primary',r.id):r.status==='shelved'?b('restore','恢复待审','refresh','primary',r.id):accepted?'':r.status==='uncertain'?b('reconcile','核对并补齐','refresh','',r.id):busy?'':b('retry','重新创作','refresh','primary',r.id)}
       </div>
-      ${ready&&ownRun(r)?'<p class="ap-disclosure">收稿仅保存到本机。视频需要另送审批，收稿时不会投稿。</p>':''}
+      ${ready&&ownRun(r)?`<div class="ap-actions ap-alt">${canRefine?b('edit','手动改稿','','ap-link',r.id):''}${c?b('copy-post','复制发布文案','copy','ap-link',r.id):''}${b('shelve','暂存','','ap-link',r.id)}${b('reject','退回','','ap-link',r.id)}</div>
+        <p class="ap-disclosure">收稿仅保存到本机。视频需要另送审批，收稿时不会投稿。</p>`:''}
     </div></div>
+    ${previous?`<div class="ad-row ec-version"><small>${esc(c?.refinementReason||'上一版保留在创作记录中。')}</small>${b('compare','对比上一版','layers','ap-link',r.id)}</div>`:''}
     ${r.flags?.length?`<div class="ap-warning">${esc(r.flags.join(' '))}</div>`:''}
     ${c?`<details class="ap-notes"><summary>选题依据与生成说明</summary><p>${esc(r.topic?.reason)}</p><p>${esc(r.insight)}</p><p>${esc(r.feedNotice)} ${esc(c.notice)}</p><small>批次 ${r.id}</small></details>`:''}
     ${accepted&&!r.accountChanged?`<div class="ap-out"><div class="df-between"><b>稿件去向</b>${link('douyin','图文作品')}</div>
@@ -133,11 +149,13 @@ function runCard(r,s) {
     </section>`;
 }
 function history(s) {
-  return `<div class="ap-columns"><section class="df-card ap-box ap-history"><h2>全部批次</h2>
-  ${s.runs.map(r=>`<button data-ap="open" data-value="${r.id}">${r.posterUrl?`<img loading="lazy" src="${attr(r.posterUrl)}" alt="">`:icon('image',25)}<span><strong>${esc(r.content?.title||r.topic?.title||r.day)}</strong><small>${displayTime(r.startedAt)} · ${method(r)||'未生成'} · ${r.id.slice(0,8)}</small></span>${status(r)}${icon('right',14)}</button>`).join('')||'<p>第一批稿件生成后会显示在这里。</p>'}</section>
-  <section class="df-card ap-box"><h2>执行日志</h2>${s.events.slice(0,12).map(e=>`<div class="ap-event"><small>${when(e.at)}</small><p>${esc(e.message)}</p></div>`).join('')||'<p>暂无执行记录</p>'}</section></div>`;
+  const runs=s.runs.filter(ownRun),ids=new Set(runs.map(r=>r.id));
+  const events=s.events.filter(e=>!e.id||ids.has(e.id));
+  return `<div class="ap-columns"><section class="df-card ap-box ap-history"><h2>本账号创作记录</h2>
+  ${runs.map(r=>`<button data-ap="open" data-value="${attr(r.id)}">${r.posterUrl?`<img loading="lazy" src="${attr(r.posterUrl)}" alt="">`:icon('image',25)}<span><strong>${esc(r.content?.title||r.topic?.title||r.day)}</strong><small>${displayTime(r.startedAt)} · ${method(r)||'未生成'} · ${esc(r.id.slice(0,8))}</small></span>${status(r)}${icon('right',14)}</button>`).join('')||'<p>第一批稿件生成后会显示在这里。</p>'}</section>
+  <section class="df-card ap-box"><h2>执行日志</h2>${events.slice(0,12).map(e=>`<div class="ap-event"><small>${when(e.at)}</small><p>${esc(e.message)}</p></div>`).join('')||'<p>暂无执行记录</p>'}</section></div>`;
 }
-const ding=()=>`<section class="df-card ap-box ap-ding"><div class="df-between"><h2>钉钉运营管家</h2><span class="df-tag amber">本地模拟</span></div>
+const ding=()=>`<section class="df ap-ding"><span class="df-tag amber">本地模拟</span>
   <p>试一条发给机器人的指令。这里仅预览回复，不连接企业，不会执行收稿或暂停。</p>
   <div class="ap-actions">${['运营 状态','运营 选题','运营 稿件','运营 暂停'].map(t=>b('example',t,'','',t)).join('')}</div>
   <form data-ap-chat><input aria-label="钉钉指令" name="text" value="运营 状态" maxlength="600" required><button class="df-btn primary">预览回复</button></form>
@@ -181,6 +199,8 @@ function mountDesk({notify,refreshWorkspace},page,runId){
   async function checkEnvironment(){
     if(checking||!valid()||!root.querySelector('.ap-readiness'))return;
     checking=true;
+    const note=root.querySelector('[data-readiness-note]');
+    if(note)note.textContent='检查中…';
     let result;
     try{result=await read('/readiness');}catch{result={};}
     checking=false;
@@ -188,6 +208,8 @@ function mountDesk({notify,refreshWorkspace},page,runId){
     env=result;
     const section=root.querySelector('.ap-readiness');
     if(section)section.innerHTML=capability(s.config,env);
+    const label=root.querySelector('[data-readiness-note]');
+    if(label)label.textContent=readinessNote(s,env);
   }
   async function copyPost(target,c){
     const text=publishCopy(c);
@@ -206,7 +228,7 @@ function mountDesk({notify,refreshWorkspace},page,runId){
     if(!valid()||!s)return;
     const active=s.runs.find(running);
     if(pane==='growth'&&s.growth){
-      root.innerHTML=growthDesk(s);
+      root.innerHTML=growthDesk(s,fromGrowth&&runId==='account');
       if(busy||active)for(const el of root.querySelectorAll('[data-ap^="gf-"]:not([data-ap="gf-preview"])'))el.disabled=true;
       return;
     }
@@ -214,29 +236,39 @@ function mountDesk({notify,refreshWorkspace},page,runId){
     const r=selected?s.runs.find(run=>run.id===selected&&ownRun(run)):
       (ownRun(active)?active:null)||drafts[0]||s.runs.find(ownRun);
     const missing=selected&&!r;
-    const insights=`<section class="df-card ap-box ap-insights"><h2>近期复盘</h2><p>按作品合并 · ${s.strategy.sampleSize} 个有效样本</p>${s.strategy.insights.map(x=>`<article><b>${esc(x.title)}</b><p>${esc(x.detail)}</p></article>`).join('')}${link('insights','查看观测曲线')}</section>`;
-    root.innerHTML=`<div class="df-between df-top"><div class="df-inline"><h1>AI 自主运营</h1><span class="df-account">${icon('user',14)}${esc(s.account)}</span></div>
-      <div class="ap-actions">${b('refresh','','refresh','ap-refresh')}${b('settings','创作策略','settings')}${mainAction(s,active)}</div></div>
-      <div class="df-tabs">${fromGrowth?b('pane','返回涨粉实验室','','','growth'):''}${Object.entries(panes).map(([key,label])=>`<button data-ap="pane" data-value="${key}" ${pane===key?'aria-current="page"':''}>${label}</button>`).join('')}</div>
-      ${s.growth&&!fromGrowth?growthBar(s):''}
+    const openTools=root.querySelector('.ap-system')?.open;
+    const insights=pane==='strategy'?`<section class="df-card ap-box ap-insights"><h2>近期复盘</h2><p>按作品合并 · ${s.strategy.sampleSize} 个有效样本</p>${s.strategy.insights.map(x=>`<article><b>${esc(x.title)}</b><p>${esc(x.detail)}</p></article>`).join('')}${link('insights','查看观测曲线')}</section>`:'';
+    root.innerHTML=`<div class="df-between df-top"><div class="df-inline"><h1>创作与审稿</h1><span class="df-account">${icon('user',14)}${esc(s.account)}</span></div>
+      <div class="ap-actions">${b('refresh','','refresh','ap-refresh')}${mainAction(s,active,pane==='today'?r:null)}</div></div>
+      <div class="df-tabs">${fromGrowth?b('pane',runId==='account'?'返回账号数据':'返回连载','','','growth'):''}${Object.entries(panes).map(([key,label])=>`<button data-ap="pane" data-value="${key}" ${pane===key?'aria-current="page"':''}>${label}${key==='today'&&drafts.length?`<span class="ap-count">${drafts.length}</span>`:''}</button>`).join('')}</div>
       ${s.scheduler.error?`<p class="ap-warning">${esc(s.scheduler.error)}</p>`:''}
       ${pane==='today'?`<div class="ap-columns"><div class="ap-stack">
-        <div class="ap-stats df-card">${metric(s.strategy.candidates.length,'候选选题')}${metric(drafts.length,'待审稿件')}${metric(s.runs.filter(run=>ownRun(run)&&run.status==='accepted').length,'已收稿')}${metric(s.strategy.sampleSize,'复盘样本')}</div>
         ${inbox(drafts,r)}
         ${missing?`<section class="df-card ap-box ap-missing" role="alert"><h2>当前账号找不到这份稿件</h2><p>稿件可能已移除，或属于其他账号。请核对工作区，也可在待审列表中重新选择。</p>${b('pane','查看创作记录','right','','history')}</section>`:runCard(r,s)}
-        ${topics(s)}</div>${planCard(s,env)}</div>`:pane==='strategy'?`<div class="ap-columns">${topics(s,true)}${insights}</div>`:pane==='history'?history(s):ding()}`;
+        </div>${planCard(s,env,openTools)}</div>`:pane==='strategy'?`<div class="ap-columns">${topics(s)}${insights}</div>`:history(s)}`;
     if(!env&&pane==='today')void checkEnvironment();
     const refresh=root.querySelector('.ap-refresh');
     refresh.setAttribute('aria-label','刷新运营数据');refresh.title='刷新运营数据';
     for(const el of root.querySelectorAll('[data-ap]')){
-      if((busy&&!['preview','copy-post','open','pane'].includes(el.dataset.ap)) || (active&&['run','topic','retry','accept','reject','settings','reconcile','shelve','restore','edit'].includes(el.dataset.ap)))el.disabled=true;
+      if((busy&&!['preview','copy-post','open','pane'].includes(el.dataset.ap)) || (active&&['run','topic','custom','retry','accept','reject','settings','reconcile','shelve','restore','edit','refine','compare'].includes(el.dataset.ap)))el.disabled=true;
     }
-    const chat=root.querySelector('[data-ap-chat]');
-    if(chat)chat.onsubmit=async e=>{
-      e.preventDefault(); e.stopPropagation();
-      const out=chat.nextElementSibling;
-      try{out.textContent='正在生成预览…';const data=await requestAt('/simulate',{method:'POST',body:JSON.stringify({text:chat.elements.text.value})});out.textContent=data.reply;}
-      catch(error){out.textContent=error.message;}
+  }
+  function simulateDing(){
+    const dlg=dialog('钉钉指令预览',ding(),{wide:true});
+    const chat=dlg.querySelector('[data-ap-chat]'),out=dlg.querySelector('[data-ap-output]');
+    let sequence=0;
+    dlg.onclick=e=>{
+      const btn=e.target.closest('[data-ap="example"]');
+      if(btn){chat.elements.text.value=btn.dataset.value;chat.requestSubmit();}
+    };
+    chat.onsubmit=async e=>{
+      e.preventDefault();e.stopPropagation();
+      const id=++sequence;
+      out.textContent='正在生成预览…';
+      try{
+        const data=await requestAt('/simulate',{method:'POST',body:JSON.stringify({text:chat.elements.text.value})});
+        if(id===sequence&&dlg.open)out.textContent=data.reply;
+      }catch(error){if(id===sequence&&dlg.open)out.textContent=error.message;}
     };
   }
   function poll(){
@@ -245,7 +277,7 @@ function mountDesk({notify,refreshWorkspace},page,runId){
     const active=s?.runs.some(running);
     if(active||s?.config.enabled)timer=setTimeout(()=>{
       if(!valid())return;
-      if(document.hidden||busy||document.querySelector('dialog[open]')||pane==='ding')poll();
+      if(document.hidden||busy||document.querySelector('dialog[open]'))poll();
       else void load(false);
     },active?2600:30000);
   }
@@ -258,7 +290,7 @@ function mountDesk({notify,refreshWorkspace},page,runId){
       if(!valid()||seq!==serial)return;
       // A poll can have started before an editor was opened. Do not silently
       // replace the revision from which the visible form was built.
-      if(s&&(document.querySelector('dialog[open]')||(!full&&pane==='ding')))return;
+      if(s&&document.querySelector('dialog[open]'))return;
       if(full||s?.revision!==data.revision||data.scheduler.reason!==s?.scheduler.reason||s?.account!==data.account||s?.growth?.metrics.asOf!==data.growth?.metrics.asOf||handoffs(s)!==handoffs(data)){
         if(full)env=null;
         s=data;paint();
@@ -315,6 +347,63 @@ function mountDesk({notify,refreshWorkspace},page,runId){
     };
     return dlg;
   }
+  function manual(r,suggestion){
+      const v=r.id;
+      const c=r.content;
+      const field=(label,name,value,max)=>`<label>${label}<input name="${name}" required maxlength="${max}" value="${attr(value)}"></label>`;
+      if(suggestion){
+        const [lead,...rest]=suggestion.caption.split('\n\n');
+        return formDialog('微调建议',`<p>调整标题和开头，保留其余正文、分镜和互动。提交后生成待审稿。</p>
+          ${field('标题','title',suggestion.title,20)}
+          <label>开头<textarea name="lead" rows="2" required maxlength="96">${esc(lead)}</textarea></label>
+          ${rest.length?`<label>后续正文<textarea rows="6" readonly>${esc(rest.join('\n\n'))}</textarea></label>`:''}`,
+          '制作这篇新版',(data,d)=>{
+            const edit={...suggestion,title:data.get('title'),caption:[data.get('lead').trim(),...rest].join('\n\n')};
+            return submit('run',{editId:v,edit},'正在制作微调后的版本，完成后请审阅。',d);
+          },true);
+      }
+      formDialog('直接改稿',`<p>保存为新版本，按原格式制作。制作成功后旧版保留在创作记录中。不会调用模型、投稿或加入队列。</p>
+        ${field('标题','title',c.title,20)}
+        <label>正文<textarea name="caption" rows="4" required maxlength="1000">${esc(c.caption)}</textarea></label>
+        ${field('开场','hook',c.hook,96)}
+        ${c.beats.map((line,i)=>field('分镜 '+(i+1),'beat',line,32)).join('')}
+        <label>结尾提问<textarea name="cta" rows="2" required maxlength="96">${esc(c.cta)}</textarea></label>
+        ${field('标签（用空格分隔，最多 6 个）','tags',c.tags.join(' '),132)}`,
+        '制作修订稿',(data,d)=>{
+          const edit=Object.fromEntries(data);
+          edit.beats=data.getAll('beat');delete edit.beat;
+          edit.tags=edit.tags.split(/[\s,，#]+/).filter(Boolean);
+          return submit('run',{editId:v,edit},'正在制作修订稿',d);
+        },true);
+  }
+  async function showEditor(action,r){
+    if(busy||!valid()||!ownRun(r)||!r.content||document.querySelector('dialog[open]'))return;
+    const revision=s.revision,account=s.account;
+    try{
+      const {openEditorDesk,comparison}=await import('./editor-desk.js');
+      if(!valid()||busy||document.querySelector('dialog[open]')||revision!==s.revision||account!==s.account)return;
+      if(action==='refine'){
+        if(r.status!=='review'||!r.editor)return;
+        openEditorDesk({runs:s.runs,current:r,account,revision,signal:controller.signal,submit,notify,
+          manual:(draft,edit)=>{
+            if(revision!==s.revision||account!==s.account)return notify('稿件或账号已变化，请刷新后重试。');
+            manual(draft,edit);
+          }});
+        return;
+      }
+      const prior=s.runs.find(x=>x.id===r.editedFrom&&ownRun(x)&&x.supersededBy===r.id&&x.content);
+      if(!prior)return;
+      const body=comparison(prior.content,r.content,'当前版本');
+      const copyOnly=['hook','beats','cta','tags'].every(k=>JSON.stringify(r.content[k])===JSON.stringify(prior.content[k]));
+      if(r.status!=='review'||!copyOnly){
+        dialog('标题与正文对比',`<div class="df ec">${body}</div>`,{wide:true});return;
+      }
+      formDialog('对比上一版',`<div class="ec">${body}<p>恢复会按上一版内容制作一份新待审稿，保留两版记录，不会投稿。</p></div>`,'用上一版重新制作',(_,d)=>{
+        const edit=Object.fromEntries(['title','caption','cta','hook','beats','tags'].map(k=>[k,prior.content[k]]));
+        return submit('run',{editId:r.id,edit},'正在恢复上一版内容',d);
+      },true);
+    }catch(e){notify(e.message);}
+  }
   function click(event) {
     const target=event.target.closest('[data-ap]'); if(!target)return;
     const {ap:a,value:v}=target.dataset;
@@ -333,7 +422,7 @@ function mountDesk({notify,refreshWorkspace},page,runId){
       return;
     }
     if(a==='copy-post'&&ownRun(r)&&r.content){void copyPost(target,r.content);return;}
-    if(a==='example'){const form=root.querySelector('[data-ap-chat]');form.elements.text.value=v;form.requestSubmit();return;}
+    if(a==='ding'){simulateDing();return;}
     if(a==='settings'){
       formDialog('创作策略',settings(s,env),'保存策略',(data,d)=>submit('configure',{...Object.fromEntries(data),topics:data.get('topics').split(/[，,\n]/).map(t=>t.trim()).filter(Boolean),refreshNews:data.has('refreshNews')},'已保存创作策略',d),true);return;
     }
@@ -359,24 +448,8 @@ function mountDesk({notify,refreshWorkspace},page,runId){
     if(a==='shelve'||a==='restore'){
       void submit('review',{id:v,decision:a},a==='shelve'?'已暂存，可在创作记录中恢复。':'已恢复至待审');return;
     }
-    if(a==='edit'&&r.status==='review'){
-      const c=r.content;
-      const field=(label,name,value,max)=>`<label>${label}<input name="${name}" required maxlength="${max}" value="${attr(value)}"></label>`;
-      formDialog('直接改稿',`<p>保存为新版本，按原格式制作。制作成功后旧版保留在创作记录中。不会调用模型、投稿或加入队列。</p>
-        ${field('标题','title',c.title,20)}
-        <label>正文<textarea name="caption" rows="4" required maxlength="1000">${esc(c.caption)}</textarea></label>
-        ${field('开场','hook',c.hook,96)}
-        ${c.beats.map((line,i)=>field('分镜 '+(i+1),'beat',line,32)).join('')}
-        ${field('结尾提问','cta',c.cta,96)}
-        ${field('标签（用空格分隔，最多 6 个）','tags',c.tags.join(' '),132)}`,
-        '制作修订稿',(data,d)=>{
-          const edit=Object.fromEntries(data);
-          edit.beats=data.getAll('beat');delete edit.beat;
-          edit.tags=edit.tags.split(/[\s,，#]+/).filter(Boolean);
-          return submit('run',{editId:v,edit},'正在制作修订稿',d);
-        },true);
-      return;
-    }
+    if(a==='edit'&&r.status==='review'){manual(r);return;}
+    if(a==='refine'||a==='compare'){void showEditor(a,r);return;}
     if(a==='cancel'){if(confirm('停止当前批次？已保存的记录会保留。'))void submit(a,{id:v},'已停止');return;}
     if(a==='accept'||a==='reject'||a==='reconcile'){
       const no=a==='reject';

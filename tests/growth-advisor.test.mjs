@@ -159,3 +159,19 @@ test('daily AI chooses only grounded directions while preserving the first unclo
   assert.match(result.hook,/雨夜山城还是沙漠拉力/);
   assert.equal(result.test,choices[0].test);
 });
+
+test('homepage and recommendations agree about the next free Beijing day, including after a cancellation',async t=>{
+  const f=await desk(t);
+  assert.equal((await f.advisor.brief(f.account)).booking.next,'明天');
+  const first=await f.act({action:'plan',text:'安排明天的内容'});
+  assert.deepEqual(first.booking,(await f.advisor.brief(f.account)).booking);
+  assert.equal(first.booking.next,'后天');
+  assert.match(advisorMarkup(first,'today'),/查看明天的计划/);
+  assert.match(advisorMarkup(first,'plans'),/帮我安排后天的内容/);
+  const full=await f.act({action:'plan',text:'后天安排一期山城'});
+  assert.equal(full.booking.next,'');
+  assert.doesNotMatch(advisorMarkup(full,'today'),/data-adv="plan"/);
+  const restored=await f.act({action:'discard',id:first.plans[0].id});
+  assert.deepEqual(restored.booking,{tomorrow:null,next:'明天'});
+  assert.equal((await f.advisor.brief('other')).booking.tomorrow,null);
+});

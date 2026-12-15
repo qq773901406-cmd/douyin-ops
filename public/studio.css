@@ -268,3 +268,32 @@ body {font-family:Inter,"Segoe UI","PingFang SC","Microsoft YaHei UI","Microsoft
   .df *,.sidebar {transition:none!important}
   .df-post:hover img {transform:none}
 }
+
+/* Keep only the current workflow expanded in the rail. */
+#sidebar #nav{padding-top:8px}
+#sidebar .nav-item{font-size:14px;line-height:22px;padding:11px 14px;margin:3px 0}
+.nav-rule{height:1px;margin:17px 10px;background:#e8ece7}
+.nav-children{display:grid;gap:2px;margin:6px 0 10px 22px;padding-left:10px;border-left:1px solid #dbe5dc}
+.nav-children button,.tool-grid button{background:none;border:0;border-radius:8px;font:inherit;color:#486053;text-align:left;font-size:13px;padding:8px 12px}
+.nav-children button:hover,.tool-grid button:hover{background:#f2f6f0;color:#174e38}
+.nav-children button[aria-current=page]{color:#185339;background:#e9f2e6;font-weight:600}
+.tool-dialog #global-query{border-radius:11px;min-height:44px;background:#f7f9f6;border:1px solid #dee6dd;padding-inline:14px;font-size:15px}
+.tool-dialog .field{margin:0}
+.tool-list section{padding:16px 0 7px}
+.tool-list section+section{border-top:1px solid #edf0eb}
+.tool-list h3{color:#5d7366;font:600 12px/1.5 system-ui;margin:0 8px 5px}
+.tool-grid{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:3px 8px}
+.tool-grid button{display:flex;align-items:center;gap:10px;min-height:39px;padding:7px 8px;color:#27392e}
+.tool-grid .df-ico{color:#397155}
+.tool-dialog .search-results:empty{display:none}
+@media(min-width:761px){
+  .mini #sidebar .nav-item{font-size:0;padding:12px 0;gap:0}
+  .mini .nav-children{display:none}
+}
+@media(max-width:760px){
+  .tool-grid{grid-template-columns:repeat(2,minmax(0,1fr))}
+  .tool-dialog.app-dialog.wide{padding:16px}
+  .tool-grid button{font-size:13px;padding-inline:5px;gap:6px}
+  .topbar .global-search{font-size:0;display:grid;place-items:center;padding:8px;gap:0}
+}
+@media(max-height:650px){#sidebar .nav-item{padding-block:7px}}

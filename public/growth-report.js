@@ -75,7 +75,7 @@ function cell(p) {
   return `<td><b>${efficiency(p.plays,p.followers)}</b>${p.manual ? ' · 补录' : ''}<small>${fmt(p.plays)} 播 · 吸粉 ${fmt(p.followers)}</small></td>`;
 }
 function accountWeek(w) {
-  if (!date(w?.end)) return '<p>尚无完整的账号周报。请在涨粉实验室记录最近一个已结束的七天周期。</p>';
+  if (!date(w?.end)) return '<p>尚无完整的账号周报。请在账号数据中记录最近一个已结束的七天周期。</p>';
   const net = Number.isSafeInteger(w.net) ? (w.net > 0 ? '+' : '') + w.net.toLocaleString('zh-CN') : '—';
   return `<p>原始截止日 <b>${w.end}</b>，统计周期可能与上面的作品不同。账号净增包含取关，不能分摊给单篇作品。</p>
     <div class="stats">${[['净增粉丝',net],['账号播放',fmt(w.plays)],['主页访问',fmt(w.visits)],['分享',fmt(w.shares)]]

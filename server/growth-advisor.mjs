@@ -27,11 +27,42 @@ function safeLine(value,max){
 function selectedChoices(ap,p,now){
   const signals=growthSignals(p.works,now);
   const choices=buildChoices({growth:ap.growth,strategy:ap.strategy,signals,profile:p,now});
+  const basis=keyOf([choices,ap.growth.weekly,ap.config.mode,ap.config.model]);
   const stored=p.decision;
-  const current=stored?.day===dayOf(now)&&choices.some(r=>r.key===stored.key)&&
+  const current=stored?.day===dayOf(now)&&(!p.decisionBasis||p.decisionBasis===basis)&&choices.some(r=>r.key===stored.key)&&
     (choices[0].kind!=='task'||choices[0].key===stored.key);
   const decision=current?stored:{...choices[0],day:dayOf(now),method:'rules',weeklyAdvice:ap.growth.weekly?.advice};
-  return {signals,choices,decision};
+  return {signals,choices,decision,basis};
+}
+function rememberDecision(p,decision,basis){
+  p.decision=decision;
+  p.decisionBasis=basis;
+  p.history=[decision,...p.history.filter(d=>d.day!==decision.day)].slice(0,30);
+}
+// Evidence can suggest a second angle on the same work under another label.
+// Deduplicate that source as well as the exact recommendation for seven days.
+const topicName=value=>String(value||'').normalize('NFKC')
+  .replace(/^(换个场景再试|换个角度复测|拆解开场|回应观众)\s*·\s*/u,'')
+  .replace(/[\p{P}\s]/gu,'').toLowerCase();
+function availableToday(ap,p,ledger,choices,signals,now){
+  const {growth:g}=ap;
+  if(g.coast?.selected&&g.coast.stage!=='ready')throw problem('先完成当前连载的审核和投票。',409);
+  if(g.enabled)return choices.filter(c=>c.kind==='series');
+  const used=new Set(),cutoff=dayOf(now-6*24*hour);
+  for(const run of ledger.runs){
+    if(run.account!==ap.account||['cancelled','interrupted','failed'].includes(run.status))continue;
+    if(!['review','shelved'].includes(run.status)&&!(run.day>=cutoff&&run.day<=dayOf(now)))continue;
+    if(run.dailyPick?.key)used.add(run.dailyPick.key);
+    used.add(topicName(run.dailyPick?.title||run.topic?.title));
+  }
+  return choices.filter(c=>c.kind==='topic'&&!used.has(c.key)&&!used.has(topicName(c.title))&&
+    (!p.autoReduce||!c.series||!slowedToday(signals.cooldowns,c.series,now))&&
+    (!c.topicId||typeof c.topicId==='string'&&c.topicId.length<=180&&ap.strategy.candidates.some(t=>t.id===c.topicId)));
+}
+function automaticPlan(account,pick){
+  const {day,key,method,kind,title,hook,reason,source,topicId,episodeKey}=pick;
+  return {id:'daily-'+keyOf([account,day,key]),date:day,key,method,kind,title,reason,source,topicId,episodeKey,
+    hook:typeof hook==='string'&&hook.length<=500?hook:''};
 }
 function knownSeries(ap,id){
   const c=ap.growth.coast;
@@ -60,12 +91,46 @@ export function creatorSamples(works,records,creatorOwner){
   }
   return result;
 }
+// A review reminder follows verified revisions of the same episode, never a
+// newly generated episode or a replacement that merely has the same title.
+function reviewTarget(plan,ap){
+  if(plan.kind!=='task'||plan.stage!=='review'||!plan.runId)return plan.runId;
+  const seen=new Set(),runs=new Map(ap.runs.filter(r=>!r.accountChanged).map(r=>[r.id,r]));
+  let row=runs.get(plan.runId);
+  while(row?.episode?.coast&&row.status==='rejected'&&row.supersededBy&&!seen.has(row.id)){
+    seen.add(row.id);
+    const newer=runs.get(row.supersededBy);
+    if(!newer?.episode?.coast||newer.editedFrom!==row.id||newer.episode.seriesId!==row.episode.seriesId||
+      newer.episode.episode!==row.episode.episode||keyOf(newer.episode.coast)!==keyOf(row.episode.coast))break;
+    row=newer;
+  }
+  return row?.id||plan.runId;
+}
+// An early acceptance also completes a planned "review this edition" task.
+// Derive this from the receipt, without changing the operator's approval record.
+function finishedReview(plan,ap){
+  if(plan.kind!=='task'||plan.stage!=='review'||!plan.runId||plan.status==='discarded')return;
+  const id=reviewTarget(plan,ap);
+  return ap.runs.find(r=>!r.accountChanged&&r.id===id&&r.episode?.coast&&r.status==='accepted');
+}
+const accountRuns=(ledger,account)=>({runs:(ledger?.runs||[]).filter(r=>r.account===account)});
+const openPlans=(p,ap)=>p.plans.filter(r=>r.status!=='discarded'&&!finishedReview(r,ap));
 const projection=(p,ap)=>p.plans.map(plan=>{
+  if(plan.kind==='task'){
+    const done=finishedReview(plan,ap);
+    return done?{...plan,runId:done.id,status:'produced',runStatus:'accepted'}:{...plan,runId:reviewTarget(plan,ap)};
+  }
   const run=ap.runs.find(r=>!r.accountChanged&&r.advisorPlanId===plan.id);
   return run?{...plan,status:'produced',runId:run.id,runStatus:run.status}:plan;
 });
 function validateOwner(p,owner){
   if(!/^[a-f0-9]{24}$/.test(owner)||p.owner&&owner!==p.owner)throw problem('授权账号发生变化，复盘已暂停写入。',409);
+}
+// Keep date suggestions consistent with the one-plan-per-day write guard.
+function booking(p,now){
+  const at=days=>p.plans.find(r=>r.date===dayOf(now+days*24*hour)&&r.status!=='discarded');
+  const first=at(1);
+  return {tomorrow:first?{title:first.title,status:first.status}:null,next:!first?'明天':at(2)?'':'后天'};
 }
 function schedule(p,now){
   const signals=growthSignals(p.works,now);
@@ -130,8 +195,8 @@ export class GrowthAdvisor{
       await change(p);
     },revision);
   }
-  async snapshot(){
-    const [ap,{value,revision}]=await Promise.all([this.autopilot.snapshot(),this.store.read()]);
+  async snapshot(current){
+    const [ap,{value,revision}]=await Promise.all([current??this.autopilot.snapshot(),this.store.read()]);
     const now=this.now(),p=profile(value,ap.account),{choices,signals,decision}=selectedChoices(ap,p,now);
     return {account:ap.account,revision,day:dayOf(now),tomorrow:dayOf(now+24*hour),enabled:p.enabled,linked:!!p.owner,autoReduce:p.autoReduce,
       keyword:p.keyword,checkedAt:p.checkedAt,attemptAt:p.attemptAt,error:p.error||this.lastError,warnings:p.warnings,
@@ -139,13 +204,15 @@ export class GrowthAdvisor{
       weekly:ap.growth.weekly,works:signals.reviews,signals:{...signals,reviews:undefined},
       experiments:experimentViews(p.experiments||[],p.works,now),experimentDraft:experimentDraft(decision),lastImport:p.lastImport,
       trends:p.trends,trendsAt:p.trendsAt,demands:p.demands,commentsAt:p.commentsAt,sampledComments:p.sampledComments,
-      plans:projection(p,ap),series:ap.growth.enabled?ap.growth.series.name:'',
+      plans:projection(p,ap),booking:booking({plans:openPlans(p,ap)},now),series:ap.growth.enabled?ap.growth.series.name:'',
       daily:{enabled:ap.config.enabled&&ap.config.account===ap.account,time:ap.config.time,reason:ap.scheduler.reason}};
   }
   async brief(account){
     const {value}=await this.store.read(),p=profile(value,account),now=this.now();
-    return {decision:p.decision?.day===dayOf(now)?{title:p.decision.title,method:p.decision.method}:null,
-      pending:p.plans.filter(r=>r.status==='review'&&r.date>=dayOf(now)).length,due:growthSignals(p.works,now).summary.due,
+    const hasReviews=p.plans.some(r=>r.kind==='task'&&r.stage==='review'&&r.date>=dayOf(now));
+    const plans=hasReviews?openPlans(p,accountRuns((await this.autopilot.store.read()).value,account)):p.plans;
+    return {booking:booking({plans},now),decision:p.decision?.day===dayOf(now)?{title:p.decision.title,method:p.decision.method}:null,
+      pending:plans.filter(r=>r.status==='review'&&r.date>=dayOf(now)).length,due:growthSignals(p.works,now).summary.due,
       error:!!p.error};
   }
   async exclusive(name,work){
@@ -214,11 +281,9 @@ export class GrowthAdvisor{
   async analyze(account,revision){
     const [ap,{value}]=await Promise.all([this.autopilot.snapshot(),this.store.read()]);
     if(ap.account!==account)throw problem('工作区账号已变化。',409);
-    const now=this.now(),p=profile(value,account),{choices}=selectedChoices(ap,p,now);
+    const now=this.now(),p=profile(value,account),{choices,basis}=selectedChoices(ap,p,now);
     const decision=await makeDecision({choices,growth:ap.growth,config:ap.config,brain:this.brain,now,signal:AbortSignal.timeout(75000)});
-    await this.write(account,revision,x=>{
-      x.decision=decision;x.history=[decision,...x.history.filter(d=>d.day!==decision.day)].slice(0,30);
-    });
+    await this.write(account,revision,x=>rememberDecision(x,decision,basis));
   }
   async act(input,revision){
     const {action,account}=input;
@@ -291,7 +356,7 @@ export class GrowthAdvisor{
           if(lab&&(subject||input.key))throw problem('实验计划请单独安排。');
           const item=lab?experimentPlan(p,input,now):subject?{title:subject,kind:'topic',source:'指定选题',hook:'先展示“'+subject.slice(0,28)+'”的结果，再还原关键一步。',
             test:'用一次完整演示回应观众。24 小时看播放与单篇吸粉，72 小时核对是否持续。',reason:'你指定的方向，制作前请核对素材。'}:pick;
-          const prior=p.plans.find(row=>row.date===date&&row.status!=='discarded');
+          const prior=openPlans(p,ap).find(row=>row.date===date);
           if(prior){
             if(prior.status==='review'&&prior.title===item.title&&prior.kind===item.kind&&prior.experimentId===item.experimentId&&prior.arm===item.arm)return;
             throw problem(date+' 已有一份计划。请先处理原计划，避免重复安排。',409);
@@ -304,14 +369,14 @@ export class GrowthAdvisor{
           return;
         }
         const plan=p.plans.find(x=>x.id===input.id);
-        if(!plan||ap.runs.some(r=>r.advisorPlanId===plan.id))throw problem('计划已执行或不存在，请刷新。',409);
+        if(!plan||finishedReview(plan,ap)||ap.runs.some(r=>r.advisorPlanId===plan.id))throw problem('计划已执行或不存在，请刷新。',409);
         if(action==='discard'){
           if(plan.status!=='review'&&plan.status!=='approved')throw problem('计划已处理。',409);
           plan.status='discarded';return;
         }
         if(plan.status!=='review'||plan.date<dayOf(now))throw problem('计划不在有效待审状态。',409);
         if(plan.kind==='series'&&episodeKey(ap.growth)!==plan.episodeKey)throw problem('连载已更新，请根据最新集数重新安排。',409);
-        if(plan.kind==='task'&&(ap.growth.coast.stage!==plan.stage||plan.runId&&ap.growth.coast.runId!==plan.runId))throw problem('任务进度已变化，请更新计划。',409);
+        if(plan.kind==='task'&&(ap.growth.coast.stage!==plan.stage||plan.runId&&ap.growth.coast.runId!==reviewTarget(plan,ap)))throw problem('任务进度已变化，请更新计划。',409);
         plan.status='approved';plan.approvedAt=stamp(now);
       });
     });
@@ -321,22 +386,55 @@ export class GrowthAdvisor{
   // publishing job, change its schedule, or replace an episode chosen by votes.
   async dailySlot(account,ledger,now){
     const {value,revision}=await this.store.read(),p=profile(value,account);
-    const day=dayOf(now),plan=p.plans.find(r=>r.date===day&&r.status==='approved');
+    const day=dayOf(now),plans=openPlans(p,accountRuns(ledger,account)),plan=plans.find(r=>r.date===day&&r.status==='approved');
+    const automatic=ledger.config?.enabled&&ledger.config.account===account&&p.enabled&&!!p.owner;
     if(plan&&ledger.runs.some(r=>r.advisorPlanId===plan.id))return {skip:'该计划已有创作批次'};
     const g=ledger.growth?.find(r=>r.account===account), series=g?.enabled?g.series.name:'';
-    if(plan?.kind==='task')return null;
+    if(plan?.kind==='task')return automatic?{skip:'今日已安排跟进现有连载，不另开创作批次'}:null;
     if(plan){
       if(g?.coast?.selected&&plan.kind!=='series')return {skip:'已有观众共创连载，独立选题请手动制作'};
       return {plan,revision,account};
     }
+    if(automatic){
+      if(ledger.runs.some(r=>r.account===account&&r.status==='accepted'&&Number.isFinite(Date.parse(r.acceptedAt))&&dayOf(Date.parse(r.acceptedAt))===day))
+        return {skip:'今天已收稿，不再自动补位'};
+      if(this.busy||this.stopping)throw problem('复盘与选题正更新，稍后再试。',409);
+      if(plans.some(r=>r.date===day&&r.status==='review'))throw problem('今日计划待审，请先采纳或放弃。',409);
+      if([g?.owner,g?.coast?.owner].some(owner=>owner&&owner!==p.owner))throw problem('请核对复盘与连载账号。',409);
+    }
     if(p.autoReduce&&series&&slowedToday(growthSignals(p.works,now).cooldowns,series,now))
       return {skip:'「'+series+'」处于降频期，今天留出对照日'};
-    return null;
+    if(!automatic)return null;
+    return this.exclusive('选择今日创作方向',async()=>{
+      const ap=await this.autopilot.snapshot();
+      if(this.stopping||ap.account!==account||!ap.config.enabled||ap.config.account!==account)
+        throw problem('工作区或创作设置已变化，请稍后重试。',409);
+      const {choices,signals,basis}=selectedChoices(ap,p,now);
+      const eligible=availableToday(ap,p,ledger,choices,signals,now);
+      if(!eligible.length)return {skip:'待审稿、近期选题或降频栏目已覆盖当前建议，今天不重复制作'};
+      let choice=p.decision,version=revision;
+      if(choice?.day!==day||p.decisionBasis!==basis||!eligible.some(c=>c.key===choice.key)){
+        choice=await makeDecision({choices:eligible,growth:ap.growth,config:ap.config,brain:this.brain,now,signal:AbortSignal.timeout(75000)});
+        if(this.stopping||dayOf(this.now())!==day)throw problem('今日创作已停止或跨日。',409);
+        const saved=await this.write(account,revision,x=>rememberDecision(x,choice,basis));
+        version=saved.revision;
+      }
+      return {plan:automaticPlan(account,choice),revision:version,account,automatic:true};
+    });
   }
-  async verifySlot(slot){
+  async verifySlot(slot,ledger){
     const {value,revision}=await this.store.read();
-    if(revision!==slot.revision||!profile(value,slot.account).plans.some(r=>r.id===slot.plan.id&&r.status==='approved'))
-      throw problem('计划已更新，稍后重试。',409);
+    const p=profile(value,slot.account);
+    if(revision===slot.revision){
+      if(slot.automatic){
+        // AP already holds its own ledger lock here. Recheck only the saved
+        // decision and its approval-free slot; never call back into AP.
+        const day=dayOf(this.now());
+        if(!this.stopping&&!this.busy&&p.enabled&&p.owner&&p.decision?.day===day&&!openPlans(p,accountRuns(ledger,slot.account)).some(r=>r.date===day)&&
+          keyOf(automaticPlan(slot.account,p.decision))===keyOf(slot.plan))return;
+      }else if(p.plans.some(r=>r.id===slot.plan.id&&r.status==='approved'))return;
+    }
+    throw problem('计划已更新，稍后重试。',409);
   }
   async tick(){
     if(this.busy||this.stopping)return;

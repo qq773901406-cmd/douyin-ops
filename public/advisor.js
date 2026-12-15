@@ -1,6 +1,7 @@
 import {esc,dialog,request} from './workspace-ui.js';
 import {icon} from './icons.js';
 import {labInsight,labMarkup,importBar,handleLab} from './advisor-lab.js';
+import {analysisNav,analysisTabs} from './workspace-navigation.js';
 
 const stamp=value=>value&&Number.isFinite(Date.parse(value))?new Intl.DateTimeFormat('zh-CN',{month:'2-digit',day:'2-digit',hour:'2-digit',minute:'2-digit',hourCycle:'h23',timeZone:'Asia/Shanghai'}).format(new Date(value)):'—';
 const n=x=>Number.isFinite(x)?x.toLocaleString('zh-CN',{maximumFractionDigits:2}):'—';
@@ -15,19 +16,25 @@ const go=row=>row.runId?`<button class="df-btn" data-go="autopilot" data-run="${
 const empty=(title,detail)=>`<div class="ad-empty"><b>${esc(title)}</b><p>${esc(detail)}</p></div>`;
 const header=(title,aside='')=>`<header class="ad-row"><h3>${title}</h3>${aside}</header>`;
 const card=(title,body,aside='')=>`<section class="df-card ad-card">${header(title,aside)}${body}</section>`;
-const tabs={today:'今日决策',reviews:'24 / 72 小时复盘',topics:'选题与评论',experiments:'开场实验',plans:'内容计划'};
 const post=(s,input)=>request('/api/advisor',{method:'POST',headers:{'If-Match':s.revision},body:JSON.stringify({...input,account:s.account}),signal:AbortSignal.timeout(180000)});
 export function quickPlan(advice){
   if(!advice)return '';
-  const detail=advice.pending?advice.pending+' 份计划待审':advice.due?advice.due+' 个窗口待采集':advice.error?'查看采集状态':'打开涨粉决策';
-  return `<form class="ad-quick" data-quick-plan><button type="button" data-go="advisor">${icon('advisor',19)}<strong>一句话运营</strong></button>
-    <input name="instruction" aria-label="一句话运营" maxlength="120" required value="帮我安排明天的内容">
+  const booked=advice.booking?.tomorrow;
+  if(booked)return `<div class="ad-booked df-card"><div><small>${icon('publish',16)} 明天 · ${booked.status==='review'?'待审计划':'已采纳计划'}</small>
+    <strong>${esc(booked.title)}</strong></div>
+    <button class="df-btn" data-go="advisor" data-section="plans">查看计划 ${icon('arrow',15)}</button></div>`;
+  const section=advice.pending?'plans':advice.due||advice.error?'reviews':'plans';
+  const detail=advice.pending?advice.pending+' 份计划待审':advice.due?advice.due+' 个窗口待采集':advice.error?'查看采集状态':'查看计划';
+  return `<form class="ad-quick" data-quick-plan><label for="home-plan">${icon('autopilot',18)} 安排内容</label>
+    <input id="home-plan" name="instruction" aria-label="一句话运营" maxlength="120" required value="帮我安排明天的内容">
     <button class="df-btn primary" type="submit">生成待审计划 ${icon('arrow',15)}</button>
-    <button type="button" data-go="advisor">${esc(detail)} ${icon('right',15)}</button></form>`;
+    <button type="button" data-go="advisor" data-section="${section}">${esc(detail)} ${icon('right',15)}</button></form>`;
 }
 
 function headline(s){
   const d=s.decision,w=s.weekly;
+  const day=s.booking?.next??'明天';
+  const booked=s.booking?.tomorrow;
   return `<div class="ad-lead">
     <article class="ad-decision">
       <div class="ad-row"><div class="ad-kicker">${icon('autopilot',17)} 今日优先 · ${esc(d.source)}</div>
@@ -35,25 +42,27 @@ function headline(s){
       <h2>${esc(d.title)}</h2>
       <p>${esc(d.reason)}</p>
       <div class="ad-opening"><small>开场试一句</small><b>${esc(d.hook)}</b></div>
-      <div class="ad-actions">${btn('plan','安排到明天 '+icon('plus',15),d.key,true)}${go(d)}</div>
+      <details><summary>怎么验证效果</summary><p>${esc(testCopy(d))}</p></details>
+      <div class="ad-actions">${!day||booked?.title===d.title?btn('tab','查看明天的计划','plans',true):btn('plan','安排到'+day+' '+icon('plus',15),d.key,true)}${go(d)}</div>
     </article>
-    <section class="df-card ad-card ad-week">${header('七日净增粉丝',`<button class="ad-link" data-go="growth">账号数据 ${icon('right',14)}</button>`)}
+    <section class="df-card ad-card ad-week">${header('七日净增粉丝',`<button class="ad-link" data-go="growth" data-section="account">${w?'看明细':'记录数据'} ${icon('right',14)}</button>`)}
       <strong>${delta(w?.net)} <small>${w?'截至 '+esc(w.end):'待记录'}</small></strong>
       <div class="ad-nums"><span>播放 <b>${n(w?.plays)}</b></span><span>主页访问 <b>${n(w?.visits)}</b></span><span>分享 <b>${n(w?.shares)}</b></span></div>
-      <p>${esc(d.weeklyAdvice||'先在涨粉实验室记录最近七天的账号数据。')}</p>
+      <p>${esc(d.weeklyAdvice||'在账号数据中记录最近七天的表现。')}</p>
     </section>
   </div>`;
 }
-function compose(){
+function compose(s){
+  const day=s.booking?.next??'明天';
   return `<form data-ad-plan class="ad-compose"><div class="ad-row"><h3>一句话运营</h3><small>仅生成待审计划</small></div>
-  <div class="ad-entry"><input aria-label="告诉豆蜂想安排的内容" maxlength="120" name="instruction" required value="帮我安排明天的内容">
+  <div class="ad-entry"><input aria-label="告诉豆蜂想安排的内容" maxlength="120" name="instruction" required placeholder="填写日期与内容" value="${day?'帮我安排'+day+'的内容':''}">
   <button class="df-btn primary">生成计划 ${icon('arrow',16)}</button></div>
-  <small>也可以说「后天安排一期雨夜漂移」</small></form>`;
+  <small>${day?'也可以说「'+day+'安排一期雨夜漂移」':'明天和后天都有计划了，可先查看已有安排。'}</small></form>`;
 }
-function planCards(s,short=false){
-  const rows=s.plans.filter(p=>p.status!=='discarded'&&(!short||p.date>=s.day));
+function planCards(s){
+  const rows=s.plans.filter(p=>p.status!=='discarded');
   if(!rows.length)return empty('还没有待办计划','用上方输入框创建，或从选题列表选一个方向。');
-  return (short?rows.slice(0,2):rows).map(p=>{
+  return rows.map(p=>{
     const expired=p.date<s.day,task=p.kind==='task',started=p.status==='produced';
     const state=started?({review:'已出稿 · 待审',failed:'创作失败',interrupted:'已中断',accepted:'已收稿',rejected:'已退回',shelved:'已暂存',cancelled:'已取消'}[p.runStatus]||'已启动创作'):expired?'已过期':p.status==='approved'?(task?'已采纳 · 手动跟进':'已采纳'):'待审计划';
     const note=task?'跟进已有连载，采纳后仍需手动处理，不会重复做片。':
@@ -66,12 +75,15 @@ function planCards(s,short=false){
       ${started?'':btn('discard',p.status==='approved'?'撤销采纳':'放弃计划',p.id)}</div></article>`;
   }).join('');
 }
-function choices(s,short=false){
-  return s.choices.slice(0,short?4:14).map((r,i)=>`<article class="ad-choice">
+function choices(s){
+  const day=s.booking?.next??'明天';
+  const picks=s.choices.filter(r=>r.key!==s.decision.key).sort((a,b)=>Number(b.key===s.decision.nextKey)-Number(a.key===s.decision.nextKey));
+  const items=picks.map((r,i)=>`<article class="ad-choice">
     <span class="ad-index">${String(i+1).padStart(2,'0')}</span>
-    <div><small>${esc(r.source)}${r.cool?' · 降频中':''}</small><h4>${esc(r.title)}</h4>
-      <p>${esc(r.reason)}</p>${short?'':`<small>${esc(r.test)}</small>`}</div>
-    ${btn('plan','排明天',r.key)}</article>`).join('');
+    <div><small>${r.key===s.decision.nextKey?'优先推荐 · ':''}${esc(r.source)}${r.cool?' · 降频中':''}</small><h4>${esc(r.title)}</h4>
+      <p>${esc(r.reason)}</p></div>
+    ${day?btn('plan','排'+day,r.key):''}</article>`);
+  return items.slice(0,3).join('')+(items.length>3?`<details class="ad-more"><summary>还有 ${items.length-3} 个方向</summary>${items.slice(3).join('')}</details>`:'');
 }
 function signals(s){
   const {cooldowns,breakouts,recommendations}=s.signals;
@@ -87,10 +99,15 @@ function topics(s){
   const demands=s.demands.map(r=>`<article class="ad-item"><div class="ad-row"><h4>${esc(r.topic)}</h4>${tag(n(r.count)+' 人')}</div><small>来自 ${n(r.workIds?.length)} 条作品</small></article>`).join('');
   const trends=s.trends.map(r=>`<article class="ad-item"><h4>${esc(r.topic)}</h4><small>${stamp(r.publishedAt)} · 赞 ${n(r.likes)} · 评论 ${n(r.comments)} · 分享 ${n(r.shares)}</small>
     ${/^\d+$/.test(r.workId)?`<a class="ad-link" target="_blank" rel="noopener noreferrer" href="https://www.douyin.com/video/${r.workId}">查看来源 ↗</a>`:''}</article>`).join('');
-  return `<div class="ad-columns">${card('候选方向',choices(s),tag(s.choices.length+' 条'))}
-    <div class="ad-stack">${card('评论区想看什么',`<p>只汇总本人作品的一级评论，同一方向按作者去重。${s.commentsAt?'最近分析于 '+stamp(s.commentsAt):''}</p>`+(demands||empty('暂无明确需求','同步后会把观众提出的具体问题转为选题。')),tag(n(s.sampledComments)+' 条样本'))}
-    ${card('近期热门参考',`<p>${s.keyword?'「'+esc(s.keyword)+'」近七日公开视频搜索样本，按点赞排列。':'在设置里填入公开搜索词。'}${s.trendsAt?' 更新于 '+stamp(s.trendsAt):''}</p>`+(trends||empty('没有可核实的搜索结果','可以更换方向再同步。有来源的结果才会进入推荐。')),btn('settings','搜索方向'))}</div>
-  </div>${signals(s)}`;
+  const picks=choices(s);
+  const proof=`<details class="ad-more" ${demands?'open':''}><summary>观众想看什么 · ${n(s.sampledComments)} 条评论</summary>
+    <p>按评论作者去重。${s.commentsAt?'最近分析于 '+stamp(s.commentsAt):''}</p>${demands||'<p>暂无明确需求，先同步本人作品。</p>'}</details>
+    <details class="ad-more" ${trends?'open':''}><summary>热门参考 · ${s.trends.length} 条</summary>
+      <p>${s.keyword?'「'+esc(s.keyword)+'」近七日的公开视频搜索样本，按点赞排列。':'先在设置里填写搜索词，再同步作品。'}</p>
+      ${trends}${btn('settings','调整搜索方向')}</details>`;
+  return `<div class="ad-columns">${card('备选方向',picks||'<p>暂时没有其他选题。</p>',btn('tab','看内容计划','plans'))}
+    <div class="ad-stack">${card('评论与热门参考',proof,btn('sync',icon('refresh',14)+' 同步作品'))}
+    ${s.experiments?.some(e=>e.status==='active'&&e.winner)?labInsight(s):''}</div></div>`;
 }
 
 function windowBox(row,h){
@@ -115,35 +132,27 @@ function reviews(s){
       <span>播放 ${delta(w.delta.plays)} · 吸粉 ${delta(w.delta.followers)}</span><small>区间每千播放吸粉 ${n(w.delta.intervalPerK)}</small>`:'<p>待两个窗口均有读数</p>'}
     </div></article>`).join('');
   return top+importBar(s)+`<p class="ad-note">时间均为北京时间。自作品发布时间起，第 24、72 小时各留 2 小时采集。有效对照要求同次播放与单篇吸粉。缺失显示为 —，补录只用当时保存的原始读数。</p>`
-    +(list||empty('暂未同步本人作品','先核对抖音授权，然后点击“同步作品”。'))+signals(s);
+    +(list||empty('暂未同步本人作品','先核对抖音授权，然后点击“同步作品”。'))+signals(s)
+    +`<details class="ad-more"><summary>其他复盘记录</summary><div class="ad-actions"><button class="df-btn" data-go="insights">查看作品曲线</button><button class="df-btn" data-go="tracking">回采与手动记录</button></div></details>`;
 }
 function main(s,tab){
   if(tab==='experiments')return labMarkup(s);
-  if(tab==='topics')return topics(s);
   if(tab==='reviews')return reviews(s);
-  if(tab==='plans')return `<div class="ad-columns"><div class="ad-stack">${compose()}${card('我的计划',planCards(s))}</div>
+  if(tab==='plans')return `<div class="ad-columns"><div class="ad-stack">${compose(s)}${card('我的计划',planCards(s))}</div>
     <div class="ad-stack">${card('执行条件',`<h4>${s.daily.enabled?'每日 '+esc(s.daily.time)+' 本地创作':'每日创作未开启'}</h4><p>${esc(s.daily.reason)}</p><p>只使用已开启的创作计划，采纳计划不会开启发布或自动审批。未采纳时继续原创作策略。</p><button class="df-btn" data-go="autopilot">查看创作设置</button>`)}
     ${card('近七次决策',s.history.map(r=>`<div class="ad-item"><small>${esc(r.day)} · ${r.method==='model'?'本机 AI':'本地规则'}</small><h4>${esc(r.title)}</h4></div>`).join('')||empty('暂无历史','每天保留一条建议。'))}</div></div>`;
-  const d=s.decision,next=s.choices.find(c=>c.key===d.nextKey&&c.key!==d.key);
-  return headline(s)+`<div class="ad-columns"><div class="ad-stack">
-      ${card('这次怎么验证',`<p>${esc(testCopy(d))}</p><small>${esc(d.kind==='task'?'先处理待办，收稿与公开发布分开进行。':'以本人作品数据为准，样本不足时只作探索。')}</small>`)}
-      ${next?card('AI 推荐的下个选题',`<h4>${esc(next.title)}</h4><p>${esc(next.reason)}</p>`,tag(next.source)):''}
-      ${card('接下来可以做',choices(s,true),btn('tab','全部选题 '+icon('arrow',14),'topics'))}
-    </div><div class="ad-stack">${compose()}
-      ${labInsight(s)}
-      ${card('待办计划',planCards(s,true),btn('tab','管理计划','plans'))}
-      ${card('自动复盘',`<div class="ad-nums"><span>作品<b>${s.works.length}</b></span><span>待采窗口<b>${s.signals.summary.pending+s.signals.summary.due}</b></span><span>错过窗口<b>${s.signals.summary.missed}</b></span></div>
-        <p>${s.enabled?'下次检查 '+stamp(s.scheduler.nextAt):'自动采集未开启'}</p>`,btn('tab','看明细','reviews'))}</div>
-    </div>`;
+  return headline(s)+topics(s);
 }
 export function advisorMarkup(s,tab='today'){
+  if(!Object.hasOwn(analysisTabs,tab)||tab==='account')tab='today';
   const warnings=[s.error,...s.warnings].filter(Boolean);
   const pending=s.plans.filter(p=>p.status==='review'&&p.date>=s.day).length;
-  return `<div class="ad-row ad-head"><div><h1>涨粉决策</h1><small>${esc(s.account)}　·　${s.enabled&&s.scheduler.running?'自动复盘已开启':'自动复盘已暂停'}　·　${s.checkedAt?'最近同步 '+stamp(s.checkedAt):'尚未同步'}</small></div>
-    <div class="ad-actions"><button type="button" class="df-btn" data-adv="lab" data-action="report">${icon('download',15)} 导出周报</button>
-    <button type="button" class="df-btn" data-phone-pair>${icon('live',16)} 手机审稿</button>
-    ${btn('settings',icon('settings',16)+' 设置')}${btn('sync',icon('refresh',15)+' 同步作品')}${btn('analyze',icon('autopilot',16)+' 重新分析','',true)}</div>
-    </div><div class="ad-tabs" role="group" aria-label="涨粉功能">${Object.entries(tabs).map(([key,label])=>`<button type="button" data-adv="tab" data-key="${key}" aria-pressed="${tab===key}">${label}${key==='plans'&&pending?' ('+pending+')':''}</button>`).join('')}</div>
+  const report=`<button type="button" class="df-btn" data-adv="lab" data-action="report">${icon('download',15)} 导出周报</button>`;
+  const primary=tab==='today'?btn('analyze',icon('autopilot',16)+' 重新分析','',true):
+    tab==='reviews'?btn('sync',icon('refresh',15)+' 同步作品','',true):'';
+  return `<div class="ad-row ad-head"><div><h1>涨粉分析</h1><small>${esc(s.account)}　·　${s.enabled&&s.scheduler.running?'自动复盘已开启':'自动复盘已暂停'}${s.checkedAt?'　·　同步于 '+stamp(s.checkedAt):''}</small></div>
+    <div class="ad-actions">${btn('settings',icon('settings',16)+' 设置')}${report}${primary}</div>
+    </div>${analysisNav(tab,pending)}
     <div class="ad-status" role="status">${s.scheduler.busy?'正在'+esc(s.scheduler.busy)+'…':''}</div>
     ${warnings.length?`<details class="ad-alert" ${s.error?'open':''}><summary>${icon('warning',15)} ${s.error?'同步需要处理':'部分数据不可用，保留已有读数'} · ${warnings.length} 条说明</summary>${warnings.map(msg=>`<p>${esc(msg)}</p>`).join('')}</details>`:''}
     ${main(s,tab)}`;
@@ -237,18 +246,18 @@ export function createAdvisor({notify,getAccount}){
     }
     if(action==='approve'&&!confirm('采纳这份计划？创作类计划仅在原有每日计划开启且当日可执行时生成本地待审稿。不会投稿。'))return;
     if(action==='discard'&&!confirm('放弃这份计划？将保留计划记录。'))return;
-    void save(action==='plan'?{action,text:'安排明天的内容',key:id}:id?{action,id}:{action});
+    void save(action==='plan'?{action,text:'安排'+(s.booking?.next??'明天')+'的内容',key:id}:id?{action,id}:{action});
   }
   return {render:()=>'<div id="ad-root" class="df ad-root"><p role="status">正在读取本地决策…</p></div>',unmount,quick,
     mount(){
       host=document.querySelector('#ad-root');
       const requested=new URLSearchParams(location.hash.split('?')[1]).get('tab');
-      tab=landing||(Object.hasOwn(tabs,requested)?requested:'today');landing='';
+      tab=landing||(Object.hasOwn(analysisTabs,requested)&&requested!=='account'?requested:'today');landing='';
       if(!host)return;
       if(tab!=='today')selectTab(tab);
       host.onclick=click;
       host.onsubmit=e=>{e.preventDefault();e.stopPropagation();void save({action:'plan',text:e.target.elements.instruction.value});};
-      host.onfocusin=e=>{if(e.target.name==='instruction'&&e.target.value==='帮我安排明天的内容')e.target.select();};
+      host.onfocusin=e=>{if(e.target.name==='instruction'&&e.target.value===e.target.defaultValue)e.target.select();};
       void load();
     }};
 }

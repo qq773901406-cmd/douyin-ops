@@ -1,3 +1,4 @@
+import {analysisNav} from './workspace-navigation.js';
 import { esc, request } from './workspace-ui.js';
 import { displayTime } from './editorial-model.js';
 import { icon } from './icons.js';
@@ -13,12 +14,6 @@ function spark(points){
   const a=points.map(p=>p.count), lo=Math.min(...a), hi=Math.max(...a);
   const xy=a.map((v,i)=>[3+i*142/(a.length-1),hi===lo?22:39-34*(v-lo)/(hi-lo)]);
   return `<svg class="gf-spark" role="img" aria-label="最近 ${points.length} 次粉丝记录，从 ${a[0]} 到 ${a.at(-1)}" viewBox="0 0 148 44"><polyline points="${xy.map(p=>p.join(',')).join(' ')}" fill="none" stroke="#297453" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"/>${xy.map(([x,y],i)=>`<circle cx="${x}" cy="${y}" r="2.6" fill="#297453"><title>${esc(points[i].day)} · ${a[i]} 人</title></circle>`).join('')}</svg>`;
-}
-export function growthBar(s){
-  const {metrics:m,enabled,series,account,weekly}=s.growth;
-  return `<button class="gf-strip" data-go="growth"><span>${icon('growth',20)} <b>涨粉实验室</b></span>
-    <span>${enabled?'连载 · '+esc(series.name):'设定连载方向'}</span>
-    <span>${weekly?'最近记录周 · '+n(weekly.visits)+' 次主页访问 · 净增 '+change(weekly.net):account.net==null?'净增待记录':'净增 '+change(account.net)} ${icon('right',14)}</span></button>`;
 }
 function variantCell(key,data){
   const v=data.variants[key],preferred=data.preferredVariant===key;
@@ -151,7 +146,7 @@ function coastDesk(s,active){
       <details><summary>切换到其他系列</summary><div class="ap-actions gf-presets">${(s.growth.presets||[]).map((p,i)=>button('gf-preset',esc(p.name),'',String(i))).join('')}</div></details>
     </section>`;
 }
-export function growthDesk(s){
+export function growthDesk(s,accountOnly=false){
   const g=s.growth,m=g.metrics,a=g.account,ep=g.upcoming[0],coast=g.coast;
   const current=s.runs.find(r=>!r.accountChanged&&r.episode?.seriesId===g.seriesId&&r.posterUrl&&['review','accepted'].includes(r.status));
   const waiting=s.runs.filter(r=>r.status==='review'&&!r.accountChanged);
@@ -167,15 +162,30 @@ export function growthDesk(s){
     ${stat('作品吸粉',n(m.followers),m.paired+' 条作品 · '+n(m.plays)+' 播放')}
     ${stat('每千播放吸粉',n(m.perK),m.paired?'最近配对 '+period(m.asOf):'等待同次采集数据')}
     </section>`;
-  return `<div class="gf">
-    <header class="df-between df-top"><div class="df-inline"><h1>涨粉实验室</h1><span class="df-account">${icon('user',14)}${esc(s.account)}</span></div>
-      <div class="ap-actions">${button('refresh',icon('refresh',16)+'刷新') }${button('gf-week','记录七日数据')}${button('gf-plan',icon('settings',16)+(coast?.selected?'自定义新系列':'系列策略'),coast?.selected?'':'primary')}</div></header>
+  if(accountOnly)return `<div class="gf">
+    <header class="df-between df-top"><div class="df-inline"><h1>涨粉分析</h1><span class="df-account">${icon('user',14)}${esc(s.account)}</span></div>
+      <div class="ap-actions">${button('refresh',icon('refresh',16)+' 刷新')}${button('gf-week','记录七日数据','primary')}</div></header>
+    ${analysisNav('account')}
     ${w?`<section class="df-card gf-stats">
       ${stat('七日播放量',n(w.plays),esc(w.start)+' 至 '+esc(w.end.slice(5)))}
       ${stat('主页访问量',n(w.visits),w.rate==null?'同期访问总量':'每百次播放对应 '+n(w.rate)+' 次')}
       ${stat('作品分享',n(w.shares),n(w.likes)+' 赞 · '+n(w.comments)+' 评论')}
       ${stat('七日净增粉丝',change(w.net),w.previousNet==null?'账号口径 · 含取关':'上个周期 '+change(w.previousNet))}
     </section>`:overview}
+    <div class="gf-layout">
+    ${w?`<details class="df-card gf-card gf-wide gf-past"><summary>七日记录明细 · ${g.weeks.length} 期</summary>
+      <p>按账号总览录入，各期单独展示，不叠加重合日期。主页访问量与播放量的比值不能代表独立访客转化，净增也不代表单篇吸粉。</p>
+      <div class="gf-table"><table><thead><tr><th>周期</th><th>播放量</th><th>主页访问量</th><th>点赞</th><th>评论</th><th>分享</th><th>净增粉丝</th></tr></thead><tbody>
+      ${g.weeks.slice().reverse().map(t=>`<tr><td>${esc(t.start)} 至 ${esc(t.end)}</td><td>${n(t.plays)}</td><td>${n(t.visits)}</td><td>${n(t.likes)}</td><td>${n(t.comments)}</td><td>${n(t.shares)}</td><td>${change(t.net)}</td></tr>`).join('')}</tbody></table></div></details>
+      <div class="gf-wide">${overview}</div>`:''}
+    ${library(s)}
+    <section class="df-card gf-card gf-wide"><div class="df-between"><h2>账号粉丝记录</h2><div class="ap-actions">${button('gf-sync','尝试官方查询')}${button('gf-count','记录粉丝数')}</div></div>
+      <p>账号净增包含取关影响，不能归因到某一篇。${missing?m.unknown+' 条作品缺少可配对数据。':''}${g.sync?.offline?'上次官方查询返回接口已下线，没有补零。':''}</p>
+      <div class="gf-log">${a.history.slice().reverse().map(t=>`<span>${esc(t.day)} · ${n(t.count)} 人 · ${t.source==='cli'?'官方':'手动'}</span>`).join('')}</div></section>
+    </div></div>`;
+  return `<div class="gf">
+    <header class="df-between df-top"><div class="df-inline"><h1>连载与投票</h1><span class="df-account">${icon('user',14)}${esc(s.account)}</span></div>
+      <div class="ap-actions">${button('refresh',icon('refresh',16)+'刷新') }<button class="df-btn" data-go="growth" data-section="account">账号数据</button>${button('gf-plan',icon('settings',16)+(coast?.selected?'自定义新系列':'系列策略'),coast?.selected?'':'primary')}</div></header>
     <div class="gf-layout">
     ${coast?.selected?coastDesk(s,active):`${coast?coastHero(coast):''}
     <section class="gf-feature"><div class="gf-feature-copy"><div class="gf-kicker"><em>${g.enabled?'系列已启用':'系列提案'}</em> ${esc(g.series.audience)}</div>
@@ -199,20 +209,11 @@ export function growthDesk(s){
       <div class="gf-episodes">${g.upcoming.map(e=>`<details><summary><span>${no(e.episode)}</span><b>${esc(e.title)}</b><i data-v="${e.variant}">${e.variant}</i>${icon('right',15)}</summary><p>${esc(e.hook)}</p><small>${esc(e.question)}</small></details>`).join('')}</div>
       <div class="ap-actions gf-presets">${(g.presets||[]).map((p,i)=>g.enabled&&g.series.name===p.name?'':button('gf-preset','试用《'+esc(p.name)+'》','ap-link',String(i))).join('')}</div>
     </section>
-    <section class="df-card gf-card"><div class="df-between"><h2>开场对比</h2><span class="gf-badge">${ready?'复测 '+m.preferredVariant:'收集样本'}</span></div>
+    <section class="df-card gf-card"><div class="df-between"><h2>连载自动选用的开场</h2><span class="gf-badge">${ready?'复测 '+m.preferredVariant:'收集样本'}</span></div>
       <div class="gf-test">${variantCell('A',m)}${variantCell('B',m)}</div>
       <p>${esc(m.reason)}</p>
       <details><summary>系统如何选择下一集</summary><p>同一系列两组各满 3 份独立稿件和 1,000 次播放，合计至少吸粉 10 人，每千播放吸粉差距至少 1 人且相对领先至少 20%，才优先复测。每四集留一集对照。不同选题和投放时间也会影响结果。</p></details>
     </section>`}
-    ${w?`<section class="df-card gf-card gf-wide"><h2>创作者中心 · 七日记录</h2>
-      <p>按账号总览录入，各期单独展示，不叠加重合日期。主页访问量与播放量的比值不能代表独立访客转化，净增也不代表单篇吸粉。</p>
-      <div class="gf-table"><table><thead><tr><th>周期</th><th>播放量</th><th>主页访问量</th><th>点赞</th><th>评论</th><th>分享</th><th>净增粉丝</th></tr></thead><tbody>
-      ${g.weeks.slice().reverse().map(t=>`<tr><td>${esc(t.start)} 至 ${esc(t.end)}</td><td>${n(t.plays)}</td><td>${n(t.visits)}</td><td>${n(t.likes)}</td><td>${n(t.comments)}</td><td>${n(t.shares)}</td><td>${change(t.net)}</td></tr>`).join('')}</tbody></table></div></section>
-      <div class="gf-wide">${overview}</div>`:''}
-    ${library(s)}
-    <section class="df-card gf-card gf-wide"><div class="df-between"><h2>账号粉丝记录</h2><div class="ap-actions">${button('gf-sync','尝试官方查询')}${button('gf-count','记录粉丝数')}</div></div>
-      <p>账号净增包含取关影响，不能归因到某一篇。${missing?m.unknown+' 条作品缺少可配对数据。':''}${g.sync?.offline?'上次官方查询返回接口已下线，没有补零。':''}</p>
-      <div class="gf-log">${a.history.slice().reverse().map(t=>`<span>${esc(t.day)} · ${n(t.count)} 人 · ${t.source==='cli'?'官方':'手动'}</span>`).join('')}</div></section>
     </div></div>`;
 }
 function candidateTime(value){

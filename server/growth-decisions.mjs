@@ -83,12 +83,17 @@ export function buildChoices({growth:g,strategy={},signals,profile,now}){
     if(title)add({source:'本人互动线索',title:'换个角度复测 · '+title,series:w.series,
       reason:'原作品累计 '+w.latest.comments+' 条评论、'+w.latest.shares+' 次分享。观察时长不同，仅作为线索，暂不能判断吸粉效果。'});
   }
-  for(const r of (strategy.candidates||[]).slice(0,5))add({source:'工作区选题',title:r.title,reason:clean(r.reason||r.angle||'从已有素材中选取适合当前受众的题材。',100)});
+  for(const r of (strategy.candidates||[]).slice(0,5))add({source:'工作区选题',topicId:r.id,title:r.title,reason:clean(r.reason||r.angle||'从已有素材中选取适合当前受众的题材。',100)});
   if(!list.length)add({source:'初次试验',title:'把一次失败和改进结果放在一起',reason:'暂无可比较的同窗口作品，先拍一条对照样本。'});
   // A blocked series remains visible. A slow series gives way to other angles.
   const priority=item=>item.kind==='task'?0:item.cool?4:item.kind==='series'?1:
     g.enabled&&item.series!==g.series.name?3:2;
-  return list.sort((a,b)=>priority(a)-priority(b)).slice(0,14);
+  const ranked=list.sort((a,b)=>priority(a)-priority(b)).slice(0,14);
+  // Cooling affects cadence. Keep the actual episode available on the next
+  // production day even when there are many higher-ranked alternatives.
+  const episode=list.find(r=>r.kind==='series');
+  if(episode&&!ranked.includes(episode))ranked[ranked.length-1]=episode;
+  return ranked;
 }
 export async function makeDecision({choices,growth,config,brain,now,signal}){
   const w=growth.weekly;

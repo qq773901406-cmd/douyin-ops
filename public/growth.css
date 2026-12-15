@@ -1,15 +1,11 @@
 /* Growth dashboard. Values use tabular figures, including measured zeroes. */
-.gf,.gf-strip {--g:#165239;--lime:#d5f68b;--text:#172e25;--muted:#63746c;--line:#e3ebe4;color:var(--text);font-variant-numeric:tabular-nums}
+.gf {--g:#165239;--lime:#d5f68b;--text:#172e25;--muted:#63746c;--line:#e3ebe4;color:var(--text);font-variant-numeric:tabular-nums}
 .gf .df-top {margin-bottom:20px}
 .gf .df-between {gap:12px;flex-wrap:wrap}
 .gf h2 {font-size:17px;letter-spacing:-.3px;margin:0;font-weight:650}
 .gf p,.gf small,.gf details {font-size:13px;line-height:1.7;color:var(--muted);margin:8px 0;overflow-wrap:anywhere}
 .gf small {font-size:12px}
 .gf summary {cursor:pointer;color:var(--g);font-weight:550}
-.gf-strip {display:flex;align-items:center;justify-content:space-between;gap:10px;width:100%;padding:12px 18px;margin:0 0 16px;background:#eaf3e7;border:1px solid #d3e8d5;border-radius:13px;text-align:left;cursor:pointer}
-.gf-strip span {display:inline-flex;align-items:center;gap:8px;font-size:13px;color:var(--g)}
-.gf-strip span:nth-child(2){margin-right:auto;border-left:1px solid #b7d5bf;padding-left:14px}
-.gf-strip:hover{background:#e1eedb}
 .gf-stats {display:grid;grid-template-columns:repeat(4,1fr);padding:20px 0;margin-bottom:18px}
 .gf-stats>div {padding:0 clamp(16px,2vw,32px);display:grid;gap:4px}
 .gf-stats>div+div {border-left:1px solid var(--line)}
@@ -211,7 +207,6 @@
   .gf-cover{display:flex;gap:12px;align-items:center;flex:1 0 100%;max-width:none;transform:none}
   .gf-cover img{width:52px;border-radius:5px}.gf-cover span{margin:0}
   .gf-now ol{display:block}.gf-art{display:none}
-  .gf-strip{flex-wrap:wrap}.gf-strip span:nth-child(2){margin:0;border:none;padding:0}
   .gf-alts{grid-template-columns:1fr}.gf-card{padding:16px}.gf-now li{padding-bottom:10px}
   .gf-cell{padding:9px}.gf-test{gap:7px}.gf-cell b{font-size:12px}
 }
@@ -220,3 +215,4 @@
   .gf-coast-options{grid-template-columns:minmax(0,1fr)}
   .gf-coast-poster svg{display:none}
 }
+.gf-past summary{cursor:pointer;font-size:14px;font-weight:600}

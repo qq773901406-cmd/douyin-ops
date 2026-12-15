@@ -7,6 +7,7 @@ import {randomUUID} from 'node:crypto';
 import {AutopilotService} from '../server/autopilot-service.mjs';
 import {buildPulse} from '../public/pulse-model.js';
 import {dashboard,nextAction} from '../public/dashboard.js';
+import {createEditorial} from '../public/editorial.js';
 
 const item=()=>({id:randomUUID(),status:'review',title:'地图 <img onerror="bad">',poster:true,video:true});
 function fixture(){
@@ -37,6 +38,53 @@ test('home includes AI inbox, shows current action without guessing account or r
   assert.deepEqual(pulse.missingSources,['autopilot']);
   input.autopilot=null;
   assert.equal(buildPulse(input).complete,false);
+});
+test('home has a single daily action, quick plan, inbox and calendar without the duplicate launcher or gallery',()=>{
+  const input=fixture(),workspace=createEditorial({getState:()=>input.state});
+  const header=workspace.start('home');
+  assert.match(header,/data-refresh/);
+  assert.match(header,/data-phone-pair/);
+  assert.doesNotMatch(header,/data-create|data-go="(?:video|autopilot)"/);
+  input.autopilot.advice={pending:2};
+  input.posts=[{key:'local_image',title:'相册',status:'prepared',coverUrl:'https://img.douyincdn.com/example.jpg',imageAvailable:true}];
+  const html=dashboard({...input,pulse:buildPulse(input)});
+  assert.equal(html.match(/class="pulse-focus"/g)?.length,1);
+  assert.equal(html.match(/data-quick-plan/g)?.length,1);
+  assert.match(html,/data-go="growth" data-section="account"/);
+  assert.match(html,/class="df-card pulse-review"/);
+  assert.match(html,/class="df-card pulse-calendar"/);
+  assert.match(html,/data-post="local_image"/);
+  assert.doesNotMatch(html,/pulse-(?:stats|shortcuts|posts)|data-cover-src|img\.douyincdn\.com/);
+});
+test('compact home keeps the critical queue visible, with actionable, filtered and expanded views',()=>{
+  const input=fixture();
+  input.operations.tasks=[{id:'warning',status:'unknown',name:'核实操作'}];
+  input.state.drafts=Array.from({length:5},(_,i)=>({id:'row'+i,title:'预览'+i,status:'待检查'}));
+  const pulse=buildPulse(input),html=dashboard({...input,pulse});
+  assert.match(html,/data-bucket="all" data-bucket-tab aria-pressed="true"/);
+  assert.match(html,/data-go="operations" data-record="warning"/);
+  assert.equal(html.match(/class="pulse-attention(?: |")/g)?.length,4);
+  assert.match(html,/data-expand aria-expanded="false"/);
+  const expanded=dashboard({...input,pulse,expanded:true});
+  assert.match(expanded,/data-expand aria-expanded="true"/);
+  assert.match(expanded,/data-plan="edit" data-id="row4"/);
+  const filtered=dashboard({...input,pulse,bucket:'blocked'});
+  assert.match(filtered,/data-record="warning"/);
+  assert.doesNotMatch(filtered,/data-plan="edit"/);
+});
+test('compact calendar preserves local and confirmed schedule labels and avoids a false all-clear on failed reads',()=>{
+  const input=fixture();
+  input.posts=[{key:'scheduled',status:'scheduled',proposedAt:'2026-12-16T09:00:00+08:00',title:'排期图文'}];
+  input.state.drafts=[{id:'local',status:'待检查',title:'本地计划',scheduledAt:'2026-12-16T09:30:00+08:00'}];
+  const html=dashboard({...input,pulse:buildPulse(input),dayIndex:1});
+  assert.match(html,/data-day-index="1"/);
+  assert.match(html,/平台已排期/);
+  assert.match(html,/本地拟排期/);
+  input.autopilot=null;input.automation=null;
+  const partial=dashboard({...input,pulse:buildPulse(input)});
+  assert.match(partial,/class="pulse-partial"/);
+  assert.match(partial,/自动发布状态未知/);
+  assert.doesNotMatch(partial,/自动发布已关闭|data-quick-plan|pulse-weekly/);
 });
 test('review filters preserve unresolved records and distinguish delivery from publication',()=>{
   const input=fixture(),ap=input.autopilot;

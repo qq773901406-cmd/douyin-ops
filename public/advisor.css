@@ -98,3 +98,27 @@
  .df .ad-card,.df .ad-decision,.ad-compose{padding:16px}
  .ad-head .df-btn svg,.df .ad-quick button[type=submit] svg{display:none}
 }
+
+.ad-quick label{display:flex;align-items:center;gap:7px;font-size:14px;font-weight:600;color:#265639}
+.ad-quick button:last-child{justify-self:end}
+.ad-decision summary,.ad-more summary{font-size:13px;font-weight:550;cursor:pointer;line-height:1.6}
+.ad-decision summary{color:#d7ebdc}
+.ad-more{padding-block:10px;color:#35634b}
+.ad-more+.ad-more{border-top:1px solid #e6ebe6}
+.ad-more[open] summary{margin-bottom:12px}
+.ad-more>.df-btn{margin-top:12px}
+.gf>.ad-tabs{margin-bottom:20px}
+@media(max-width:570px){
+  .df .ad-tabs{flex-wrap:wrap;gap:5px 15px}
+  .df .ad-tabs button{font-size:13px;padding-bottom:8px}
+  .df .ad-head{gap:12px}
+  .ad-quick label,.df .ad-quick button:last-child{font-size:12px}
+  .ad-quick button:last-child{grid-row:1;grid-column:2}
+}
+
+.ad-booked,.ad-booked>div,.ad-booked small{display:flex;align-items:center;gap:12px}
+.ad-booked{justify-content:space-between;padding:14px 20px;font-size:14px}
+.ad-booked>div{min-width:0;flex-wrap:wrap;gap:6px 16px}
+.ad-booked small{gap:6px;color:#346449;white-space:nowrap}
+.ad-booked strong{overflow-wrap:anywhere}
+@media(max-width:650px){.ad-booked{padding:14px}.ad-booked strong{font-size:13px}}

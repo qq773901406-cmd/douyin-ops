@@ -2,6 +2,7 @@ import {esc,dialog,download,csv} from './workspace-ui.js';
 import {icon} from './icons.js';
 import {growthReport} from './growth-report.js';
 
+const planDay=s=>s.booking?.next??'明天';
 const groups=['A','B'];
 const num=value=>Number.isFinite(value)?value.toLocaleString('zh-CN',{maximumFractionDigits:2}):'—';
 const date=at=>new Date(Date.parse(at)+8*3600000).toISOString().slice(0,10);
@@ -13,15 +14,15 @@ export function labInsight(s){
   if(!e&&!s.experimentDraft)return '';
   return `<section class="df-card ad-card"><header class="ad-row"><h3>${e?.winner?'胜出开场可复测':'开场 A/B 实验'}</h3>${tab('experiments',e?'查看对照':'试试两种写法')}</header>
     <h4>${esc(e?.topic||s.experimentDraft.topic)}</h4><p>${esc(e?.reason||s.experimentDraft.hypothesis)}</p>
-    ${e?.winner?`<div class="ad-actions">${button('plan','用 '+e.winner+' 组排明天',e.id,true,'winner')}</div>`:''}</section>`;
+    ${e?.winner&&planDay(s)?`<div class="ad-actions">${button('plan','用 '+e.winner+' 组排'+planDay(s),e.id,true,'winner')}</div>`:''}</section>`;
 }
 
-function variants(e){
+function variants(e,day){
   return `<div class="lab-split">${groups.map(g=>`<section class="lab-variant lab-${g}">
     <div class="ad-row"><span class="lab-label"><i>${g}</i> ${e.winner===g?'72 小时领先':'开场文案'}</span>
     ${button('copy',icon('copy',14)+' 复制',e.id,false,g)}</div>
     <h3>${esc(e['hook'+g])}</h3>
-    ${e.id&&e.status==='active'?`<div class="ad-row"><small>已分组 ${e['h72'][g].assigned} 条</small>${button('plan','用 '+g+' 排明天',e.id,false,g)}</div>`:''}
+    ${e.id&&e.status==='active'?`<div class="ad-row"><small>已分组 ${e['h72'][g].assigned} 条</small>${day?button('plan','用 '+g+' 排'+day,e.id,false,g):''}</div>`:''}
     </section>`).join('')}</div>`;
 }
 function windowResult(e,h){
@@ -34,14 +35,14 @@ function windowResult(e,h){
         <strong>${num(t.perK)}</strong></div>`;
     }).join('')}<small>${esc(row.reason)}</small></section>`;
 }
-function experimentCard(e){
+function experimentCard(e,day){
   const live=e.status==='active';
   return `<section class="df-card ad-card lab-card"><div class="ad-row">
     <small>${esc(date(e.createdAt))} 建立　/　${esc(e.series||'不限栏目')}</small><span class="ad-tag">${!live?'已归档':e.winner?'可复测':'收集样本中'}</span></div>
     <div><h3>${esc(e.topic)}</h3><p>${esc(e.hypothesis)}</p></div>
-    ${variants(e)}<div class="lab-split">${windowResult(e,24)}${windowResult(e,72)}</div>
+    ${variants(e,day)}<div class="lab-split">${windowResult(e,24)}${windowResult(e,72)}</div>
     <div class="lab-callout"><div><b>${!live?'归档时的结论':e.winner?'下轮用 '+e.winner+' 组复测':'下一条建议试 '+e.nextGroup+' 组'}</b><p>${esc(e.reason)}</p></div>
-    ${live?`<div class="ad-actions">${e.winner?button('plan','用胜出开场排明天',e.id,true,'winner'):''}${button('group',icon('layers',15)+' 分组作品',e.id,!e.winner)}</div>`:''}</div>
+    ${live?`<div class="ad-actions">${!day?tab('plans','查看已有计划'):e.winner?button('plan','用胜出开场排'+day,e.id,true,'winner'):''}${button('group',icon('layers',15)+' 分组作品',e.id,!e.winner)}</div>`:''}</div>
     <div class="ad-row"><details class="lab-list"><summary>样本明细 · ${e.assignments.length} 条</summary>
     ${e.assignments.map(a=>`<p>${a.group} 组　${esc(a.title||a.workId)}　${esc(a.issue||'')}</p>`).join('')||'<p>同步作品后，按实际使用的开场分组。</p>'}</details>
     ${live?`<div class="ad-actions">${tab('reviews','补充复盘数据')}${button('archive','归档',e.id)}</div>`:''}</div></section>`;
@@ -59,8 +60,8 @@ export function labMarkup(s){
       <div><b>02　按实分组</b><p>同步作品，按实际使用的文案分组，每组至少 3 条。</p></div>
       <div><b>03　看 72 小时吸粉</b><p>24 小时看趋势，72 小时看每千播放带来几个关注。</p></div></div>
     <details class="lab-list"><summary>怎么算胜出？</summary><p>两组需各有至少 3 条作品和 1,500 次播放，合计至少 10 人关注。所有已分组作品都要有该窗口的同期数据。领先至少 25% 且每千播放多吸粉至少 1 人，中位数方向一致，单篇播放占比不超过 60%，去掉任一篇仍须领先。若 24 小时已达标且方向相反，继续复测。不同作品的自然流量会受选题等因素影响，结果只用于安排复测。</p></details>
-    </section>${experiments.map(experimentCard).join('')}
-    ${archive.length?`<details class="lab-list"><summary>已归档 · ${archive.length} 组</summary>${archive.map(experimentCard).join('')}</details>`:''}`;
+    </section>${experiments.map(e=>experimentCard(e,planDay(s))).join('')}
+    ${archive.length?`<details class="lab-list"><summary>已归档 · ${archive.length} 组</summary>${archive.map(e=>experimentCard(e)).join('')}</details>`:''}`;
 }
 
 function missing(works){
@@ -195,7 +196,7 @@ export function handleLab(s,{action,key:id,arm},save,post,notify){
       if(!navigator.clipboard)return fallback();
       return navigator.clipboard.writeText(value).then(()=>notify('开场已复制'),fallback);
     }
-    case 'plan':return save({action:'plan',experimentId:id,arm,text:'安排明天的内容'});
+    case 'plan':return save({action:'plan',experimentId:id,arm,text:'安排'+planDay(s)+'的内容'});
     case 'archive':if(confirm('归档实验并冻结当前结果？已创建的计划会保留。'))return save({action:'experiment',change:{op:'archive',id}});
   }
 }
