@@ -31,3 +31,11 @@ node_modules/
 .env
 .env.*
 !.env.example
+
+# Local review material, editor state and generated release bundles.
+/tmp/
+/.workbuddy/memory/
+/.idea/
+/dist/
+/observe-publish.mjs
+/retry-publish.mjs
