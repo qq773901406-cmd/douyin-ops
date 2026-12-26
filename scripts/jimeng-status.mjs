@@ -15,20 +15,25 @@ async function observation(path) {
 
 try {
   const { values, tokens } = parseArgs({ tokens: true, options: { runtime: { type: 'string' }, help: { type: 'boolean' },
-    composer: { type: 'string' }, previous: { type: 'string' } } });
+    composer: { type: 'string' }, previous: { type: 'string' }, bounds: { type: 'string' },
+    'model-read': { type: 'string' }, 'previous-model-read': { type: 'string' } } });
   const options = tokens.filter(token => token.kind === 'option');
   if (new Set(options.map(token => token.name)).size !== options.length ||
       options.some(token => token.value !== undefined && !token.value.trim())) throw new Error();
   if (values.help) {
     console.log('node scripts/jimeng-status.mjs [--runtime <数据目录>]\n只读核对本机即梦索引、逐镜头原片和交接记录。不会启动浏览器、生成或发布。');
-    console.log('node scripts/jimeng-status.mjs --composer <本轮完整观察.json> [--previous <此前观察.json>]\n仅检查已保存的生成区控件和变化，不能判断真实可见性或授予提交权限。');
+    console.log('node scripts/jimeng-status.mjs --composer <本轮完整观察.json> [--model-read <本轮模型记录.json>] [--bounds <本轮视口记录.json>] [--previous <此前观察.json> [--previous-model-read <此前模型记录.json>]]\n仅检查已保存的生成区控件和变化，不能判断真实可见性或授予提交权限。');
   } else if (values.composer && !values.runtime) {
+    if (values['previous-model-read'] && !values.previous) throw new Error();
     const data = await observation(values.composer);
     const previous = values.previous ? await observation(values.previous) : undefined;
-    const result = inspectComposer(data, previous);
+    const modelRead = values['model-read'] ? await observation(values['model-read']) : undefined;
+    const previousModelRead = values['previous-model-read'] ? await observation(values['previous-model-read']) : undefined;
+    const bounds = values.bounds ? await observation(values.bounds) : undefined;
+    const result = inspectComposer(data, previous, { modelRead, previousModelRead, bounds });
     console.log(JSON.stringify(result, null, 2));
     if (result.status === 'blocked') process.exitCode = 2;
-  } else if (values.previous !== undefined || values.composer !== undefined) {
+  } else if (values.previous || values.composer || values.bounds || values['model-read'] || values['previous-model-read']) {
     throw new Error();
   } else {
     const directory = values.runtime || process.env.DOUFENG_DATA_DIR || fileURLToPath(new URL('../runtime', import.meta.url));

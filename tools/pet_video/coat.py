@@ -60,6 +60,8 @@ def validate(plan):
             "需要偶数宽高的短片，临时文件过大时请缩短区间")
     require(plan.get("sound") in ("source", "silent"), "请选择保留源声音或静音")
     require(type(plan.get("naturalEyes", False)) is bool, "虹膜明暗跟随选项需要布尔值")
+    require(type(plan.get("followEyelids", False)) is bool and
+            (not plan.get("followEyelids") or "portrait" in plan), "近景眼睑跟随需要布尔值和三维画面记录")
     require(type(plan.get("matchCap", False)) is bool and (not plan.get("matchCap") or
             "look" in plan and "matte" in plan), "背面毛色匹配需要外观取色参考和蒙版")
     require(type(plan.get("balanceCoat", False)) is bool and (not plan.get("balanceCoat") or "look" in plan),
@@ -315,7 +317,8 @@ def render_frames(data, graded, plan, colors, tracking, masks, portraits):
                                         backdrop=backdrop, texture=plan["tracks"][index].get("texture", 0),
                                         natural_eyes=plan.get("naturalEyes", False), balanced=plan.get("balanceCoat", False),
                                         strands=plan["tracks"][index].get("strands", 0), portrait=portrait,
-                                        match_cap=plan.get("matchCap", False), movement=movement)
+                                        match_cap=plan.get("matchCap", False), movement=movement,
+                                        follow_eyelids=plan.get("followEyelids", False))
                 if i in flank_rows:
                     crop = plan["tracks"][index]["flank"]["crop"]
                     tracking.require_separate(crop, tracking.bounds(kind, row, w, h))
@@ -509,6 +512,7 @@ def render(ffmpeg, plan_path, out):
                   "lookSha256": plan.get("look", {}).get("sha256"),
                   "proceduralTexture": textured, "naturalEyes": plan.get("naturalEyes", False),
                   "balanceCoat": plan.get("balanceCoat", False),
+                  "followEyelids": plan.get("followEyelids", False),
                   "matchCap": plan.get("matchCap", False),
                   "projectedStrands": any(t.get("strands") for t in plan["tracks"]),
                   "method": method,

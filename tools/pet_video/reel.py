@@ -6,6 +6,7 @@ provider, account, publication or workflow state is accessed by this module.
 """
 import argparse
 from contextlib import ExitStack
+from functools import lru_cache
 import hashlib
 import json
 import math
@@ -68,6 +69,8 @@ def validate(plan):
     for cut in cuts:
         require(isinstance(cut, dict) and checked_name(cut.get("id")) and cut["id"] not in labels
                 and checked_name(cut.get("take")) and cut["take"] in lookup, "剪辑段标识重复或未登记镜头")
+        midtones = cut.get("midtones", 0)
+        require(type(midtones) is int and -16 <= midtones <= 16, "中间调需为 -16 到 16 之间的整数")
         labels.add(cut["id"])
         key = cut["take"]
         used.add(key)
@@ -217,7 +220,18 @@ def plane_view(plane, window, scale):
                          flags=interpolation | cv.WARP_INVERSE_MAP, borderMode=cv.BORDER_REPLICATE)
 
 
-def picture(frame, window, detail):
+@lru_cache(maxsize=33)
+def midtone_curve(amount):
+    """One monotone limited-range curve per shot. Protect black and peak white."""
+    import numpy as np
+    y = np.arange(256, dtype=np.float64)
+    t = np.clip((y-16.)/219., 0., 1.)
+    curve = np.rint(y+amount*(4.*t*(1.-t))**2).astype(np.uint8)
+    curve.flags.writeable = False
+    return curve
+
+
+def picture(frame, window, detail, midtones=0):
     import cv2 as cv
     import numpy as np
     from . import coat_tracking
@@ -228,7 +242,10 @@ def picture(frame, window, detail):
         blur = cv.GaussianBlur(view, (9, 9), 1.4)
         delta = view.astype(np.int16)-blur
         view = view.astype(np.int16)+np.clip(np.rint(delta*.39), -4, 4).astype(np.int16)
-    return (np.clip(view, 16, 235).astype(np.uint8),
+    view = np.clip(view, 16, 235).astype(np.uint8)
+    if midtones:
+        view = cv.LUT(view, midtone_curve(midtones))
+    return (view,
             np.clip(plane_view(u, window, 2), 16, 240),
             np.clip(plane_view(v, window, 2), 16, 240))
 
@@ -243,7 +260,7 @@ def write_edit(destination, takes, cuts, plan):
             digest = hashlib.sha256()
             for i, index in enumerate(range(*cut["inputRange"])):
                 box = camera(cut["window"], total, i, mult)
-                for plane in picture(take(index), box, plan["detail"]):
+                for plane in picture(take(index), box, plan["detail"], cut.get("midtones", 0)):
                     sink.write(plane)
                     digest.update(plane)
             cut["composedYuvSha256"] = digest.hexdigest()
@@ -281,7 +298,27 @@ def encode(ffmpeg, raw, score, movie, fps, cuts):
         timeout=600)
 
 
-def evaluate(ffmpeg, movie, raw, score, fps):
+def transition_audit(levels, cuts, fps):
+    """Inspect every displayed frame, including inserts that the motion test skips."""
+    switches = []
+    for cut in cuts[1:]:
+        i = cut["outputRange"][0]
+        switches.append({"frame": i, "seconds": i/fps, "cut": cut["id"],
+                         "meanYStep": round(levels[i][0]-levels[i-1][0], 3)})
+    # A bright subject entering a wide shot can change mean luma. Flag only
+    # isolated excursions that return immediately, not a sustained cut.
+    flashes = []
+    for i in range(1, len(levels)-1):
+        previous, current, following = (level[0] for level in levels[i-1:i+2])
+        if abs(previous-following) <= 5. and min(abs(current-previous), abs(current-following)) >= 20.:
+            flashes.append(i)
+    flat = [i for i, (mean, deviation) in enumerate(levels)
+            if deviation < 2. and (mean <= 20. or mean >= 231.)]
+    return {"checkedFrames": len(levels), "sampleFps": fps, "unit": "8-bit Y, limited range",
+            "cuts": switches, "nearBlackOrWhiteFrames": flat, "possibleFlashFrames": flashes}
+
+
+def evaluate(ffmpeg, movie, raw, score, fps, cuts):
     import cv2 as cv
     import numpy as np
     info = assemble.probe_video(ffmpeg, movie)
@@ -294,12 +331,15 @@ def evaluate(ffmpeg, movie, raw, score, fps):
     coat.decode(ffmpeg, movie, decoded, layout, check_timing=True)
     samples, histogram, worst = [], np.zeros(256, np.int64), (0., 0)
     width, height = SIZE
+    luma = []
     with coat.video_reader(raw, layout) as before, coat.video_reader(decoded, layout) as after:
         for n in range(*layout["range"]):
             a, b = before(n), after(n)
             delta = cv.absdiff(a[:height], b[:height])
             histogram += np.bincount(delta.ravel(), minlength=256)
             worst = max(worst, (float(delta.mean()), n))
+            mean, deviation = cv.meanStdDev(b[:height])
+            luma.append((float(mean[0, 0]), float(deviation[0, 0])))
             if n % (fps//FPS) == 0:
                 from . import coat_tracking
                 samples.append(b"".join(cv.resize(p, (quality.SAMPLE_WIDTH, quality.SAMPLE_HEIGHT),
@@ -312,6 +352,7 @@ def evaluate(ffmpeg, movie, raw, score, fps):
                    "worstOutputFrame": worst[1], "mean": round(float(histogram@np.arange(256)/histogram.sum()), 5),
                    "p99": int(np.searchsorted(histogram.cumsum(), histogram.sum()*.99))}
     return {"video": info, "audio": sound, "levels": levels, "compression": compression,
+            "transitions": transition_audit(luma, cuts, fps),
             "motion": {"windowSeconds": quality.SHOT_SECONDS, "sampleFps": FPS, **motion}}, decoded
 
 
@@ -364,7 +405,7 @@ def build(ffmpeg, plan_path, out, *, export_segments=False):
         print("正在编码并核对全片画面与声音", flush=True)
         fps = plan["fps"]
         encode(ffmpeg, raw, score, movie, fps, cuts)
-        checks, decoded = evaluate(ffmpeg, movie, raw, sound, fps)
+        checks, decoded = evaluate(ffmpeg, movie, raw, sound, fps, cuts)
         files = segments(ffmpeg, decoded, cuts, fps, tmp) if export_segments else []
         require(assemble.sha256(source) == digest and assemble.sha256(score) == plan["score"]["sha256"],
                 "工作期间剪辑单或音乐发生变化")

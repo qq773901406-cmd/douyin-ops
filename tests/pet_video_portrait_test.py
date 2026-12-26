@@ -48,8 +48,11 @@ class BindingTests(unittest.TestCase):
         data = {"path": "a.json", "sha256": SHA}
         plan = {**draft(), "portrait": data, "matte": data}
         coat.validate(plan)
+        coat.validate({**plan, "followEyelids": True})
+        with self.assertRaisesRegex(ValueError, "眼睑"):
+            coat.validate({**draft(), "followEyelids": True})
         for override in ({"matte": None}, {"portrait": {}}, {"portrait": {"sha256": "x"}},
-                         {"matchCap": True}, {"tracks": [plan["tracks"][1]]}):
+                         {"followEyelids": 1}, {"matchCap": True}, {"tracks": [plan["tracks"][1]]}):
             with self.assertRaises(ValueError):
                 coat.validate({**plan, **override})
         with self.assertRaises(ValueError):
@@ -170,6 +173,46 @@ class ModelTests(unittest.TestCase):
 
 @unittest.skipUnless(HAS_CPU, "Optional video packages are required")
 class ProjectionTests(unittest.TestCase):
+    def test_lid_fit_anchors_gaze_and_never_inverts_a_squint(self):
+        u, v = np.meshgrid(np.array([-.95, -.5, 0., .5, .95], np.float32),
+                           np.linspace(-.55, .55, 221, dtype=np.float32))
+        row = [0, 0, 150, 0, 75, 60, 21, 9, 22, 22]
+        fitted = blend.lid_coordinates(row, u, v, 150., [1., 1.])
+        self.assertGreater(float(fitted[130, 1]), .14)
+        self.assertTrue(np.all(np.diff(fitted, axis=0) > 0))
+        np.testing.assert_array_equal(fitted[105:116], v[105:116])
+        np.testing.assert_array_equal(fitted[np.abs(v) >= .44], v[np.abs(v) >= .44])
+        np.testing.assert_array_equal(fitted[:, [0, 2, 3, 4]], v[:, [0, 2, 3, 4]])
+        np.testing.assert_array_equal(blend.lid_coordinates(row, u, v, 150., [0., 1.]), v)
+        np.testing.assert_array_equal(blend.lid_coordinates(row, u, v, 60., [1., 1.]), v)
+
+    def test_aperture_response_is_independent_for_each_eye(self):
+        u = np.array([[-.5, .5]], np.float32)
+        v = np.array([[.10, .10]], np.float32)
+        row = [0, 0, 150, 0, 75, 60, 21, 12, 22, 12]
+        partial = blend.lid_coordinates(row, u, v, 150., [.4, 1.])
+        self.assertTrue(.10 < partial[0, 0] < partial[0, 1])
+        row[9] = 18
+        lifted = blend.lid_coordinates(row, u, v, 150., [.4, 1.])
+        self.assertEqual(partial[0, 0], lifted[0, 0])
+        self.assertTrue(.10 < lifted[0, 1] < partial[0, 1])
+
+    def test_lid_shadow_preserves_catchlight_hidden_eye_and_surrounding_fur(self):
+        row = [0, 0, 150, 0, 75, 60, 21, 12, 22, 12]
+        u, v = np.meshgrid(np.array([-.5, -.48, -.46, 0., .5], np.float32),
+                           np.array([-.34, -.07, .07, .34], np.float32))
+        image = np.full((*u.shape, 3), [29., 48., 90.], np.float32)
+        image[1, 1] = [160., 192., 222.]
+        image[1, 2] = [80., 80., 80.]
+        original = image.copy()
+        blend.lid_shadow(image, row, u, v, 150., [1., 0.])
+        self.assertTrue(0. < image[1, 0, 2] < image[2, 0, 2] < 90.)
+        np.testing.assert_array_equal(image[[0, 3]], original[[0, 3]])
+        np.testing.assert_array_equal(image[1, 1:], original[1, 1:])
+        np.testing.assert_array_equal(image[:, 3:], original[:, 3:])
+        blend.lid_shadow(original, row, u, v, 50., [1., 1.])
+        self.assertEqual(original[1, 0, 2], 90.)
+
     def test_narrow_eye_under_white_paw_does_not_leave_a_line_in_undercoat(self):
         grid = np.arange(120, dtype=np.float32)[None, :], np.arange(96, dtype=np.float32)[:, None]
         light = np.full((96, 120), 222., np.float32)
@@ -456,9 +499,13 @@ class EndToEndTests(unittest.TestCase):
         # No inference dependencies are needed after the plates have been computed.
         portrait.seal(args)
         plan["portrait"] = self.descriptor(args.out)
+        plan["followEyelids"] = True
         path = self.file("full.json", plan)
         result = coat.render(self.ffmpeg, path, self.root/"out")
         coat_review.check_report(plan, assemble.sha256(path), result)
+        self.assertIs(result["followEyelids"], True)
+        with self.assertRaisesRegex(ValueError, "眼睑"):
+            coat_review.check_report(plan, assemble.sha256(path), {**result, "followEyelids": False})
         coat_review.check_portrait_track(self.root, plan, result)
         shifted = copy.deepcopy(plan)
         shifted["tracks"][0]["anchors"][0][1] += 1

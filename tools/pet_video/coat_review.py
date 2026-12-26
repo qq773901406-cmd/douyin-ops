@@ -54,8 +54,9 @@ def check_report(plan, digest, report):
             "预览、方案或录屏不属于同一次调色")
     require(report.get("proceduralTexture", False) is any(t.get("texture") for t in plan["tracks"])
             and report.get("lookSha256") == plan.get("look", {}).get("sha256"), "纹理说明或取色参考不符")
-    require(all(report.get(name, False) is plan.get(name, False) for name in ("balanceCoat", "naturalEyes", "matchCap")),
-            "虹膜或额头的处理方式与计划不符")
+    require(all(report.get(name, False) is plan.get(name, False)
+                for name in ("balanceCoat", "naturalEyes", "followEyelids", "matchCap")),
+            "虹膜、眼睑或额头的处理方式与计划不符")
     require(report.get("projectedStrands", False) is any(t.get("strands") for t in plan["tracks"]),
             "毛束渲染说明与计划不符")
     if "matte" in plan:

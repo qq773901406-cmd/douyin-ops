@@ -109,6 +109,46 @@ def foreground_support(row, grid, light, visible):
     return support
 
 
+def lid_coordinates(row, u, v, distance, visible):
+    """Fit each decoded eye to its filmed aperture in roll-corrected coordinates."""
+    close = float(smooth(72., 126., distance))
+    if not close:
+        return v
+    # Keep the pupil centre undistorted. Bring the surrounding lids in from
+    # the outside. A long falloff keeps the map monotone at the brow.
+    sample = v
+    radius = np.abs(v)
+    for cx, height, score in zip((-.5, .5), (row[7], row[9]), visible):
+        opening = height/distance
+        gain = .082*close*float(smooth(.14, .063, opening))*float(smooth(.08, .86, score))
+        if gain > 0.:
+            horizontal = 1.-smooth(.135, .33, np.abs(u-cx))
+            transition = smooth(.5*opening, .5*opening+.093, radius)
+            travel = transition*(1.-smooth(.16, .43, radius))
+            sample = sample + np.sign(v)*gain*horizontal*travel
+    return sample
+
+
+def lid_shadow(pred, row, u, v, distance, visible):
+    """Cast the upper lid's curved shadow without painting over the catchlight."""
+    close = float(smooth(72., 126., distance))
+    if not close:
+        return
+    red, green, blue = cv.split(pred)
+    pigment = smooth(3., 22., blue-red)*(1.-smooth(82., 147., green))
+    pigment *= 1.-smooth(.16, .24, np.abs(v))
+    for cx, width, height, score in zip((-.5, .5), row[6:10:2], row[7:10:2], visible):
+        opening = height/distance
+        gain = close*float(smooth(.08, .86, score))*float(smooth(.15, .123, opening))
+        if gain <= 0.:
+            continue
+        x = (u-cx)*distance/width
+        arc = opening*(.94-.40*np.minimum(x*x, 1.4))
+        light = smooth(-arc-.012, -arc+.077, v)
+        shadow = (.09+.21*smooth(.143, .074, opening))+.32*(1.-light)
+        pred *= (1.-gain*shadow*pigment*(1.-smooth(.84, 1.45, np.abs(x))))[..., None]
+
+
 def project(rgb, eyes, distance, u, v):
     """Similarity registration from rendered iris centres, with anti-aliasing."""
     ex, ey, fx, fy = eyes
@@ -279,7 +319,7 @@ def temples(edited, original, u, v, distance, light, base, colors, depth, turn=0
     return mix(edited, np.maximum(surface, edited), .96*np.maximum(edge, rim))
 
 
-def blend(out, original, grid, row, light, base, rgb, eyes, *, colors=None, depth=None):
+def blend(out, original, grid, row, light, base, rgb, eyes, *, colors=None, depth=None, follow_eyelids=False):
     """Transfer generated features inside the matte. Return independent diagnostics."""
     x, y, x2, y2, nx, ny = map(float, row[:6])
     a, b = x2-x, y2-y
@@ -292,7 +332,9 @@ def blend(out, original, grid, row, light, base, rgb, eyes, *, colors=None, dept
     side = np.abs(u)
     nose_x = ((nx-ox)*a+(ny-oy)*b) / distance**2
     nose_y = ((ny-oy)*a-(nx-ox)*b) / distance**2
-    pred = project(rgb, eyes, distance, u, v)
+    visible = visibility(row, grid, light)
+    sample_v = lid_coordinates(row, u, v, distance, visible) if follow_eyelids else v
+    pred = project(rgb, eyes, distance, u, sample_v)
     alpha = (1-smooth(.74, 1.055, side))*smooth(-1.06, -.59, v)
     stop = min(nose_y, .48) - .05 + .53*smooth(.09, .63, np.abs(u-nose_x))
     alpha *= 1-smooth(np.minimum(stop-.25, .24), np.minimum(stop, .59), v)
@@ -314,7 +356,6 @@ def blend(out, original, grid, row, light, base, rgb, eyes, *, colors=None, dept
     pred += (.6*smooth(-.18, -.82, v))[..., None]*np.clip(detail, -16., 16.)
     paw = smooth(22., 45., original[:, :, 0]-original[:, :, 1])*smooth(.17, .36, radial)
     alpha *= 1 - paw*smooth(.28, .75, side)
-    visible = visibility(row, grid, light)
     for cx, confidence in zip((-.5, .5), visible):
         alpha *= 1. - (1.-confidence)*(1-smooth(.43, .78, np.hypot(u-cx, v)))
     out = distant_lids(out, alpha, row, u, v, distance, light)
@@ -326,6 +367,8 @@ def blend(out, original, grid, row, light, base, rgb, eyes, *, colors=None, dept
     pred *= (1.-.175*ramp*pigment)[..., None]
     pred[..., 2] -= .092*np.maximum(blue-red, 0)*pigment
     pred[..., 1] -= .064*np.maximum(blue-red, 0)*pigment
+    if follow_eyelids:
+        lid_shadow(pred, row, u, v, distance, visible)
     edited = mix(out, pred, alpha)
     if colors is not None and "ear" in colors and depth is not None:
         edited = temples(edited, original, u, v, distance, light, base, colors, float(depth),

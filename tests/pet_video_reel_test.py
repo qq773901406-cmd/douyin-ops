@@ -1,5 +1,6 @@
 """Offline checks for the 20-second portrait edit. No models or user media required."""
 import unittest
+from importlib.util import find_spec
 
 from tools.pet_video import inbetween, reel
 
@@ -21,6 +22,39 @@ def plan(fps=16):
 
 
 class ReelTests(unittest.TestCase):
+    def test_midtone_setting_rejects_invalid_input(self):
+        for value in (-17, 17, 0.5, "3", True, None):
+            edit = plan()
+            edit["cuts"][0]["midtones"] = value
+            with self.subTest(value=value), self.assertRaisesRegex(ValueError, "中间调"):
+                reel.validate(edit)
+
+    @unittest.skipUnless(find_spec("numpy"), "Optional NumPy is required")
+    def test_midtone_curve_is_monotone_bounded_and_anchors_black_and_white(self):
+        import numpy as np
+        for amount in range(-16, 17):
+            curve = reel.midtone_curve(amount)
+            self.assertFalse(curve.flags.writeable)
+            self.assertTrue(np.all(np.diff(curve.astype(int)) >= 0))
+            self.assertEqual((curve[16], curve[235]), (16, 235))
+            self.assertEqual(curve[126], 126+amount)
+            self.assertLessEqual(np.abs(curve.astype(int)-np.arange(256)).max(), abs(amount))
+        np.testing.assert_array_equal(reel.midtone_curve(0), np.arange(256))
+
+    def test_transition_review_includes_interpolated_frames_and_sustained_cuts(self):
+        cuts = [{"id": "A", "outputRange": [0, 4]}, {"id": "B", "outputRange": [4, 10]}]
+        samples = [(110., 28.), (16., .2), (111., 25.), (112., 27.), (153., 30.),
+                   (154., 28.), (155., 25.), (190., 30.), (156., 29.), (155., 27.)]
+        audit = reel.transition_audit(samples, cuts, 32)
+        self.assertEqual(audit["checkedFrames"], 10)
+        self.assertEqual(audit["cuts"], [{"frame": 4, "seconds": .125, "cut": "B", "meanYStep": 41.}])
+        self.assertEqual(audit["nearBlackOrWhiteFrames"], [1])
+        self.assertEqual(audit["possibleFlashFrames"], [1, 7])
+        end = reel.transition_audit([(235., .5), (111., 21.), (111., 23.), (19., 1.)], cuts[:1], 16)
+        self.assertEqual(end["nearBlackOrWhiteFrames"], [0, 3])
+        self.assertEqual(end["possibleFlashFrames"], [])
+        self.assertEqual(end["cuts"], [])
+
     def test_native_and_interpolated_have_identical_source_positions(self):
         for fps in (16, 32):
             edit = plan(fps)

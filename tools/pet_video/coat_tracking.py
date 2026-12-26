@@ -558,7 +558,8 @@ def face_color(p, colors, grid, row, light, base, depth, texture=0, natural_eyes
 
 
 def edit(planes_out, kind, row, strength, colors, protected, bands, *, depth=None, backdrop=None, texture=0,
-         natural_eyes=False, balanced=False, strands=0, portrait=None, match_cap=False, movement=(0., 0.)):
+         natural_eyes=False, balanced=False, strands=0, portrait=None, match_cap=False, movement=(0., 0.),
+         follow_eyelids=False):
     width, height = protected.shape[::-1]
     rect = bounds(kind, row, width, height, depth)
     x, y, right, bottom = rect
@@ -580,7 +581,8 @@ def edit(planes_out, kind, row, strength, colors, protected, bands, *, depth=Non
         if portrait is not None:
             from .portrait_blend import blend, exposure_motion, foreground_support, motion_filter
             undercoat = out if balanced else None
-            out, alpha, visible = blend(out, p, grid, row, light, base, *portrait, colors=colors, depth=depth)
+            out, alpha, visible = blend(out, p, grid, row, light, base, *portrait, colors=colors, depth=depth,
+                                        follow_eyelids=follow_eyelids)
             distance = math.hypot(row[2]-row[0], row[3]-row[1])
             shutter = exposure_motion(light, grid, row, movement, distance)
             out, blur = motion_filter(out, p, shutter, distance, undercoat=undercoat)

@@ -1,6 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
+import { createHash } from 'node:crypto';
 import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { dirname, join, resolve } from 'node:path';
 import { inspectComposer } from '../lib/jimeng-composer.mjs';
@@ -107,6 +108,107 @@ test('保存的完整同步必须核对外层人工活动、会话、标签、�
   assert.equal(inspectComposer(anonymous,anonymous).status,'blocked');
 });
 
+const nested = '  @e11 button "25" [ctx: 生成]\n    @e14 button "25" [ctx: 生成]';
+const compactTree = tree
+  .replace('combobox "模型 [has-submenu]" ="即梦 Seedance 2.0 Fast"', 'button "模型"')
+  .replaceAll(/ \[has-submenu\]" ="([^"]+)"/g, '" ="$1" [has-submenu]')
+  .replace('  @e11 button "25" [ctx: private text]', nested);
+function capture(text = compactTree) {
+  const record = { ...envelope(), control_policy:'target', observation_id:'private-action' };
+  record.observation = { ...snapshot(text), observation_id:'private-tree' };
+  record.observation_origin.payload_sha256 = createHash('sha256').update(JSON.stringify(record.observation)).digest('hex');
+  return record;
+}
+function modelEvidence(model = '即梦 Seedance 2.0 Fast', ref = '@e7') {
+  const url = 'https://jimeng.jianying.com/ai-tool/generate?workspace=private';
+  return { tab_id:12345678, page_url:url, frame_url:url, truncated:false, scope:'current_dom',
+    frame_id:'private-frame', captured_at:'2026-04-08T13:15:16.501Z',
+    items:[{ ref, values:{text:model}, redacted:[] }] };
+}
+
+test('目标控制的操作编号与采集编号可以不同，但必须有完整历史和本次页面树的摘要', () => {
+  const valid = capture(tree);
+  assert.equal(inspectComposer(valid).status, 'needs-visual-check');
+  for (const change of [{ control_policy:'strict' }, { history_complete:undefined },
+    { observation_origin:{...valid.observation_origin, payload_sha256:undefined} },
+    { observation_origin:{...valid.observation_origin, kind:'reused'} },
+    { observation_origin:{...valid.observation_origin, capture_context_id:'other'} },
+    { observation:{...valid.observation, observation_id:'changed'} },
+    { observation:{...valid.observation, text:tree.replace('"25"','"27"')} }]) {
+    assert.equal(inspectComposer({...valid,...change}).status, 'blocked');
+  }
+});
+
+test('模型按钮需要单独的当前标签同一控件记录，同值父子报价仅进入可视复核', () => {
+  const modelRead=modelEvidence();
+  const check=(read,text=compactTree)=>inspectComposer(capture(text),undefined,{modelRead:read});
+  const result=check(modelRead);
+  assert.equal(result.status,'needs-visual-check');
+  assert.deepEqual(codes(result),['model','nested-price','viewport']);
+  assert.equal(result.visibilityVerified,false);
+  assert.doesNotMatch(JSON.stringify(result),/private|12345678|@e|25|workspace/);
+  for (const bad of [undefined, null, modelEvidence('Seedance 2.0 mini'), modelEvidence('Seedance 2.0 Fast','@e6'),
+    {...modelRead,tab_id:3}, {...modelRead,scope:'cached'}, {...modelRead,items:[]}, {...modelRead,frame_url:'about:blank'},
+    {...modelRead,session_id:'other'}, {...modelRead,frame_id:''}, {...modelRead,captured_at:'invalid'},
+    {...modelRead,error:'private error'}, {...modelRead,cache_reuse:true}, {...modelRead,kind:'unchanged'},
+    {...modelRead,items:[{...modelRead.items[0],truncated:true}]},
+    {...modelRead,items:[{...modelRead.items[0],error:'private error'}]},
+    {...modelRead,truncated:true}, {...modelRead,items:[...modelRead.items,...modelRead.items]},
+    {...modelRead,items:[{...modelRead.items[0],redacted:['text']}]}]) assert.equal(check(bad).status,'blocked');
+  assert.equal(check(modelEvidence('Seedance 2.0 mini'),tree).status,'blocked');
+  for (const field of ['frame_id','page_url']) {
+    const record = {...snapshot(compactTree), [field]:'other'};
+    assert.equal(inspectComposer(record,undefined,{modelRead}).status,'blocked');
+  }
+  for (const bad of [compactTree.replace('    @e14','  @e14'), compactTree.replace('@e14 button "25"','@e14 button "35"'),
+    compactTree.replace('@e14 button "25"','@e14 button "25.5"'), compactTree.replace('@e14 button','@e14 button [hidden]'),
+    compactTree.replace('@e14 button "25"','@e14 button "25" [hidden]'),
+    compactTree.replace('    @e14', '    group\n      @e14'), compactTree.replace('    @e14', '    @e17 button "25"\n    @e14'),
+    compactTree.replace('  @e7','  @e15 combobox "模型" ="VIP"\n  @e7')]) assert.equal(check(modelRead,bad).status,'blocked');
+});
+
+test('前后两份生成区观察须独立核对模型和工作区', () => {
+  const modelRead = modelEvidence(), previousModelRead=modelEvidence();
+  const inspect = () => inspectComposer(capture(),capture(),{modelRead,previousModelRead});
+  assert.equal(inspect().status,'needs-visual-check');
+  assert.equal(inspectComposer(capture(),capture(),{modelRead}).status,'blocked');
+  for (const changed of [{frame_id:'other-frame'},{captured_at:'2026-04-08T13:15:17.001Z'}]) {
+    const previous = {...previousModelRead,...changed};
+    assert.equal(inspectComposer(capture(),capture(),{modelRead,previousModelRead:previous}).status,'blocked');
+  }
+  previousModelRead.frame_url=previousModelRead.page_url+='-other';
+  assert.equal(inspect().status,'blocked');
+});
+
+function deviceBounds(change = {}) {
+  const button = { shown:true, disabled:false, visibility:'visible', display:'flex', pointer:'auto',
+    opacity:'1', x:350, y:300, w:32, h:32, focused:true, hitTarget:true,
+    stack:[['svg',null,'child','auto'],['BUTTON','生成','self','auto']], ...change };
+  return {ok:true,tab_id:12345678,value:{visible:'visible', viewport:[420,640], buttons:[{shown:false},button]}};
+}
+
+test('生成按钮即使已聚焦也可能在后台、视口外或被浮层覆盖', () => {
+  const check = bounds => inspectComposer(snapshot(),undefined,{bounds});
+  const ok=check(deviceBounds());
+  assert.equal(ok.status,'needs-visual-check');
+  assert.equal(ok.visibilityVerified,false);
+  const behind=deviceBounds({hitTarget:false,stack:[['PRIVATE-OVERLAY',null,'other','auto']]});
+  behind.value.visible='hidden';
+  const hidden=check(behind);
+  assert.equal(hidden.status,'blocked');
+  assert.deepEqual(codes(hidden),['background','occluded','viewport']);
+  assert.doesNotMatch(JSON.stringify(hidden),/PRIVATE|12345678|@e\d|350|300/);
+  const conflict=deviceBounds();
+  conflict.value.buttons[0]={...conflict.value.buttons[1]};
+  for (const invalid of [null, {}, {...deviceBounds(),ok:false}, {...deviceBounds(),tab_id:987}, conflict,
+    {...deviceBounds(),session_id:'another'}, {...deviceBounds(),truncated:true},
+    deviceBounds({hitTarget:false}), deviceBounds({stack:[['DIV',null,'other']]}),
+    deviceBounds({h:0}), deviceBounds({y:620}), deviceBounds({disabled:true}),
+    deviceBounds({opacity:'0'}), deviceBounds({pointer:'none'}), deviceBounds({shown:false})]) {
+    assert.equal(check(invalid).status,'blocked');
+  }
+});
+
 test('重复设置、祖先禁用、额外帧、遮挡层和无引用的按钮均阻止误选', () => {
   const check = (text, code) => {
     const result = inspectComposer(snapshot(text));
@@ -144,7 +246,26 @@ test('命令行复核本地整份观察，参数歧义、会话变化和无效�
   const changed = cli('--composer',path,'--previous',old);
   assert.equal(changed.status,2);
   assert.equal(JSON.parse(changed.stdout).status,'blocked');
+  const compact = join(dir,'compact.json'), model = join(dir,'model.json'), before = join(dir,'previous-model.json');
+  await writeFile(compact,JSON.stringify(capture()));
+  await writeFile(model,JSON.stringify(modelEvidence()));
+  await writeFile(before,JSON.stringify({...modelEvidence(),captured_at:'2026-04-08T13:15:11.002Z'}));
+  const pair = ['--composer',compact,'--model-read',model,'--previous',compact];
+  assert.equal(cli('--composer',compact).status,2);
+  assert.equal(cli(...pair).status,2);
+  const checked = cli(...pair,'--previous-model-read',before);
+  assert.equal(checked.status,0,checked.stderr);
+  assert.equal(JSON.parse(checked.stdout).status,'needs-visual-check');
+  assert.doesNotMatch(checked.stdout,/private|12345678|@e\d|workspace|captured_at|2026-/);
+  const bounds = join(dir,'bounds.json');
+  await writeFile(bounds,JSON.stringify(deviceBounds({hitTarget:false})));
+  const obstructed = cli('--composer',compact,'--model-read',model,'--bounds',bounds);
+  assert.equal(obstructed.status,2);
+  assert.ok(codes(JSON.parse(obstructed.stdout)).includes('occluded'));
   for (const args of [['--composer'],['--previous',path],['--composer',path,'--previous='],
+    ['--bounds',bounds],['--composer',path,'--bounds',bounds,'--bounds',bounds],
+    ['--model-read',model],['--composer',compact,'--previous-model-read',before],
+    ['--composer',compact,'--model-read',model,'--model-read',model],
     ['--composer',path,'--composer',path],['--runtime',dir,'--composer',path],['--composer',join(dir,'missing.json')]]) {
     const reject=cli(...args);
     assert.equal(reject.status,2);
