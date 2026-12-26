@@ -3,6 +3,28 @@ export const localDay = (date = new Date()) => `${date.getFullYear()}-${String(d
 export const dateTime = value => value && Number.isFinite(Date.parse(value)) ? new Date(value).toLocaleString('zh-CN', { hour12: false }) : '未设置';
 export const localInput = value => { if (!value || !Number.isFinite(Date.parse(value))) return ''; const d = new Date(value); return `${localDay(d)}T${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}`; };
 
+// One instance per workspace tab. Rapid navigation and a simultaneous
+// shortcut must share the same import, listeners and polling timer.
+export function deferredPanel(create) {
+  let instance, pending;
+  return {
+    get current() { return instance; },
+    load() {
+      if (instance) return Promise.resolve(instance);
+      pending ??= Promise.resolve().then(create).then(panel => {
+        if (typeof panel?.mount !== 'function' || typeof panel?.render !== 'function')
+          throw new Error('页面组件不完整。');
+        instance = panel;
+        return panel;
+      }).finally(() => { pending = null; });
+      return pending;
+    },
+    render: () => instance.render(),
+    mount: (...args) => instance.mount(...args),
+    unmount: () => instance?.unmount?.()
+  };
+}
+
 export async function request(path, options = {}) {
   const response = await fetch(path, { signal: AbortSignal.timeout(15000), ...options, headers: { 'Content-Type': 'application/json', ...options.headers } });
   let data; try { data = await response.json(); } catch { throw new Error('服务返回了无法读取的响应，请检查本地服务。'); }
@@ -46,27 +68,4 @@ export function dialog(title, body, { wide = false, guard = false } = {}) {
   el.addEventListener('cancel', event => { if (!canClose()) event.preventDefault(); });
   el.addEventListener('close', () => el.remove());
   document.body.append(el); el.showModal(); return el;
-}
-
-export function createFormMemory() {
-  const allowed = new Set(['diagnosis-form', 'research-form', 'ideas-form', 'remix-form', 'comment-form', 'metrics-form', 'record-form', 'settings-form']);
-  const key = form => `doufeng.form.${form.id}`;
-  function capture(form) {
-    if (!allowed.has(form?.id)) return;
-    const data = {};
-    for (const input of form.elements) if (input.name && !['file', 'password', 'submit'].includes(input.type)) data[input.name] = input.type === 'checkbox' ? input.checked : input.value;
-    try { sessionStorage.setItem(key(form), JSON.stringify(data)); } catch {}
-  }
-  document.addEventListener('input', event => capture(event.target.closest('form')));
-  document.addEventListener('change', event => capture(event.target.closest('form')));
-  return {
-    restore() {
-      for (const form of document.querySelectorAll('form')) {
-        if (!allowed.has(form.id)) continue;
-        try { const data = JSON.parse(sessionStorage.getItem(key(form)) || 'null'); if (!data) continue; for (const input of form.elements) if (Object.hasOwn(data, input.name) && !['file', 'password'].includes(input.type)) { if (input.type === 'checkbox') input.checked = !!data[input.name]; else input.value = data[input.name]; } } catch {}
-      }
-    },
-    clear(form) { if (allowed.has(form?.id)) { try { sessionStorage.removeItem(key(form)); } catch {} } },
-    reset() { for (const id of allowed) { try { sessionStorage.removeItem(`doufeng.form.${id}`); } catch {} } }
-  };
 }

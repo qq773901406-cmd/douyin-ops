@@ -7,6 +7,7 @@ import {randomUUID} from 'node:crypto';
 import {AutopilotService} from '../server/autopilot-service.mjs';
 import {buildPulse} from '../public/pulse-model.js';
 import {dashboard,nextAction} from '../public/dashboard.js';
+import {seriesHandoff} from '../public/editorial-model.js';
 import {createEditorial} from '../public/editorial.js';
 
 const item=()=>({id:randomUUID(),status:'review',title:'地图 <img onerror="bad">',poster:true,video:true});
@@ -119,6 +120,41 @@ test('accepted editions link local draft and poster by immutable IDs only',()=>{
   input.state.drafts[0].sourceEditionId='unrelated';
   assert.equal(buildPulse(input).counts.waiting,2);
 });
+test('稿件关联有冲突时保留两条独立待办，其他账号和缺失来源也不自动合并',()=>{
+  for (const issue of ['unknown-queue','wrong-draft','other-account','duplicate-poster','duplicate-draft']) {
+    const input=fixture(),r=input.autopilot.runs[0];
+    Object.assign(r,{status:'accepted',postKey:'local_'+r.id,draftId:'ai-video-'+r.id});
+    const draft={id:r.draftId,status:'待检查',title:'影片',sourceEditionId:r.id};
+    const post={key:r.postKey,status:'prepared',title:'海报',imageAvailable:true};
+    input.state.drafts.push(draft);
+    input.posts.push(post);
+    if(issue==='unknown-queue')input.automation=null;
+    if(issue==='wrong-draft')draft.accountChanged=true;
+    if(issue==='other-account')post.account='其他';
+    if(issue==='duplicate-poster')input.posts.push({...post});
+    if(issue==='duplicate-draft')input.state.drafts.push({...draft});
+    assert.equal(buildPulse(input).counts.waiting,2,issue);
+  }
+});
+
+test('首页大批记录可分别翻页，短列表和收起状态照常显示',()=>{
+  const data=fixture();
+  data.autopilot.runs=[];
+  data.state.drafts=Array.from({length:26},(_,i)=>({id:'row'+String(i).padStart(2,'0'),title:'样片 '+i,
+    status:'待检查',scheduledAt:'2026-12-16T09:30:00+08:00'}));
+  const pulse=buildPulse(data);
+  const html=dashboard({...data,pulse,dayIndex:1,expanded:true,reviewPage:3,agendaPage:2});
+  assert.equal(html.match(/class="pulse-attention(?: |")/g)?.length,2);
+  assert.equal(html.match(/class="pulse-agenda-row"/g)?.length,12);
+  assert.match(html,/data-pulse-jump="review"/);
+  assert.match(html,/data-pulse-jump="agenda"/);
+  assert.match(html,/data-plan="edit" data-id="row25"/);
+  assert.doesNotMatch(html,/data-id="row01"/);
+  const small=dashboard({...data,pulse,reviewPage:99,agendaPage:99,dayIndex:1});
+  assert.equal(small.match(/class="pulse-attention(?: |")/g)?.length,4);
+  assert.equal(small.match(/class="pulse-agenda-row"/g)?.length,2);
+});
+
 test('only a completed recovery clears its matching inactive Wan warnings, without changing the old receipts',()=>{
   const input=fixture();
   input.operations.tasks=[
@@ -128,7 +164,13 @@ test('only a completed recovery clears its matching inactive Wan warnings, witho
   ];
   input.operations.runs=[{status:'failed',output:{originalTaskId:'first'}}];
   assert.equal(buildPulse(input).counts.blocked,3);
-  input.operations.runs[0].status='completed';
+  const receipt=input.operations.runs[0];
+  receipt.status='completed';
+  assert.equal(buildPulse(input).counts.blocked,3);
+  receipt.kind='media.wanRecover';
+  receipt.output.remoteResubmitted=true;
+  assert.equal(buildPulse(input).counts.blocked,3);
+  receipt.output.remoteResubmitted=false;
   const before=structuredClone(input);
   const pulse=buildPulse(input);
   assert.equal(pulse.counts.blocked,1);
@@ -150,14 +192,27 @@ test('issue summary separates unverified results and expired plans, with exact r
   assert.match(html,/data-go="operations" data-record="op&quot;42"/);
 });
 test('series actions reflect binding, voting and finish without inventing a winner',()=>{
-  const ap=fixture().autopilot,c=ap.coast;
+  const {autopilot:ap,automation}=fixture(),c=ap.coast;
+  const action=()=>nextAction(ap,seriesHandoff(ap,automation));
   ap.runs[0].status='accepted';
   c.stage='bind';
   assert.equal(nextAction(ap).label,'绑定作品');
   Object.assign(c,{stage:'voting',canClose:false,reason:'票数相同'});
-  assert.equal(nextAction(ap).detail,'票数相同');
-  Object.assign(c,{canClose:true,leader:'沙漠拉力',total:9});
-  assert.match(nextAction(ap).detail,/9 张有效票/);
+  // An unbound record or a copied reason alone cannot establish a tally.
+  assert.match(action().detail,/核对当前账号/);
+  ap.runs[0].draftId='ai-video-'+ap.runs[0].id;
+  assert.match(action().detail,/需核对/);
+  Object.assign(c,{complete:true,options:['沙漠拉力','雪山竞速'],counts:[4,4],total:8});
+  assert.match(action().detail,/沙漠拉力 4 票 · 雪山竞速 4 票.*平票/);
+  Object.assign(c,{canClose:true,leader:'沙漠拉力',counts:[5,4],total:9});
+  assert.match(action().detail,/沙漠拉力 5 票 · 雪山竞速 4 票.*沙漠拉力暂时领先/);
+  assert.doesNotMatch(action().detail,/胜出|获胜/);
+  c.total=10;
+  assert.doesNotMatch(action().detail,/领先|胜出/);
+  c.total=9;
+  ap.scheduler.hold='account';
+  assert.doesNotMatch(action().detail,/5 票|领先|胜出/);
+  delete ap.scheduler.hold;
   c.stage='finished';
   assert.equal(nextAction(ap).label,'复盘本季');
 });

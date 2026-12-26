@@ -24,14 +24,31 @@ function instant(value) {
   return Number.isFinite(time) && time > 0 ? new Date(time).toISOString() : '';
 }
 
-async function identity(cli) {
+export const inReviewWindow = (publishedAt, since) =>
+  !since || Date.parse(publishedAt) >= Date.parse(since+'T00:00:00+08:00');
+
+async function identity(cli, expectedOwner) {
   if (!cli?.status) throw fail('抖音官方 CLI 尚未接入。',503);
-  const {auth,busy} = await cli.status();
-  if (busy || !auth?.loggedIn || typeof auth.openId !== 'string' || !auth.openId.trim() || auth.openId === '0') {
+  const {auth,busy,login} = await cli.status();
+  if (busy || typeof auth?.openId !== 'string' || !auth.openId.trim() || auth.openId === '0') {
     throw fail('无法核实当前授权账号，请检查抖音登录状态。');
   }
   // This matches the immutable account fingerprint used by series polls.
   const owner = createHash('sha256').update(JSON.stringify(auth.openId)).digest('hex').slice(0,24);
+  if (auth.loggedIn !== true) {
+    const expired = auth.tokenExpired === true || auth.credentialStatus === 'token_expired' || auth.reauthorizationReason === 'token_expired';
+    if (auth.loggedIn !== false || !expired || login?.status === 'pending' || owner !== expectedOwner || !cli.profile) {
+      throw fail('无法核实当前授权账号，请检查抖音登录状态。');
+    }
+    // A single read can refresh an expired CLI token even if that read fails.
+    // No expectedOwner on the recheck or final check, so neither may retry.
+    let result;
+    try { result = await cli.profile(); } catch {}
+    const renewed = await identity(cli);
+    if (renewed.openId !== auth.openId || result?.profile?.openId && result.profile.openId !== auth.openId) {
+      throw fail('抖音授权账号与原绑定账号不一致，未回采。');
+    }
+  }
   return {owner,openId:auth.openId};
 }
 
@@ -191,13 +208,13 @@ function trendRows(response,now,own,warn) {
  */
 export async function collectGrowthSource({
   douyinOpen: cli, account, expectedOwner, now=Date.now(), workIds=[], keyword='',
-  includeComments=true, allowLink=false,
+  includeComments=true, allowLink=false, reviewSince='',
 }={}) {
   const at = Number(typeof now==='function' ? now() : now);
   if (!Number.isFinite(at) || typeof account !== 'string' || !account.trim() || !Array.isArray(workIds)) {
     throw fail('请核对账号、时间和待复盘的作品。',400);
   }
-  const {owner,openId} = await identity(cli);
+  const {owner,openId} = await identity(cli,expectedOwner);
   let creatorOwner='';
   const ownIds = [openId];
   if (expectedOwner && expectedOwner!==owner) throw fail('抖音授权账号与原绑定账号不一致，未回采。');
@@ -237,6 +254,7 @@ export async function collectGrowthSource({
       if(!publishedAt||Date.parse(publishedAt)>Date.parse(observedAt)){
         warn('部分作品缺少可靠发布时间，未计算复盘窗口。'); continue;
       }
+      if (!inReviewWindow(publishedAt,reviewSince)) continue;
       const m=video.metrics||{};
       known.set(workId,{workId,title:title(video.title),publishedAt,observedAt,
         plays:count(m.views),followers:null,likes:count(m.likes),comments:count(m.comments),shares:count(m.shares),
@@ -259,7 +277,8 @@ export async function collectGrowthSource({
   if (typeof keyword==='string' && keyword.trim()) {
     try {
       const result=await cli.growthSearch(keyword.trim());
-      trends=trendRows(result,at,new Set([...known.keys(),...hidden]),warn);
+      trends=trendRows(result,at,new Set([...known.keys(),...hidden]),warn)
+        .filter(row=>inReviewWindow(row.publishedAt,reviewSince));
       trendsAvailable=true;
     } catch { warn('近七日视频搜索暂不可用，请核对关键词和官方搜索权限。'); }
   }

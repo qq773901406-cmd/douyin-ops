@@ -1,7 +1,8 @@
 import {join} from 'node:path';
+import {deskReader} from './desk-reads.mjs';
 import {randomUUID} from 'node:crypto';
 import {JsonStore} from '../workbuddy/connector/lib/json-store.mjs';
-import {collectGrowthSource} from './growth-source.mjs';
+import {collectGrowthSource,inReviewWindow} from './growth-source.mjs';
 import {adviseGrowth} from './autopilot-brain.mjs';
 import {growthSignals,updateWindows} from './growth-signals.mjs';
 import {previewCreatorImport} from './creator-import.mjs';
@@ -12,6 +13,24 @@ const hour=3600000, stamp=now=>new Date(now).toISOString();
 const blank=account=>({account,enabled:false,owner:'',keyword:'',works:[],demands:[],trends:[],sampledComments:0,
   warnings:[],plans:[],decision:null,history:[],checkedAt:'',attemptAt:'',error:'',autoReduce:true,labels:[],experiments:[]});
 const profile=(db,account)=>db.profiles.find(p=>p.account===account)||blank(account);
+// Filter the evidence, never the ledger. Plans, ownership and past work IDs
+// remain available for approvals, series continuity and duplicate checks.
+export function reviewProfile(p,since){
+  if(!since)return p;
+  const recent=row=>inReviewWindow(row.publishedAt,since);
+  const works=(p.works||[]).filter(recent),ids=new Set(works.map(w=>w.workId));
+  const demands=inReviewWindow(p.commentsAt,since)?(p.demands||[]).filter(d=>
+    d.workIds?.length&&d.workIds.every(id=>ids.has(id))):[];
+  // A legacy aggregate cannot be split reliably across a new cutoff.
+  const sampledComments=p.commentsSince===since&&inReviewWindow(p.commentsAt,since)?p.sampledComments:0;
+  const experiments=(p.experiments||[]).map(e=>{
+    const assignments=e.assignments.filter(recent);
+    return assignments.length===e.assignments.length?e:{...e,assignments,snapshot:undefined};
+  });
+  return {...p,works,demands,sampledComments,experiments,trends:(p.trends||[]).filter(recent),
+    decision:p.decision?.reviewSince===since?p.decision:null,
+    history:(p.history||[]).filter(d=>d.day>=since&&d.reviewSince===since)};
+}
 function verify(db){
   if(db?.version!==1||!Array.isArray(db.profiles)||new Set(db.profiles.map(p=>p.account)).size!==db.profiles.length||
     db.profiles.some(p=>!p.account||typeof p.enabled!=='boolean'||typeof p.autoReduce!=='boolean'||p.experiments!==undefined&&!Array.isArray(p.experiments)||
@@ -34,7 +53,8 @@ function selectedChoices(ap,p,now){
   const decision=current?stored:{...choices[0],day:dayOf(now),method:'rules',weeklyAdvice:ap.growth.weekly?.advice};
   return {signals,choices,decision,basis};
 }
-function rememberDecision(p,decision,basis){
+function rememberDecision(p,decision,basis,since){
+  if(since)decision={...decision,reviewSince:since};
   p.decision=decision;
   p.decisionBasis=basis;
   p.history=[decision,...p.history.filter(d=>d.day!==decision.day)].slice(0,30);
@@ -42,7 +62,7 @@ function rememberDecision(p,decision,basis){
 // Evidence can suggest a second angle on the same work under another label.
 // Deduplicate that source as well as the exact recommendation for seven days.
 const topicName=value=>String(value||'').normalize('NFKC')
-  .replace(/^(换个场景再试|换个角度复测|拆解开场|回应观众)\s*·\s*/u,'')
+  .replace(/^(换个场景再试|换个角度复测|拆解开场|预告下一期|回应观众)\s*·\s*/u,'')
   .replace(/[\p{P}\s]/gu,'').toLowerCase();
 function availableToday(ap,p,ledger,choices,signals,now){
   const {growth:g}=ap;
@@ -132,8 +152,7 @@ function booking(p,now){
   const first=at(1);
   return {tomorrow:first?{title:first.title,status:first.status}:null,next:!first?'明天':at(2)?'':'后天'};
 }
-function schedule(p,now){
-  const signals=growthSignals(p.works,now);
+function schedule(p,now,signals=growthSignals(p.works,now)){
   const due=new Set(signals.dueIds);
   // Allow a later, complete creator-center pair to improve a plays-only window.
   for(const work of p.works)for(const h of [24,72]){
@@ -143,9 +162,13 @@ function schedule(p,now){
   const last=Date.parse(p.attemptAt)||0;
   const scan=last+(p.error?hour:6*hour);
   const target=signals.nextDue?Date.parse(signals.nextDue):Infinity;
-  const next=due.size?last+15*60000:Math.min(scan,target);
-  return {ids:[...due],nextAt:p.enabled?stamp(Math.max(now,next)):'',due:p.enabled&&now>=next};
+  const partial=due.size>0&&!signals.dueIds.length&&!p.error;
+  const windowCheck=Date.parse(p.windowCheckedAt);
+  const latest=partial&&windowCheck<=now?Math.max(last,windowCheck):last;
+  const next=due.size?Math.min(scan,latest+15*60000):Math.min(scan,target);
+  return {ids:[...due],localFirst:partial&&now<scan,nextAt:p.enabled?stamp(Math.max(now,next)):'',due:p.enabled&&now>=next};
 }
+const localOnly=config=>!!config&&(config.enabled!==true||config.allowReviewWindows!==true);
 function experimentDraft(d){
   const series=d.series?.length<=32?d.series:'';
   if(d.kind==='task'&&d.options?.length===2){
@@ -195,23 +218,27 @@ export class GrowthAdvisor{
       await change(p);
     },revision);
   }
-  async snapshot(current){
-    const [ap,{value,revision}]=await Promise.all([current??this.autopilot.snapshot(),this.store.read()]);
-    const now=this.now(),p=profile(value,ap.account),{choices,signals,decision}=selectedChoices(ap,p,now);
+  async snapshot(current,read=deskReader()){
+    const [ap,{value,revision}]=await Promise.all([current??this.autopilot.snapshot(read),read(this.store)]);
+    const now=this.now(),p=reviewProfile(profile(value,ap.account),ap.reviewSince),{choices,signals,decision}=selectedChoices(ap,p,now);
     return {account:ap.account,revision,day:dayOf(now),tomorrow:dayOf(now+24*hour),enabled:p.enabled,linked:!!p.owner,autoReduce:p.autoReduce,
       keyword:p.keyword,checkedAt:p.checkedAt,attemptAt:p.attemptAt,error:p.error||this.lastError,warnings:p.warnings,
-      scheduler:{running:!!this.timer,busy:this.busy,nextAt:schedule(p,now).nextAt},decision,choices,history:p.history.slice(0,7),
+      scheduler:{running:!!this.timer,busy:this.busy,nextAt:schedule(p,now,signals).nextAt},decision,choices,history:p.history.slice(0,7),
       weekly:ap.growth.weekly,works:signals.reviews,signals:{...signals,reviews:undefined},
       experiments:experimentViews(p.experiments||[],p.works,now),experimentDraft:experimentDraft(decision),lastImport:p.lastImport,
       trends:p.trends,trendsAt:p.trendsAt,demands:p.demands,commentsAt:p.commentsAt,sampledComments:p.sampledComments,
-      plans:projection(p,ap),booking:booking({plans:openPlans(p,ap)},now),series:ap.growth.enabled?ap.growth.series.name:'',
+      plans:projection(p,ap).filter(r=>!ap.reviewSince||r.date>=ap.reviewSince||r.runId&&r.runId===ap.growth.coast?.runId),
+      booking:booking({plans:openPlans(p,ap)},now),series:ap.growth.enabled?ap.growth.series.name:'',
       daily:{enabled:ap.config.enabled&&ap.config.account===ap.account,time:ap.config.time,reason:ap.scheduler.reason}};
   }
-  async brief(account){
-    const {value}=await this.store.read(),p=profile(value,account),now=this.now();
+  async boundOwner(account){
+    return profile((await this.store.read()).value,account).owner||'';
+  }
+  async brief(account,read=deskReader(),since){
+    const {value,revision}=await read(this.store),p=reviewProfile(profile(value,account),since??await this.autopilot.reviewSince?.(account)),now=this.now();
     const hasReviews=p.plans.some(r=>r.kind==='task'&&r.stage==='review'&&r.date>=dayOf(now));
-    const plans=hasReviews?openPlans(p,accountRuns((await this.autopilot.store.read()).value,account)):p.plans;
-    return {booking:booking({plans},now),decision:p.decision?.day===dayOf(now)?{title:p.decision.title,method:p.decision.method}:null,
+    const plans=hasReviews?openPlans(p,accountRuns((await read(this.autopilot.store)).value,account)):p.plans;
+    return {revision,booking:booking({plans},now),decision:p.decision?.day===dayOf(now)?{title:p.decision.title,method:p.decision.method}:null,
       pending:plans.filter(r=>r.status==='review'&&r.date>=dayOf(now)).length,due:growthSignals(p.works,now).summary.due,
       error:!!p.error};
   }
@@ -219,6 +246,37 @@ export class GrowthAdvisor{
     if(this.busy)throw problem('正在'+this.busy+'，请稍后再试。',409);
     this.busy=name;this.lastError='';
     try{return await work();}finally{this.busy='';}
+  }
+  // The official work list supplies plays, not single-work follows. Between
+  // full scans a plays-only window can still be completed from a saved pair.
+  // Only improve an existing active work, never discover or bind one here.
+  async checkSavedWindows(account,revision,p,scan,since){
+    if(!scan.localFirst||!p.owner||!this.tracking?.snapshot)return false;
+    const snapshot=await this.tracking.snapshot().catch(()=>null);
+    if(!localOnly(snapshot?.config)||!Array.isArray(snapshot.records))return false;
+    const now=this.now(),ids=new Set(scan.ids);
+    const current=p.works.filter(w=>ids.has(w.workId));
+    const pairs=creatorSamples(current,snapshot.records,p.creatorOwner)
+      .filter(row=>ids.has(row.workId)&&row.followers!=null&&row.plays!=null);
+    const byId=new Map(updateWindows(current,pairs,now).map(w=>[w.workId,w]));
+    if(this.stopping)return true;
+    if(await this.autopilot.reviewSince?.(account)!==since)
+      throw problem('复盘起始日已变化，请刷新。',409);
+    await this.write(account,revision,db=>{
+      for(const work of db.works){
+        const candidate=byId.get(work.workId);
+        if(!candidate||candidate.publishedAt!==work.publishedAt)continue;
+        for(const field of ['h24','h72']){
+          const point=candidate[field];
+          if(work[field]?.followers!=null||point?.followers==null)continue;
+          work[field]=point;
+          if(!work.latest||Date.parse(point.observedAt)>=Date.parse(work.latest.observedAt))work.latest=point;
+        }
+      }
+      // This did not contact the platform. Preserve checkedAt and attemptAt.
+      db.windowCheckedAt=stamp(now);
+    });
+    return true;
   }
   async sync(account,revision,{allowLink=false,full=false}={}){
     const {value,revision:version}=await this.store.read();
@@ -228,12 +286,14 @@ export class GrowthAdvisor{
     const g=s.growth?.find(r=>r.account===account);
     const owners=[p.owner,g?.owner,g?.coast?.owner].filter(Boolean);
     if(new Set(owners).size>1)throw problem('复盘与连载账号不一致，请核对已绑定的抖音账号。',409);
-    const {ids}=schedule(p,now);
-    full=full||!p.sampleAttemptAt||now-Date.parse(p.sampleAttemptAt)>=6*hour;
+    const reviewSince=await this.autopilot.reviewSince?.(account);
+    const active=reviewProfile(p,reviewSince);
+    const {ids}=schedule(active,now);
+    full=full||!p.sampleAttemptAt||!inReviewWindow(p.sampleAttemptAt,reviewSince)||now-Date.parse(p.sampleAttemptAt)>=6*hour;
     let data,failed=false;
     try{
       data=await this.collect({douyinOpen:this.douyinOpen,account,expectedOwner:owners[0]||'',allowLink,
-        now,workIds:ids,includeComments:full,keyword:full?p.keyword:''});
+        now,reviewSince,workIds:ids,includeComments:full,keyword:full?p.keyword:''});
       validateOwner(p,data.owner);
     }catch(e){
       failed=true;
@@ -245,19 +305,23 @@ export class GrowthAdvisor{
     const ap=await this.autopilot.snapshot();
     if(ap.account!==account)throw problem('采集过程中工作区已切换，已放弃这次更新。',409);
     const warnings=[...(data.warnings||[])];
-    let works=updateWindows(p.works,data.works.map(w=>({...w,observedAt:w.observedAt||stamp(now),
+    const archived=p.works.filter(w=>!inReviewWindow(w.publishedAt,reviewSince));
+    const archivedIds=new Set(archived.map(w=>w.workId));
+    const recent=w=>!archivedIds.has(w.workId)&&inReviewWindow(w.publishedAt,reviewSince);
+    let works=updateWindows(active.works,data.works.filter(recent).map(w=>({...w,observedAt:w.observedAt||stamp(now),
       series:p.labels.find(l=>l.id===w.workId)?.series??knownSeries(ap,w.workId)})),this.now());
     if(this.tracking){
       try{
         const merge=async()=>{
-          const records=(await this.tracking.snapshot()).records;
-          const rows=creatorSamples(works,records,p.creatorOwner||data.creatorOwner);
+          const {records,config}=await this.tracking.snapshot();
+          const rows=creatorSamples(works,records,p.creatorOwner||data.creatorOwner).filter(recent);
           for(const row of rows)row.series=p.labels.find(l=>l.id===row.workId)?.series??knownSeries(ap,row.workId);
           works=updateWindows(works,rows,this.now());
+          return config;
         };
-        await merge();
+        const config=await merge();
         const targets=schedule({...p,works},this.now()).ids;
-        if(p.enabled&&targets.length&&this.tracking.collectWindow){
+        if(p.enabled&&targets.length&&this.tracking.collectWindow&&!localOnly(config)){
           const result=await this.tracking.collectWindow(targets);
           if(result?.failed)warnings.push('部分创作者中心回采未完成，未填入缺少的数据。');
           await merge();
@@ -267,12 +331,12 @@ export class GrowthAdvisor{
     await this.write(account,revision,x=>{
       x.owner=data.owner;
       if(data.creatorOwner)x.creatorOwner=data.creatorOwner;
-      x.works=works.slice(0,500);x.error='';x.warnings=warnings.slice(0,8);
+      x.works=[...works.slice(0,500),...archived];x.error='';x.warnings=warnings.slice(0,8);
       x.attemptAt=x.checkedAt=stamp(this.now());
       if(full){
         x.sampleAttemptAt=x.checkedAt;
         if(data.commentsAvailable!==false){
-          x.commentsAt=x.checkedAt;x.demands=data.demands||[];x.sampledComments=data.sampledComments||0;
+          x.commentsAt=x.checkedAt;x.commentsSince=reviewSince;x.demands=data.demands||[];x.sampledComments=data.sampledComments||0;
         }
         if(x.keyword&&data.trendsAvailable!==false){x.trendsAt=x.checkedAt;x.trends=data.trends||[];}
       }
@@ -281,9 +345,9 @@ export class GrowthAdvisor{
   async analyze(account,revision){
     const [ap,{value}]=await Promise.all([this.autopilot.snapshot(),this.store.read()]);
     if(ap.account!==account)throw problem('工作区账号已变化。',409);
-    const now=this.now(),p=profile(value,account),{choices,basis}=selectedChoices(ap,p,now);
+    const now=this.now(),p=reviewProfile(profile(value,account),ap.reviewSince),{choices,basis}=selectedChoices(ap,p,now);
     const decision=await makeDecision({choices,growth:ap.growth,config:ap.config,brain:this.brain,now,signal:AbortSignal.timeout(75000)});
-    await this.write(account,revision,x=>rememberDecision(x,decision,basis));
+    await this.write(account,revision,x=>rememberDecision(x,decision,basis,ap.reviewSince));
   }
   async act(input,revision){
     const {action,account}=input;
@@ -331,7 +395,14 @@ export class GrowthAdvisor{
           return;
         }
         if(action==='experiment'){
-          p.experiments=changeExperiment(p.experiments||[],input.change,p.works,now);
+          let change=input.change;
+          // The grouping form only sends visible works. Preserve hidden links.
+          if(ap.reviewSince&&change?.op==='group'&&Array.isArray(change.assignments)){
+            const trial=p.experiments?.find(e=>e.id===change.id);
+            const hidden=trial?.assignments.filter(a=>!inReviewWindow(a.publishedAt,ap.reviewSince))||[];
+            change={...change,assignments:[...hidden.map(({workId,group})=>({workId,group})),...change.assignments]};
+          }
+          p.experiments=changeExperiment(p.experiments||[],change,p.works,now);
           return;
         }
         if(action==='label'||action==='record'){
@@ -349,12 +420,14 @@ export class GrowthAdvisor{
         }
         if(action==='plan'){
           const {subject,date}=sentence(input.text,now);
-          const {choices,decision}=selectedChoices(ap,p,now);
+          const active=reviewProfile(p,ap.reviewSince);
+          const {choices,decision}=selectedChoices(ap,active,now);
           const pick=input.key&&input.key!==decision.key?choices.find(c=>c.key===input.key):decision;
           if(!pick)throw problem('选题已更新，请重新选择。',409);
+          if(input.key&&pick.followup)throw problem('本集番外请在连载页查看或制作，不会占用每日创作计划。',409);
           const lab='experimentId' in input||'arm' in input;
           if(lab&&(subject||input.key))throw problem('实验计划请单独安排。');
-          const item=lab?experimentPlan(p,input,now):subject?{title:subject,kind:'topic',source:'指定选题',hook:'先展示“'+subject.slice(0,28)+'”的结果，再还原关键一步。',
+          const item=lab?experimentPlan(active,input,now):subject?{title:subject,kind:'topic',source:'指定选题',hook:'先展示“'+subject.slice(0,28)+'”的结果，再还原关键一步。',
             test:'用一次完整演示回应观众。24 小时看播放与单篇吸粉，72 小时核对是否持续。',reason:'你指定的方向，制作前请核对素材。'}:pick;
           const prior=openPlans(p,ap).find(row=>row.date===date);
           if(prior){
@@ -385,7 +458,7 @@ export class GrowthAdvisor{
   // Existing daily creation is the only executor. Never start a separate
   // publishing job, change its schedule, or replace an episode chosen by votes.
   async dailySlot(account,ledger,now){
-    const {value,revision}=await this.store.read(),p=profile(value,account);
+    const {value,revision}=await this.store.read(),p=reviewProfile(profile(value,account),await this.autopilot.reviewSince?.(account));
     const day=dayOf(now),plans=openPlans(p,accountRuns(ledger,account)),plan=plans.find(r=>r.date===day&&r.status==='approved');
     const automatic=ledger.config?.enabled&&ledger.config.account===account&&p.enabled&&!!p.owner;
     if(plan&&ledger.runs.some(r=>r.advisorPlanId===plan.id))return {skip:'该计划已有创作批次'};
@@ -416,7 +489,7 @@ export class GrowthAdvisor{
       if(choice?.day!==day||p.decisionBasis!==basis||!eligible.some(c=>c.key===choice.key)){
         choice=await makeDecision({choices:eligible,growth:ap.growth,config:ap.config,brain:this.brain,now,signal:AbortSignal.timeout(75000)});
         if(this.stopping||dayOf(this.now())!==day)throw problem('今日创作已停止或跨日。',409);
-        const saved=await this.write(account,revision,x=>rememberDecision(x,choice,basis));
+        const saved=await this.write(account,revision,x=>rememberDecision(x,choice,basis,ap.reviewSince));
         version=saved.revision;
       }
       return {plan:automaticPlan(account,choice),revision:version,account,automatic:true};
@@ -443,15 +516,17 @@ export class GrowthAdvisor{
         const {value:wb}=await this.autopilot.workspace.read(),account=wb.account;
         if(!account?.trim())return;
         let {value,revision}=await this.store.read();
-        const p=profile(value,account),now=this.now();
+        const since=await this.autopilot.reviewSince?.(account);
+        const p=reviewProfile(profile(value,account),since),now=this.now();
         const scan=schedule(p,now);
         if(scan.due){
           this.busy='自动复盘';
-          await this.sync(account,revision,{full:false});
+          if(!await this.checkSavedWindows(account,revision,p,scan,since))
+            await this.sync(account,revision,{full:false});
           ({value,revision}=await this.store.read());
         }
         if(this.stopping)return;
-        const current=profile(value,account);
+        const current=reviewProfile(profile(value,account),since);
         if(current.decision?.day!==dayOf(now)&&new Date(now+8*hour).getUTCHours()>=6){
           this.busy='分析今日选题';
           await this.analyze(account,revision);

@@ -1,10 +1,10 @@
 import { esc, request, csv } from './workspace-ui.js';
 import { icon } from './icons.js';
-import { dayOf, postState, displayTime, formatCount, monthGrid, workSeries, fields, beijing } from './editorial-model.js';
+import { dayOf, postState, displayTime, formatCount, monthGrid, workSeries, fields, beijing, homeNeedsRefresh } from './editorial-model.js';
 import { openEditor } from './post-editor.js';
 import { dashboard, attentionPanel, calendarPanel } from './dashboard.js';
 import { buildPulse } from './pulse-model.js';
-import { playToday,decideToday } from './today-desk.js';
+import { playToday,decideToday,canCompare,updateFilmMeter } from './today-desk.js';
 
 const tabs = {douyin:'图文作品',insights:'作品曲线',tools:'官方工具'};
 const filters = {all:'全部',waiting:'待处理',planned:'已计划',published:'已发布'};
@@ -111,12 +111,68 @@ function insights(ui,works) {
     </div>`;
 }
 
+// The supervisor may still be serving the previous API after a frontend
+// update. Only a missing route needs the legacy reads. A damaged panel or a
+// timeout must not trigger a burst of duplicate requests.
+export function editorialReads(page,read) {
+  if(page!=='home')return [read('original-posts'),page==='insights'?null:read('automation'),null,null,null,null];
+  const overview=read('autopilot/overview').catch(error=>{
+    if(error.status===404)return null;
+    throw error;
+  });
+  const panel=(key,path)=>overview.then(data=>{
+    if(data===null)return read(path);
+    if(!data?.ok||!data[key]?.ok)throw new Error('部分首页数据暂时无法读取。');
+    return data[key];
+  });
+  return [panel('posts','original-posts'),panel('automation','automation'),
+    read('daily-production',{'X-Doufeng-Daily-View':'desk'}),read('operations',{'X-Doufeng-Operations-View':'desk'}),
+    panel('home','autopilot/home'),panel('today','autopilot/today')];
+}
+
 export function createEditorial({getState,notify,refreshWorkspace}) {
-  const ui={filter:'all',search:'',list:false,date:dayOf(),dayIndex:0,expanded:false,bucket:'all'};
+  const ui={filter:'all',search:'',list:false,date:dayOf(),dayIndex:0,reviewPage:1,agendaPage:1,expanded:false,bucket:'all'};
   let host, page, controller, snapshot, automation, production, operations, works, autopilot, pulse, today, timer;
+  let scheduleCheckedAt = 0;
   const query = selector=>host.querySelector(selector);
   const start = current=>`<section class="df" id="df-workspace">${heading(current,getState().account)}${current==='tools'?'':'<div data-body><div class="df-empty" role="status">正在读取本地记录…</div></div>'}</section>`;
-  function paint() {
+  // Retain transient UI state only within this account. Always render the
+  // current server-provided actions, even when the same draft stays selected.
+  function rememberDesk() {
+    if(page!=='home'||!autopilot||autopilot.account!==getState().account)return;
+    const account=autopilot.account,day=autopilot.scheduler?.today;
+    const id=query('[data-current]')?.dataset.current;
+    const open=['[data-day-plan]','[data-day-inbox]'].filter(k=>query(k)?.open);
+    const field=query('[name=instruction]');
+    const instruction=field?.value,editing=field&&field===document.activeElement;
+    const selection=editing&&[field.selectionStart,field.selectionEnd];
+    const report=query('.td-report')?.open,previous=query('.td-report details')?.open;
+    const expanded=query('[data-today=more]')?.getAttribute('aria-expanded')==='true';
+    const player=query('[data-player] video');
+    const focus=query('.td-stage :focus')?.dataset.today;
+    const agenda=query('[data-day-inbox] :focus');
+    const selected=agenda?.matches('[data-bucket-tab]')?'[data-bucket-tab][aria-pressed="true"]':
+      agenda?.matches('[data-day-index]')?'.pulse-day[aria-selected="true"]':
+      agenda?.matches('[data-expand]')?'[data-expand]':'';
+    return ()=>{
+      if(getState().account!==account||autopilot?.account!==account)return;
+      for(const k of open){const fold=query(k);if(fold)fold.open=true;}
+      if(selected)query(selected)?.focus({preventScroll:true});
+      const next=query('[name=instruction]');
+      if(next&&instruction!==undefined){
+        next.value=instruction;
+        if(editing){next.focus({preventScroll:true});next.setSelectionRange(...selection);}
+      }
+      if(!id||query('[data-current]')?.dataset.current!==id||day!==autopilot.scheduler?.today)return;
+      if(report&&query('.td-report'))query('.td-report').open=true;
+      if(previous&&query('.td-report details'))query('.td-report details').open=true;
+      if(expanded)query('[data-today=more]')?.click();
+      if(player&&!player.error&&today?.choices?.some(r=>r.id===id&&r.video))
+        query('[data-player]')?.replaceChildren(player);
+      if(['watch','more','revise','draft','queue'].includes(focus))query('[data-today='+focus+']')?.focus({preventScroll:true});
+    };
+  }
+  function paint(restore) {
     if (!host?.isConnected || !query('[data-body]')) return;
     const state=getState(),records=snapshot?.posts||[];
     // Local drafts are append-only in the store. Keep the newest additions within reach.
@@ -125,18 +181,28 @@ export function createEditorial({getState,notify,refreshWorkspace}) {
     const warning=!snapshot&&page!=='home'?'<div class="df-note df-alert" role="alert">图文记录读取失败，请检查本地服务后刷新。</div>':notes.map(n=>`<div class="df-note df-alert">${esc(n)}</div>`).join('');
     let content='';
     if (page==='home') {
-      pulse=buildPulse({state,posts:snapshot?.posts,automation,production,operations,autopilot});
+      const date=autopilot?.scheduler?.today||dayOf(),label=query('.pulse-heading time');
+      if(label&&date!==label.dateTime){
+        label.dateTime=date;
+        label.textContent=date.slice(5).replace('-',' 月 ')+' 日';
+        ui.dayIndex=0;ui.agendaPage=1;
+      }
+      const since=autopilot?.reviewSince ?? (automation?.config?.reviewWorkspace===state.account?automation?.config?.reviewSince:'');
+      pulse=buildPulse({state,since,posts:snapshot?.posts,automation,production,operations,autopilot});
       content=dashboard({pulse,automation,production,autopilot:pulse.available.autopilot?autopilot:null,
-        dayIndex:ui.dayIndex,expanded:ui.expanded,bucket:ui.bucket,today,selected:ui.pick});
+        dayIndex:ui.dayIndex,reviewPage:ui.reviewPage,agendaPage:ui.agendaPage,expanded:ui.expanded,bucket:ui.bucket,today,selected:ui.pick});
     } else if (page==='douyin') {
       if(snapshot) content=gallery(ui,posts,automation);
     } else {
-      works=workSeries(state.metrics,posts);
+      works=workSeries(state.metrics,posts,state.drafts);
       content=insights(ui,works);
     }
     query('[data-body]').innerHTML=warning+content;
+    restore?.();
   }
   function unmount() {clearTimeout(timer);controller?.abort();host=null;}
+  const reading=()=>document.hidden||ui.saving||query('form:focus-within,form[data-busy]')||
+    query('video:not([hidden])')?.paused===false||document.querySelector('dialog[open]');
   function watch(signal){
     clearTimeout(timer);
     if(signal.aborted||page!=='home'||!host?.isConnected)return;
@@ -144,39 +210,54 @@ export function createEditorial({getState,notify,refreshWorkspace}) {
     const changed=today&&today.revision!==autopilot?.revision;
     timer=setTimeout(async()=>{
       if(signal.aborted||!host?.isConnected)return;
-      if(document.hidden||ui.saving||query('form:focus-within')||query('video:not([hidden])')?.paused===false||
-         document.querySelector('dialog[open]'))return watch(signal);
+      if(reading())return watch(signal);
       try{
-        const home=await request('/api/autopilot/home',{signal:AbortSignal.any([signal,AbortSignal.timeout(12000)])});
-        if(signal.aborted||ui.saving)return;
-        if(!autopilot||home.revision!==autopilot.revision||home.account!==autopilot.account||
-           home.scheduler?.today!==autopilot.scheduler?.today||today?.stage==='active'&&!active||
-           today&&home.revision!==today.revision)return void load(true,true);
+        const now=Date.now(),headers={};
+        // Rendering can tick every 2.3s. Local schedules need only their normal
+        // minute check, or an earlier refresh at a visible schedule boundary.
+        const check=now<scheduleCheckedAt||now-scheduleCheckedAt>=60000||now>=pulse?.nextChangeAt;
+        if(check&&production?.deskRevision)headers['X-Doufeng-Desk-Daily']=production.deskRevision;
+        if(check&&operations?.deskRevision)headers['X-Doufeng-Desk-Tasks']=operations.deskRevision;
+        const home=await request('/api/autopilot/home',{headers,signal:AbortSignal.any([signal,AbortSignal.timeout(12000)])});
+        if(signal.aborted)return;
+        if(reading())return watch(signal);
+        if(homeNeedsRefresh(autopilot,home,today,automation)||pulse?.complete===false)
+          return void load(true,true);
+        if(check)scheduleCheckedAt=now;
+        if(home.schedules||Date.now()>=pulse?.nextChangeAt||Date.now()<Date.parse(pulse?.asOf)){
+          const restore=rememberDesk();
+          if(Object.hasOwn(home.schedules||{},'production'))production=home.schedules.production;
+          if(Object.hasOwn(home.schedules||{},'operations'))operations=home.schedules.operations;
+          paint(restore);
+        }
+        if(home.account===autopilot?.account)updateFilmMeter(host,home.runs);
       }catch{}
       watch(signal);
     },active||changed?2300:60000);
   }
   async function load(refresh=false,silent=false) {
+    if(ui.saving&&page==='home')return;
     clearTimeout(timer);
     controller?.abort();
     controller=new AbortController();
     const {signal}=controller;
-    const read=path=>request('/api/'+path,{signal:AbortSignal.any([signal,AbortSignal.timeout(15000)])});
+    const read=(path,headers)=>request('/api/'+path,{headers,signal:AbortSignal.any([signal,AbortSignal.timeout(15000)])});
     const button=query('[data-refresh]');
     if(button) button.disabled=true;
+    ui.loading=true;
     try {
-      const responses=await Promise.allSettled([read('original-posts'),page!=='insights'?read('automation'):null,
-        page==='home'?read('daily-production'):null,page==='home'?read('operations'):null,
-        page==='home'?read('autopilot/home'):null,page==='home'?read('autopilot/today'):null,refresh?refreshWorkspace():null]);
+      const responses=await Promise.allSettled([...editorialReads(page,read),refresh?refreshWorkspace():null]);
       if(signal.aborted) return;
+      const restore=refresh?rememberDesk():null;
       [snapshot,automation,production,operations,autopilot,today]=responses.map(r=>r.status==='fulfilled'?r.value:null);
+      scheduleCheckedAt=Date.now();
       if(today&&(!today.ok||today.account!==autopilot?.account||today.account!==getState().account))today=null;
-      paint();
+      paint(restore);
       watch(signal);
       if(refresh&&!silent) notify(responses.some(r=>r.status==='rejected')?'部分数据未能更新，请检查本地服务':'已重新读取本地记录');
     } catch(e) {
       if(!signal.aborted) { console.error(e);query('[data-body]').innerHTML='<div class="df-alert">暂时无法显示，请刷新重试。</div>'; }
-    } finally {if(button && !signal.aborted)button.disabled=false;}
+    } finally {if(!signal.aborted){ui.loading=false;if(button)button.disabled=false;}}
   }
   async function onToday(button){
     const {signal}=controller;
@@ -195,32 +276,30 @@ export function createEditorial({getState,notify,refreshWorkspace}) {
       section.querySelector('[data-bucket="blocked"]')?.click();
       return;
     }
+    if(ui.loading)return;
     if(action==='pick'){
       ui.pick=button.dataset.pick;
-      const open=['day-plan','day-inbox'].filter(k=>query('[data-'+k+']')?.open);
-      const plan=query('[name=instruction]')?.value;
-      paint();
-      for(const k of open)query('[data-'+k+']').open=true;
-      if(plan!=null&&query('[name=instruction]'))query('[name=instruction]').value=plan;
+      paint(rememberDesk());
       query('[data-pick][aria-pressed=true]')?.focus({preventScroll:true});
       return;
     }
-    const row=today.choices.find(r=>r.id===query('[data-current]')?.dataset.current);
+    const compare=action==='compare';
+    const row=compare?(canCompare(autopilot,today)&&{id:today.comparisonFor}):today.choices.find(r=>r.id===query('[data-current]')?.dataset.current);
     if(!row||getState().account!==today.account||today.revision!==autopilot.revision)return void load(true,true);
     if(action==='watch')return playToday(host,row,signal);
-    if(!['revise','queue','draft'].includes(action))return;
-    const status=query('[data-today-status]');
+    if(!['revise','queue','draft','compare'].includes(action))return;
+    const status=query('[data-today-status]')||button;
     const refresh=query('[data-refresh]');
     ui.saving=true;
     clearTimeout(timer);
-    const controls=[...host.querySelectorAll('.td-stage button:not(:disabled),[data-refresh]:not(:disabled)')];
+    const controls=[...host.querySelectorAll('.td-stage button:not(:disabled),[data-today=compare]:not(:disabled),[data-refresh]:not(:disabled)')];
     controls.forEach(b=>b.disabled=true);
-    status.textContent=action==='revise'?'正在根据预审建议改写标题和文案，原版会保留…':'正在核对原稿和成片，请稍候…';
+    status.textContent=compare?'正在准备双画面实机番外…':action==='revise'?'正在根据预审建议改写标题和文案，原版会保留…':'正在核对原稿和成片，请稍候…';
     let reload=false;
     try{
       const result=await decideToday(today,row,action,signal);
       if(signal.aborted)return;
-      ui.pick=result.stage==='revising'?result.id:'';
+      ui.pick=['creating','revising'].includes(result.stage)?result.id:'';
       notify(result.message||(result.method==='rules'?'已用本地规则改稿，正在制作新版。':'正在制作新版本，完成后自动显示。'));
       reload=true;
     }catch(e){
@@ -254,13 +333,27 @@ export function createEditorial({getState,notify,refreshWorkspace}) {
       if(host?.isConnected && page!=='tools') paint();
     }});
   }
+  function changeDeskPage(section, number) {
+    if (page !== 'home' || !pulse || !Number.isSafeInteger(number) || number < 1) return;
+    const review = section === 'review';
+    if (!review && section !== 'agenda') return;
+    ui[review ? 'reviewPage' : 'agendaPage'] = number;
+    const selector = review ? '.pulse-review' : '.pulse-calendar';
+    query(selector).outerHTML = review ? attentionPanel(pulse,ui.expanded,ui.bucket,number)
+      : calendarPanel(pulse,ui.dayIndex,number);
+    const panel = query(selector);
+    panel.querySelector(review ? '.pulse-attention' : '.pulse-agenda-row')?.focus({preventScroll:true});
+    panel.scrollIntoView({block:'start'});
+  }
   async function onClick(event) {
     const button=event.target.closest('button');
     if(!button) return;
     const d=button.dataset;
     if(page==='home'&&d.today)return onToday(button);
     if('refresh' in d) return load(true);
+    if(d.pulsePage)return changeDeskPage(d.pulseTarget,Number(d.pulsePage));
     if(page==='home' && (d.bucket || 'expand' in d)){
+      ui.reviewPage=1;
       if(d.bucket){ui.bucket=d.bucket;ui.expanded=false;}
       else ui.expanded=!ui.expanded;
       query('.pulse-review').outerHTML=attentionPanel(pulse,ui.expanded,ui.bucket);
@@ -269,7 +362,7 @@ export function createEditorial({getState,notify,refreshWorkspace}) {
       return;
     }
     if(page==='home' && 'dayIndex' in d){
-      ui.dayIndex=+d.dayIndex;
+      ui.dayIndex=+d.dayIndex;ui.agendaPage=1;
       query('.pulse-calendar').outerHTML=calendarPanel(pulse,ui.dayIndex);
       query('.pulse-day[aria-selected="true"]')?.focus({preventScroll:true});
       query('.pulse-calendar').scrollIntoView({block:'nearest'});
@@ -303,9 +396,13 @@ export function createEditorial({getState,notify,refreshWorkspace}) {
     host=document.getElementById('df-workspace');
     if(!host) return;
     page=current;
-    if(page==='home'){ui.bucket='all';ui.expanded=false;ui.dayIndex=0;ui.pick='';ui.saving=false;}
+    if(page==='home'){ui.bucket='all';ui.expanded=false;ui.dayIndex=0;ui.agendaPage=1;ui.reviewPage=1;ui.pick='';ui.saving=false;}
     snapshot=null;
     host.onclick=onClick;
+    host.onchange=e=>{
+      const target=e.target.dataset.pulseJump;
+      if(target)changeDeskPage(target,Number(e.target.value));
+    };
     host.onfocusin=e=>{if(e.target.name==='instruction'&&e.target.value==='帮我安排明天的内容')e.target.select();};
     host.oninput=e=>{
       if(!e.target.matches('[data-query]'))return;
@@ -314,5 +411,7 @@ export function createEditorial({getState,notify,refreshWorkspace}) {
     };
     if(page!=='tools') void load();
   }
-  return {start,mount,unmount,edit};
+  return {start,mount,unmount,edit,refreshHome:()=>{
+    if(page==='home'&&host?.isConnected&&!ui.saving&&!ui.loading)void load(true,true);
+  }};
 }

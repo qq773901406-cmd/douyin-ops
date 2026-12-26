@@ -2,10 +2,13 @@ import {createServer} from 'node:http';
 import {networkInterfaces} from 'node:os';
 import {isIPv4} from 'node:net';
 import {readFile} from 'node:fs/promises';
+import {finished} from 'node:stream/promises';
 import {createHmac,randomBytes,randomInt,timingSafeEqual} from 'node:crypto';
 import {phoneQr} from './phone-qr.mjs';
+import {compactThreshold,phoneVideoPreview} from './phone-video.mjs';
+import {readCreatorPickup} from './douyin-creator-package.mjs';
 
-const pairMs=2*60_000, reviewMs=15*60_000;
+const pairMs=2*60_000, reviewMs=15*60_000, pickupMs=5*60_000;
 const files=new Map([
   ['/', ['phone.html','text/html; charset=utf-8']],
   ['/phone.js',['phone.js','text/javascript; charset=utf-8']],
@@ -70,14 +73,15 @@ async function body(req,keys){
   if(!input||typeof input!=='object'||Array.isArray(input)||Object.keys(input).some(k=>!keys.includes(k)))throw fail(400,'请求参数无效。');
   return input;
 }
-const signedRevision=(s,revision)=>createHmac('sha256',s.token).update(String(revision)).digest('base64url');
-const pending=(s,ledger)=>ledger.value.runs.filter(r=>r.account===s.account&&r.status==='review'&&validId(r.id)&&r.content);
+const signedRevision=(s,ledger)=>createHmac('sha256',s.token).update(JSON.stringify([ledger.revision,ledger.since])).digest('base64url');
+const pending=(s,ledger)=>ledger.value.runs.filter(r=>r.account===s.account&&r.status==='review'&&validId(r.id)&&r.content&&
+  (!ledger.since||!r.day||r.day>=ledger.since||Date.parse(r.finishedAt)>=Date.parse(ledger.since+'T00:00:00+08:00')));
 function summary(s,ledger,advice){
   const growth=ledger.value.growth?.find(g=>g.account===s.account);
   const advisor=advice?.account===s.account?advice:null;
   const week=growth?.weeks?.at(-1)??advisor?.weekly;
   return {
-    account:s.account,revision:signedRevision(s,ledger.revision),
+    account:s.account,revision:signedRevision(s,ledger),
     week:week?.end?{end:small(week.end,10),plays:count(week.plays),visits:count(week.visits),net:Number.isSafeInteger(week.net)?week.net:null}:null,
     advice:advisor?.decision?{title:small(advisor.decision.title),reason:small(advisor.decision.reason,220),hook:small(advisor.decision.hook,120)}:null,
     works:Array.isArray(advisor?.works)?advisor.works.slice(0,3).map(row=>({
@@ -100,13 +104,50 @@ function summary(s,ledger,advice){
 
 // An independent, short-lived HTTP server. No main-server routing, cookies,
 // filesystem parameters, browser credentials or platform methods are reachable.
-export function createPhoneReview({autopilot,workspace,advisor,now=Date.now,networks=phoneNetworks}){
+export function createPhoneReview({autopilot,workspace,advisor,now=Date.now,networks=phoneNetworks,preview=phoneVideoPreview}){
   let active=null,starting=false;
   const account=async()=>(await workspace.read()).value.account;
+  const records=async s=>{
+    const [ledger,since]=await Promise.all([autopilot.store.read(),autopilot.reviewSince?.(s.account)]);
+    return {value:ledger.value,revision:ledger.revision,since:since||''};
+  };
+  function forgetPreview(s){
+    s.cached?.controller.abort();
+    delete s.cached;
+  }
+  async function compact(s,run,bytes){
+    if(bytes.length<compactThreshold)return bytes;
+    const key=run.id+':'+run.checksums.video;
+    if(s.cached?.key!==key){
+      forgetPreview(s);
+      const controller=new AbortController();
+      const result=Promise.resolve().then(()=>preview(bytes,controller.signal)).catch(()=>null);
+      s.cached={key,controller,result};
+    }
+    const cached=s.cached,copy=await cached.result;
+    if(cached!==s.cached||!live(s))throw unavailable();
+    return Buffer.isBuffer(copy)&&copy.length>0&&copy.length<bytes.length?copy:bytes;
+  }
+  async function prepareFirst(s){
+    // Only after the user explicitly opened pairing on the computer. There
+    // is still no media delivery until the paired phone asks for this draft.
+    const ledger=await records(s);
+    const first=pending(s,ledger)[0];
+    if(!first||!live(s)||s.cached||!/^[0-9a-f]{64}$/.test(first.checksums?.video||''))return;
+    await ensure(s);
+    const {bytes}=await autopilot.file(first.id,'video',first.checksums.video);
+    if(!live(s)||s.cached||bytes.length<compactThreshold)return;
+    const latest=await records(s);
+    if(latest.revision!==ledger.revision||latest.since!==ledger.since)return;
+    await ensure(s);
+    if(!s.cached)await compact(s,first,bytes);
+  }
   function close(s=active){
     if(!s||s!==active)return;
     active=null;
     clearInterval(s.timer);
+    forgetPreview(s);
+    s.transfer?.abort();
     s.key=s.pin=s.token='';
     s.server.close();
     s.server.closeAllConnections();
@@ -115,18 +156,43 @@ export function createPhoneReview({autopilot,workspace,advisor,now=Date.now,netw
     return s===active&&s.expires>now();
   }
   async function ensure(s){
-    if(!live(s)||await account()!==s.account||!live(s)){
+    if(!live(s)||await account()!==s.account||
+        (s.pickup&&(await autopilot.automation.store.read()).revision!==s.pickup.revision)||!live(s)){
       close(s);
       throw denied();
     }
   }
   const ttl=s=>Math.max(0,s.expires-now());
   async function inbox(s){
-    const ledger=await autopilot.store.read();
+    const ledger=await records(s);
     let advice;
     try{if(advisor)advice=await advisor.snapshot();}catch{/* Optional local insights are independent of the review ledger. */}
     await ensure(s);
     return {ok:true,ttl:ttl(s),...summary(s,ledger,advice)};
+  }
+  async function pickupRequest(s,res,kind){
+    if(s.transfer)throw fail(429,'请等本次取件结束。');
+    if(kind!==undefined&&!['video','poster'].includes(kind))throw unavailable();
+    const controller=s.transfer=new AbortController();
+    const stop=()=>controller.abort();
+    res.once('close',stop);
+    try{
+      const {info,bytes}=await readCreatorPickup(autopilot,{...s.pickup,kind},controller.signal);
+      await ensure(s);
+      if(controller.signal.aborted)return;
+      if(!kind)return json(res,200,{ok:true,ttl:ttl(s),pickup:info});
+      res.writeHead(200,{'Content-Type':kind==='video'?'video/mp4':'image/png','Content-Length':bytes.length});
+      res.end(bytes);
+      await finished(res,{cleanup:true});
+    }catch(e){
+      if(controller.signal.aborted)return;
+      if(e.status===429)throw fail(429,'素材正在核对，请稍后再试。');
+      res.once('finish',()=>close(s));
+      throw fail(409,'取件内容有变化，请在电脑重新核对。');
+    }finally{
+      res.off('close',stop);
+      s.transfer=null;
+    }
   }
   async function handle(s,req,res){
     res.setHeader('Cache-Control','private, no-store');
@@ -145,7 +211,8 @@ export function createPhoneReview({autopilot,workspace,advisor,now=Date.now,netw
       res.writeHead(200,{'Content-Type':type});
       return res.end(bytes);
     }
-    if(req.method!=='POST'||!['/pair','/inbox','/media','/review','/leave','/ping'].includes(route))throw fail(404,'无此功能。');
+    if(req.method!=='POST'||!['/pair','/inbox','/leave','/ping',...(s.pickup?['/take']:['/media','/review'])].includes(route))
+      throw fail(404,'无此功能。');
     if(route==='/pair'){
       const {code}=await body(req,['code']);
       await ensure(s);
@@ -157,21 +224,27 @@ export function createPhoneReview({autopilot,workspace,advisor,now=Date.now,netw
       s.peer=peer;
       s.pin=s.key='';
       s.token=randomBytes(32).toString('base64url');
-      s.expires=now()+reviewMs;
+      s.expires=now()+(s.pickup?pickupMs:reviewMs);
       return json(res,200,{ok:true,token:s.token,ttl:ttl(s)});
     }
     if(!s.peer||!s.token||!same(req.headers.authorization,'Bearer '+s.token))throw denied();
-    const input=await body(req,route==='/media'?['id','kind','revision']:route==='/review'?['id','decision','note','revision']:[]);
+    const input=await body(req,route==='/media'?['id','kind','revision']:route==='/review'?['id','decision','note','revision']:
+      route==='/take'?['kind']:[]);
     await ensure(s);
     if(route==='/ping')return json(res,200,{ok:true,ttl:ttl(s)});
     if(route==='/leave'){
       res.once('finish',()=>close(s));
       return json(res,200,{ok:true});
     }
+    if(s.pickup){
+      if(route==='/inbox')return pickupRequest(s,res);
+      if(route==='/take'&&['video','poster'].includes(input.kind))return pickupRequest(s,res,input.kind);
+      throw fail(400,'请选择原片或封面。');
+    }
     if(route==='/inbox')return json(res,200,await inbox(s));
-    const ledger=await autopilot.store.read();
+    const ledger=await records(s);
     const run=pending(s,ledger).find(r=>r.id===input.id);
-    if(!run||!same(input.revision,signedRevision(s,ledger.revision)))throw unavailable();
+    if(!run||!same(input.revision,signedRevision(s,ledger)))throw unavailable();
     if(route==='/media'){
       if(!['poster','video'].includes(input.kind)||!run.checksums?.[input.kind])throw unavailable();
       if(s.media>=2)throw fail(429,'正在读取素材，请稍后重试。');
@@ -179,9 +252,14 @@ export function createPhoneReview({autopilot,workspace,advisor,now=Date.now,netw
       try{
         const {bytes}=await autopilot.file(run.id,input.kind,run.checksums[input.kind]);
         await ensure(s);
-        if((await autopilot.store.read()).revision!==ledger.revision||!live(s))throw unavailable();
-        res.writeHead(200,{'Content-Type':input.kind==='video'?'video/mp4':'image/png','Content-Length':bytes.length});
-        return res.end(bytes);
+        const video=input.kind==='video';
+        const payload=video&&req.headers['x-doufeng-preview']==='compact'?await compact(s,run,bytes):bytes;
+        const latest=await records(s);
+        await ensure(s);
+        if(!same(input.revision,signedRevision(s,latest)))throw unavailable();
+        res.writeHead(200,{'Content-Type':video?'video/mp4':'image/png','Content-Length':payload.length,
+          ...(video?{'X-Doufeng-Preview':payload===bytes?'original':'compact','X-Doufeng-Original-Size':bytes.length}:{})});
+        return res.end(payload);
       }finally{s.media--;}
     }
     if(!['accept','reject'].includes(input.decision)||typeof input.note!=='string'||input.note.length>500)throw fail(400,'请检查审稿选项或意见。');
@@ -193,13 +271,14 @@ export function createPhoneReview({autopilot,workspace,advisor,now=Date.now,netw
       const {value}=await autopilot.store.read();
       const updated=value.runs.find(r=>r.id===run.id&&r.account===s.account);
       if(updated?.status!==(input.decision==='accept'?'accepted':'rejected'))throw unavailableResult();
+      forgetPreview(s);
       return json(res,200,await inbox(s));
     }catch(e){
       if([409,428].includes(e.status))throw unavailable();
       throw unavailableResult();
     }finally{s.busy=false;}
   }
-  async function open(input){
+  async function open(input,pickup=false){
     if(starting||active)throw fail(409,'已有配对，请先关闭。');
     starting=true;
     try{
@@ -208,6 +287,18 @@ export function createPhoneReview({autopilot,workspace,advisor,now=Date.now,netw
       if(!owner||input.account!==owner||!network||input.consent!==true)throw fail(400,'请确认当前账号和可信的家庭网络。');
       const s={account:owner,network,key:randomBytes(16).toString('base64url'),pin:String(randomInt(10000000,100000000)),
         attempts:0,peer:'',token:'',media:0,busy:false,expires:now()+pairMs};
+      if(pickup){
+        if(!validId(input.id)||typeof input.revision!=='string'||!input.revision)throw unavailable();
+        const ticket={id:input.id,revision:input.revision,account:owner};
+        try{
+          const {stamp}=await readCreatorPickup(autopilot,ticket,AbortSignal.timeout(30_000));
+          s.pickup={...ticket,stamp};
+        }catch(e){
+          if(e.status===429)throw fail(429,'素材正在核对，请稍后再试。');
+          throw fail(409,'无法核对当前送审稿，请重新打开预览。');
+        }
+        if(await account()!==owner)throw unavailable();
+      }
       s.server=createServer({requestTimeout:12_000,headersTimeout:8_000,keepAliveTimeout:4_000,maxHeaderSize:8192},
         (req,res)=>{void handle(s,req,res).catch(e=>error(res,e));});
       s.server.maxConnections=12;
@@ -227,6 +318,7 @@ export function createPhoneReview({autopilot,workspace,advisor,now=Date.now,netw
         void ensure(s).catch(()=>close(s)).finally(()=>{s.checking=false;});
       },2000);
       s.timer.unref();
+      if(!s.pickup)void prepareFirst(s).catch(()=>{}); // Foreground requests validate again.
     }finally{starting=false;}
   }
   async function status(){
@@ -235,6 +327,7 @@ export function createPhoneReview({autopilot,workspace,advisor,now=Date.now,netw
     if(s&&(!live(s)||owner!==s.account))close(s);
     if(!active)return {ok:true,active:false,account:owner,networks:networks().map(({name,address})=>({name,address}))};
     return {ok:true,active:true,account:s.account,paired:!!s.peer,ttl:ttl(s),address:s.network.address,
+      ...(s.pickup?{pickupId:s.pickup.id}:{}),
       ...(!s.peer?{url:s.origin+'/',pin:s.pin,qr:phoneQr(s.origin+'/#'+s.key)}:{})};
   }
   async function local(req,res,url){
@@ -246,6 +339,7 @@ export function createPhoneReview({autopilot,workspace,advisor,now=Date.now,netw
       if(h['sec-fetch-site']&&h['sec-fetch-site']!=='same-origin')throw denied();
       const route=url.pathname.slice('/api/phone-review'.length);
       if(req.method==='POST'&&route==='/open')await open(await body(req,['address','account','consent']));
+        else if(req.method==='POST'&&route==='/pickup')await open(await body(req,['address','account','consent','id','revision']),true);
       else if(req.method==='POST'&&route==='/close'){await body(req,[]);close();}
       else if(req.method!=='GET'||route!=='')throw fail(404,'无此功能。');
       json(res,200,await status());

@@ -2,14 +2,17 @@ import { spawn } from 'node:child_process';
 import { constants } from 'node:fs';
 import { Agent as HttpsAgent, request as httpsRequest } from 'node:https';
 import { Readable } from 'node:stream';
-import { mkdir, readFile, writeFile, stat, realpath, copyFile, open } from 'node:fs/promises';
+import { mkdir, readFile, writeFile, stat, realpath, copyFile, open, lstat } from 'node:fs/promises';
 import { createHash, randomUUID } from 'node:crypto';
-import { join, resolve, extname, isAbsolute } from 'node:path';
+import { isDeepStrictEqual } from 'node:util';
+import { join, resolve, extname, isAbsolute, relative, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { JsonStore } from '../workbuddy/connector/lib/json-store.mjs';
 import { newVideo, newShot } from '../workbuddy/connector/lib/video-projects.mjs';
 import { buildNewsVideoMetadata, selectNewsForVideo } from './news-video.mjs';
 import { collectNews, validateNewsSettings } from './news-source.mjs';
+import { checkLocalEdit, frameCount, localInput, progressOptions, renderLocalEdit, sourceDeclaration } from './local-edit.mjs';
+import { checkedProject } from './studio-assembly.mjs';
 import { productVideoPython } from './product-video.mjs';
 import { productVideoText } from '../workbuddy/connector/lib/shop-copy.mjs';
 import { hashFile, isInside } from '../lib/fs-utils.mjs';
@@ -226,16 +229,23 @@ export class MediaAutomation {
   }
   async inspectMedia(asset, ffmpeg, context) {
     if (this.ffprobeAvailable !== false) {
-      return JSON.parse((await this.command(['-v', 'error', '-show_streams', '-show_format', '-of', 'json', asset], context, 30000, this.ffprobe)).stdout);
+      return JSON.parse((await this.command(['-v', 'error', ...localInput, '-show_streams', '-show_format', '-of', 'json', asset], context, 30000, this.ffprobe)).stdout);
     }
     // imageio-ffmpeg bundles ffmpeg but not ffprobe. Decode a real frame and read
     // FFmpeg's stream report; missing ffprobe alone must not block local renders.
-    const result = await this.command(['-hide_banner', '-i', asset, '-map', '0:v:0', '-frames:v', '1', '-f', 'null', '-'], context, 30000, ffmpeg);
+    const result = await this.command(['-nostdin', '-hide_banner', ...localInput, '-i', asset, '-map', '0:V:0',
+      '-vf', 'showinfo=checksum=0', '-frames:v', '1', '-fps_mode','passthrough', '-f', 'null', '-'], context, 30000, ffmpeg);
     const report = result.stderr, duration = report.match(/^\s*Duration:\s*(\d+):(\d+):(\d+(?:\.\d+)?)/m);
-    const line = report.split(/\r?\n/).find(row => /^\s*Stream #\d+:\d+.*Video:/.test(row));
+    const line = report.split(/\r?\n/).find(row => /^\s*Stream #\d+:\d+.*Video:/.test(row) && !row.includes('(attached pic)'));
     const dimensions = line?.match(/[, ](\d{2,6})x(\d{2,6})(?:[ ,\[]|$)/);
     if (!duration || !dimensions) throw fail('FFmpeg 已执行，但无法确认媒体时长和视频尺寸。');
-    return { format: { duration: Number(duration[1]) * 3600 + Number(duration[2]) * 60 + Number(duration[3]) }, streams: [{ codec_type: 'video', width: Number(dimensions[1]), height: Number(dimensions[2]) }, ...(/^\s*Stream #\d+:\d+.*Audio:/m.test(report) ? [{ codec_type: 'audio' }] : [])] };
+    // FFmpeg has already subtracted the input start time. Preserve the
+    // first picture's remaining offset when the audio track starts earlier.
+    const first = report.match(/^\[Parsed_showinfo_\d+ @ [^\]]+\]\s+n:\s*0\s+pts:\s*-?\d+\s+pts_time:\s*([-+.\deE]+)/mu);
+    const offset = Number(first?.[1]);
+    const audio = /^\s*Stream #\d+:\d+.*Audio:/m.test(report);
+    if (audio && !Number.isFinite(offset)) throw fail('FFmpeg 未能确认画面与声音的起始位置。');
+    return { format: { start_time:0, duration: Number(duration[1]) * 3600 + Number(duration[2]) * 60 + Number(duration[3]) }, streams: [{ codec_type: 'video', start_time:offset || 0, width: Number(dimensions[1]), height: Number(dimensions[2]) }, ...(audio ? [{ codec_type: 'audio' }] : [])] };
   }
   async readiness(context = {}) {
     const result = { local: false, wan: false, ffprobe: false, checkedAt: timestamp(), errors: [] };
@@ -256,35 +266,167 @@ export class MediaAutomation {
     return result;
   }
   async check(context = {}) { return this.readiness(context); }
-  async mediaByPath(input) {
+  // Ordinary uploads and daily videos never need the production ledger.
+  // Only touch a file after matching its exact job and expected output path.
+  async archivedMedia(input, { taskId, account }={}) {
     const requested = typeof input === 'string' ? input : input?.path;
-    if (typeof requested !== 'string' || !isAbsolute(requested)) return null;
-    let actual; try { actual = await realpath(requested); } catch (error) { if (error.code === 'ENOENT') return null; throw error; }
-    const records = (await this.store.read()).value.jobs;
-    for (const record of records.filter(j => j.status === 'completed' && j.asset)) {
-      let saved; try { saved = await realpath(record.asset); } catch (error) { if (error.code === 'ENOENT') continue; throw error; }
-      if (actual === saved) {
-        if (await hashFile(actual) !== record.media.sha256) throw fail('已归档成片校验不一致，停止预览。');
-        return { directory: await realpath(record.directory), path: actual };
+    if (typeof requested !== 'string' || requested.length > 5000 || requested.includes('\0') || !isAbsolute(requested))
+      return null;
+    const jobsRoot = join(this.directory, 'jobs');
+    const rel = relative(jobsRoot, requested);
+    const [id, ...tail] = rel.split(sep);
+    if (!/^[a-zA-Z0-9_-]+$/.test(id) || isAbsolute(rel) || tail.at(-1) !== 'video.mp4'
+      || !(tail.length === 1 || tail.length === 2 && ['wan','wan-recovery'].includes(tail[0]))) return null;
+    const records = (await this.store.read()).value.jobs.filter(job => job?.id === id);
+    if (!records.length) return null;
+    const [record] = records;
+    if (taskId !== undefined && (!taskId || record.taskId !== taskId ||
+        record.workspaceAccount !== undefined && account !== record.workspaceAccount))
+      throw fail('成片的制作任务或工作区不匹配，请核对归档记录。');
+    const suffix = record.kind === 'wan' ? 'wan' : record.kind === 'wanRecover' ? 'wan-recovery' : '';
+    const directory = join(jobsRoot, id, suffix), asset = join(directory, 'video.mp4');
+    if (relative(asset, requested) || record.status !== 'completed') return null;
+    if (records.length !== 1 || typeof record.directory !== 'string' || !isAbsolute(record.directory) ||
+        relative(directory, record.directory) || typeof record.asset !== 'string' || !isAbsolute(record.asset) ||
+        relative(asset, record.asset) || !/^[a-f0-9]{64}$/.test(record.media?.sha256 || ''))
+      throw fail('成片归档记录不一致，停止预览。');
+    try {
+      // Reject directory junctions before resolving through them. Windows may
+      // report an opaque realpath error for a junction created via an 8.3 alias.
+      for (const part of [this.directory, jobsRoot, join(jobsRoot,id), ...(suffix ? [directory] : [])]) {
+        if (!(await lstat(part)).isDirectory()) throw fail('成片文件位置发生变化，停止预览。');
       }
+      if (!(await lstat(asset)).isFile()) throw fail('成片文件位置发生变化，停止预览。');
+      const root = await realpath(this.directory);
+      const actual = await realpath(asset), expected = join(root,'jobs',id,suffix);
+      if (relative(join(expected,'video.mp4'),actual))
+        throw fail('成片文件位置发生变化，停止预览。');
+      return { directory:expected, path:actual, sha256:record.media.sha256, size:record.media.bytes };
+    } catch (error) {
+      if (error.code === 'ENOENT') throw Object.assign(fail('成片已被移动或删除，请核对原任务。'),{ status:404 });
+      throw error;
     }
-    return null;
   }
-  async verifyMedia(asset, ffmpeg, context) {
+  async mediaByPath(input) {
+    const record = await this.archivedMedia(input);
+    if (!record) return null;
+    if (await hashFile(record.path) !== record.sha256) throw fail('已归档成片校验不一致，停止预览。');
+    return { directory:record.directory, path:record.path };
+  }
+  async verifyMedia(asset, ffmpeg, context, { edit = false } = {}) {
     const info = await stat(asset);
     if (!info.isFile() || info.size < 32 || info.size > 1024 ** 3) throw fail('输出媒体为空或超过 1GB。');
-    const probe = await this.inspectMedia(asset, ffmpeg, context), video = probe.streams?.find(s => s.codec_type === 'video'), seconds = Number(probe.format?.duration || video?.duration);
+    const probe = await this.inspectMedia(asset, ffmpeg, context), video = probe.streams?.find(s => s.codec_type === 'video' && !s.disposition?.attached_pic), seconds = Number(probe.format?.duration || video?.duration);
     if (!video || !Number.isInteger(video.width) || !Number.isInteger(video.height) || video.width < 16 || video.height < 16 || !Number.isFinite(seconds) || seconds <= 0 || seconds > 120) throw fail('ffprobe 未确认有效视频轨、尺寸与 0–120 秒时长。');
-    await this.command(['-v', 'error', '-xerror', '-i', asset, '-map', '0:v:0', '-f', 'null', '-'], context, 180000, ffmpeg);
-    return { width: video.width, height: video.height, seconds, bytes: info.size, sha256: await hashFile(asset), checkedAt: timestamp(), decoded: true };
+    const audio = probe.streams.some(s => s.codec_type === 'audio');
+    const measure = edit && audio;
+    const result = await this.command(['-nostdin','-hide_banner','-v',measure?'info':'error','-xerror', ...(edit ? progressOptions : []),
+      ...localInput,'-i',asset,'-map','0:V:0','-map','0:a:0?',...(measure ? [
+        '-fps_mode','passthrough','-af','aresample=48000,astats=metadata=0:reset=0:measure_perchannel=none:measure_overall=Number_of_samples'
+      ] : []),'-f','null','-'],context,180000,ffmpeg);
+    // Count decoded samples, not the duration in the container. A damaged
+    // AAC track can stop early even when decoding exits successfully.
+    const audioSamples = measure ? Number(result.stderr?.match(/^\[Parsed_astats_\d+ @ [^\]]+\]\s+Number of samples:\s*(\d+)\s*$/mu)?.[1]) : 0;
+    return { width:video.width, height:video.height, seconds, bytes:info.size, sha256:await hashFile(asset,{ signal:context.signal }),
+      ...(edit ? {frames:frameCount(result),audio,audioSamples} : {}), checkedAt:timestamp(), decoded:true };
   }
-  async archive(record) {
+  async assertAccount(account) {
+    if (account!==undefined && (await this.workspace?.read())?.value?.account!==account)
+      throw fail('工作区账号已变化，已停止当前制作。请在原工作区核实成片。');
+  }
+  // A local assembly can finish encoding before its workspace write. Only
+  // inspect the precise job directory assigned to this task and run. Never
+  // use a retry as a way of handling an output we cannot account for.
+  async studioResult(task,run) {
+    if (!run || task.kind!=='media.studio' || task.id!==run.taskId || run.kind!==task.kind ||
+        !isDeepStrictEqual(task.input,run.input) || !task.readOnly || !run.readOnly)
+      throw fail('分镜任务回执不一致，请查看原任务。');
+    const id=digest(['edit',task.id,run.id]).slice(0,32);
+    const directory=join(this.directory,'jobs',id), asset=join(directory,'video.mp4');
+    const {value}=await this.store.read();
+    const matches=value.jobs.filter(row=>row.id===id || row.taskId===task.id || row.runId===run.id);
+    const [job]=matches;
+    if (matches.length>1 || job && (job.kind!=='edit' || job.id!==id || job.taskId!==task.id ||
+        job.runId!==run.id || job.directory!==directory || job.workspaceAccount!==task.input.account ||
+        job.platform!=='douyin' || job.submitIntentAt || job.studioRef && !isDeepStrictEqual(job.studioRef,task.input)))
+      throw fail('本机成片记录与项目不一致，请查看原任务。');
+    const output=await lstat(asset).catch(error=>{if (error.code!=='ENOENT') throw error; return null;});
+    if (!output && (!job || ['cancelled','requires_action','failed'].includes(job.status) && !job.asset && !job.media))
+      return {action:'retry'};
+    if (job?.status!=='completed' || job.asset!==asset || !output?.isFile() || !job.studioRef ||
+        output.size!==job.media?.bytes || !job.media?.decoded || !job.media.audio || !job.media.frames ||
+        !/^[a-f0-9]{64}$/u.test(job.media.sha256) || job.editVerification?.projectId!==task.input.projectId ||
+        job.editVerification.frames!==job.media.frames ||
+        await realpath(asset)!==join(await realpath(this.directory),'jobs',id,'video.mp4'))
+      return {};
+    return {action:'restore',job};
+  }
+  async restoreStudio({task,run,ref,revision}) {
+    const {action,job}=await this.studioResult(task,run);
+    if (action!=='restore' || job.studioRef.key!==ref.key || job.studioRef.account!==ref.account ||
+        job.studioRef.projectId!==ref.projectId)
+      throw fail('找不到此项目已核验的合成结果，未重新制作。');
+    const {value}=await this.workspace.read();
+    const project=checkedProject(value,ref);
+    const shots=job.editVerification.shots;
+    if (shots?.length!==project.shots.length || project.shots.some((s,i)=>{
+      const observed=shots[i];
+      const cut=s.cut ? {startFrame:s.cut.startFrame,endFrame:s.cut.endFrame} : undefined;
+      return !s.localVideo?.sha256 || observed?.sha256!==s.localVideo.sha256 || !isDeepStrictEqual(observed.cut,cut);
+    })) throw fail('原合成结果的选段与当前项目不一致，未归档。');
+    if (await hashFile(job.asset)!==job.media.sha256)
+      throw fail('原成片已变化，未归档或重新制作。');
+    const result=await this.archive({...job,studioRef:ref},revision);
+    await this.store.update(state=>{
+      const row=state.jobs.find(j=>j.id===job.id);
+      if (row?.status!=='completed' || row.media?.sha256!==job.media.sha256 || row.taskId!==job.taskId)
+        throw fail('原制作记录发生变化，请核对草稿。');
+      row.archiveRestoredAt??=timestamp();
+    });
+    return result;
+  }
+  async archive(record,revision) {
     if (!this.workspace) throw fail('工作区存储未连接，成片已保留但尚未归档。');
     const videoId = `media-${record.id}`, draftId = `media-draft-${record.id}`, at = timestamp(), wan = ['wan', 'wanRecover'].includes(record.kind);
+    const { width, height, seconds:duration, sha256, bytes:size } = record.media;
+    const aiGenerated = wan || record.contentDeclaration === 'ai-generated';
+    const declaration = aiGenerated ? 'ai-generated' : record.contentDeclaration;
+    const fileName = record.title.replace(/[\\/:*?"<>|\u0000-\u001f\u007f]/gu, '-').slice(0,170) + '.mp4';
+    const file = { asset:record.asset, sourceMediaTaskId:record.taskId,
+      localVideo:{ path:record.asset, fileName, sha256, size, width, height, duration },
+      ...(declaration ? { contentDeclaration:declaration } : {}), ...(aiGenerated ? {aiGenerated:true} : {}) };
     await this.workspace.update(state => {
-      if (!state.videos.some(v => v.id === videoId)) state.videos.push({ ...newVideo(), id: videoId, title: record.title, subject: record.title, asset: record.asset, status: 'completed', ratio: record.ratio || '9:16', provider: wan ? '免费 Wan2.2 公共 Space' : record.kind === 'edit' ? '本地镜头拼接与规格统一' : '本地静音图卡字幕', budget: 'free', cost: '0', notes: '已通过媒体轨道与完整解码检查；画面质量、版权和发布内容仍待检查。', ...(record.originalTaskId ? { originalTaskId: record.originalTaskId, originalMediaId: record.originalMediaId, downloadRecovery: true } : {}), createdAt: at, updatedAt: at, shots: [newShot({ seconds: Math.max(1, Math.round(record.media.seconds)), action: record.caption || record.title, asset: record.asset, reviewStatus: 'pending' })] });
-      if (!state.drafts.some(d => d.id === draftId)) state.drafts.push({ id: draftId, sourceVideoId: videoId, sourceMediaTaskId: record.taskId, ...(record.originalTaskId ? { originalWanTaskId: record.originalTaskId, originalMediaId: record.originalMediaId, downloadRecovery: true } : {}), platform: record.platform, pubTitle: record.title, title: record.title, caption: record.caption, asset: record.asset, format: '视频', status: '待检查', aiGenerated: wan, createdAt: at, updatedAt: at });
-    });
+      if (record.workspaceAccount!==undefined && record.workspaceAccount!==state.account)
+        throw fail('工作区账号已变化，成片已保留，未归档到其他账号。');
+      if (record.studioRef) checkedProject(state,record.studioRef);
+      if (state.trash?.some(entry=>entry.collection==='videos' && entry.item.id===videoId ||
+        entry.collection==='drafts' && entry.item.id===draftId))
+        throw fail('原制作项目或草稿在回收站，请先核对原记录，未重复建稿。');
+      const previous=state.videos.find(v=>v.id===videoId), prior=state.drafts.find(d=>d.id===draftId);
+      for (const row of [previous,prior]) if (row && (row.asset!==record.asset ||
+          row.sourceMediaTaskId!==record.taskId || row.localVideo?.path!==record.asset || row.localVideo?.sha256!==sha256 ||
+          declaration && row.contentDeclaration!==declaration || aiGenerated && !row.aiGenerated))
+        throw fail('已归档的原稿或成片已变化，未覆盖原记录。');
+      if (prior && (prior.sourceVideoId!==videoId || prior.platform!==record.platform || prior.format!=='视频'))
+        throw fail('原草稿的平台或视频关联已变化，请核对原记录。');
+      if (!!previous!==!!prior)
+        throw fail('原成片或关联草稿已被移除，请先核对记录。');
+      if (!state.videos.some(v => v.id === videoId)) state.videos.push({
+        ...newVideo(), ...file, id:videoId, title:record.title, subject:record.title, status:'completed', ratio:record.ratio || '9:16',
+        provider:wan ? '免费 Wan2.2 公共 Space' : record.kind === 'edit' ? '本地镜头拼接与规格统一' : '本地静音图卡字幕',
+        budget:'free', cost:'0', notes:'已通过媒体轨道与完整解码检查。画面质量、版权和发布内容仍待检查。',
+        ...(record.editVerification ? { editVerification:record.editVerification } : {}),
+        ...(record.originalTaskId ? { originalTaskId:record.originalTaskId, originalMediaId:record.originalMediaId, downloadRecovery:true } : {}),
+        createdAt:at, updatedAt:at, shots:[newShot({ seconds:Math.max(1,Math.round(duration)), action:record.caption || record.title,
+          asset:record.asset, reviewStatus:'pending' })]
+      });
+      if (!state.drafts.some(d => d.id === draftId)) state.drafts.push({
+        ...file, id:draftId, sourceVideoId:videoId,
+        ...(record.originalTaskId ? { originalWanTaskId:record.originalTaskId, originalMediaId:record.originalMediaId, downloadRecovery:true } : {}),
+        platform:record.platform, pubTitle:record.title, title:record.title, caption:record.caption, format:'视频',
+        status:'待检查', aiGenerated, createdAt:at, updatedAt:at
+      });
+    },revision);
     return { summary: record.kind === 'wanRecover' ? '已恢复原 Wan 返回文件，完成实际媒体检查和草稿归档；未重新生成或发布。' : '视频制作、实际媒体检查和草稿归档完成；未发布。', videoId, draftId, asset: record.asset, media: record.media, receipt: record.recoveryReceipt || (record.kind === 'wan' ? join(record.directory, 'request.json') : this.store.path), ...(record.originalTaskId ? { originalTaskId: record.originalTaskId, originalMediaId: record.originalMediaId, originalReceipt: record.originalReceipt, downloadRecovery: true, remoteResubmitted: false } : {}), publicationSubmitted: false };
   }
   async downloadReturnedWanFile(file, target, context, attempt) {
@@ -382,6 +524,8 @@ export class MediaAutomation {
     if (observed.status === 'failed') throw Object.assign(fail(`原事件已明确返回失败：${observed.remoteFailure.message}`, 'remote_failed'),
       { terminalFailure: true, eventEvidence: observed.eventEvidence, remoteFailure: observed.remoteFailure });
     const { source, canonicalRoot, originalReceipt, originalHash, returned, file, eventEvidence } = observed;
+    const workspaceAccount=source.workspaceAccount ?? (await this.workspace?.read())?.value?.account;
+    await this.assertAccount(workspaceAccount);
     const id = digest(['wan-recovery', source.id, taskId]).slice(0, 32);
     const directory = join(this.directory, 'jobs', id, 'wan-recovery'), recoveryReceipt = join(directory, 'download-recovery.json'), asset = join(directory, 'video.mp4');
     const existing = (await this.store.read()).value.jobs.find(job => job.id === id);
@@ -391,7 +535,7 @@ export class MediaAutomation {
       throw fail('此恢复任务已有未完成或不一致的记录，请检查回执；不会覆盖原素材或自动重放。');
     }
     const ffmpeg = preparedFfmpeg || await this.probeTools(context);
-    const record = { id, kind: 'wanRecover', taskId, runId, directory, recoveryReceipt, originalTaskId: source.taskId, originalMediaId: source.id, originalReceipt, originalReceiptHash: originalHash, ...(eventEvidence ? { eventEvidence } : {}),
+    const record = { id, kind: 'wanRecover', taskId, runId, workspaceAccount, directory, recoveryReceipt, originalTaskId: source.taskId, originalMediaId: source.id, originalReceipt, originalReceiptHash: originalHash, ...(eventEvidence ? { eventEvidence } : {}),
       status: 'recovering', createdAt: timestamp(), platform: source.platform, automatic, remoteResubmitted: false, title: source.title || '免费 Wan 视频（恢复下载）', caption: source.caption || String(returned.parameters?.prompt || '').slice(0, 6000) };
     await this.store.update(state => { if (state.jobs.some(job => job.id === id)) throw fail('同一恢复任务已被认领。'); state.jobs.push(record); });
     const update = async fields => { const saved = await this.store.update(state => Object.assign(state.jobs.find(job => job.id === id), fields)); return saved.value.jobs.find(job => job.id === id); };
@@ -436,11 +580,14 @@ export class MediaAutomation {
   }
   async execute(kind, raw, context = {}) {
     let input = this.validate(kind, raw);
+    cancelled(context.signal);
+    const workspaceAccount=context.studio?.ref?.account ?? context.workspaceAccount ?? (await this.workspace?.read())?.value?.account;
     const taskId = text(context.task?.id, 200, '任务编号'), runId = text(context.runId, 200, '运行编号');
     // A remote generation task has one durable intent across all retries/restarts.
     const id = digest(kind === 'wan' ? ['wan', taskId] : [kind, taskId, runId]).slice(0, 32), inputHash = digest(raw);
     let existing = (await this.store.read()).value.jobs.find(j => j.id === id);
     if (existing) {
+      await this.assertAccount(existing.workspaceAccount);
       if (existing.inputHash !== inputHash) throw fail('同一制作任务的输入已变化，请新建任务。');
       if (existing.status === 'completed') {
         if (await hashFile(existing.asset) !== existing.media.sha256) throw fail('已归档视频发生变化，停止复用。');
@@ -467,17 +614,18 @@ export class MediaAutomation {
       if (kind === 'wan') await this.localImage(input.image);
       if (kind === 'product') for (const image of input.product.images) await this.localImage(image.path);
     } catch (error) { throw fail(`制作前检查未通过：${error.message}`, error.code === 'cancelled' ? 'cancelled' : 'requires_action'); }
+    await this.assertAccount(workspaceAccount);
     const directory = join(this.directory, 'jobs', id), outputDir = kind === 'wan' ? join(directory, 'wan') : directory, asset = join(outputDir, 'video.mp4');
     await this.store.update(state => {
       if (state.jobs.some(j => j.id === id)) throw fail('任务已有制作意图，不能并行提交。', kind === 'wan' ? 'uncertain' : 'requires_action');
-      state.jobs.push({ id, kind, taskId, runId, inputHash, directory: outputDir, status: 'preparing', createdAt: timestamp(), platform: input.platform, ratio: input.ratio || '9:16', ...(kind === 'wan' ? { title: input.title, caption: input.prompt, requestedDuration: input.duration } : {}) });
+      state.jobs.push({ id, kind, taskId, runId, workspaceAccount, inputHash, directory: outputDir, status: 'preparing', createdAt: timestamp(), platform: input.platform, ratio: input.ratio || '9:16', ...(kind === 'wan' ? { title: input.title, caption: input.prompt, requestedDuration: input.duration } : {}) });
     });
     const update = async fields => { const saved = await this.store.update(state => Object.assign(state.jobs.find(j => j.id === id), fields)); return saved.value.jobs.find(j => j.id === id); };
     await mkdir(directory, { recursive: true });
     try {
       cancelled(context.signal);
-      await context.reportProgress?.({ phase: 'rendering', message: kind === 'wan' ? '正在执行免费首帧生成；远端结果不明时不重试。' : '正在制作本地图卡与字幕。' });
-      let title, caption;
+      await context.reportProgress?.({ phase: 'rendering', message: kind === 'wan' ? '正在执行免费首帧生成；远端结果不明时不重试。' : kind === 'edit' ? '正在核对本机视频。' : '正在制作本地图卡与字幕。' });
+      let title, caption, edit;
       if (kind === 'wan') {
         const promptFile = join(directory, 'prompt.txt'); await writeFile(promptFile, input.prompt, { encoding: 'utf8', flag: 'wx' });
         const args = [join(this.projectRoot, 'tools/video_generation/free_wan.py'), '--image', input.image, '--prompt-file', promptFile, '--out-dir', outputDir, '--duration', String(input.duration), '--seed', String(input.seed)];
@@ -486,33 +634,23 @@ export class MediaAutomation {
         await this.command([...args, '--dry-run'], context);
         const deps = this.depsDir ? `;sys.path.append(${JSON.stringify(this.depsDir)})` : '';
         await this.command(['-c', `import sys${deps};import gradio_client;assert gradio_client.__version__=='2.7.2', 'gradio_client==2.7.2 required'`], context);
+        await this.assertAccount(workspaceAccount);
+        cancelled(context.signal);
         await update({ status: 'submitting', submitIntentAt: timestamp() });
         await this.command(args, context, 900000);
         const receipt = JSON.parse(await readFile(join(outputDir, 'request.json'), 'utf8'));
         if (receipt.status !== 'completed' || receipt.video_produced !== true || resolve(receipt.output_file || '') !== asset) throw fail('远端未提供已完成的媒体回执，禁止重复提交。', 'uncertain');
         title = input.title; caption = input.prompt;
       } else if (kind === 'edit') {
-        const [width, height] = input.ratio === '16:9' ? [1280, 720] : input.ratio === '1:1' ? [720, 720] : [720, 1280];
-        let total = 0; const sources = [];
-        for (const [index, path] of input.clipPaths.entries()) {
-          cancelled(context.signal);
-          if (!isAbsolute(path) || /^\\\\/.test(path)) throw fail('剪辑仅接受本机完整视频路径。');
-          const actual = await realpath(path), info = await stat(actual);
-          if (/^\\\\/.test(actual) || !info.isFile() || !info.size || info.size > 1024 ** 3) throw fail('镜头文件无效或超过 1GB。');
-          const probe = await this.inspectMedia(actual, ffmpeg, context);
-          const seconds = Number(probe.format?.duration), audio = probe.streams?.some(s => s.codec_type === 'audio');
-          if (!probe.streams?.some(s => s.codec_type === 'video') || !Number.isFinite(seconds) || seconds <= 0 || (total += seconds) > 120) throw fail('剪辑镜头需包含视频轨，总时长最多 120 秒。');
-          sources.push({ path: actual, sha256: await hashFile(actual), seconds });
-          const args = ['-n', '-v', 'error', '-i', actual];
-          if (!audio) args.push('-f', 'lavfi', '-i', 'anullsrc=r=48000:cl=stereo');
-          args.push('-map', '0:v:0', '-map', audio ? '0:a:0' : '1:a:0', '-vf', `scale=${width}:${height}:force_original_aspect_ratio=decrease,pad=${width}:${height}:(ow-iw)/2:(oh-ih)/2,setsar=1,fps=24`, '-c:v', 'libx264', '-preset', 'veryfast', '-pix_fmt', 'yuv420p', '-c:a', 'aac', '-ar', '48000', '-ac', '2', '-t', String(seconds), '-shortest', join(directory, `segment-${index}.mp4`));
-          await this.command(args, context, 180000, ffmpeg);
-        }
-        const manifest = join(directory, 'concat.txt');
-        await writeFile(manifest, sources.map((_, index) => `file 'segment-${index}.mp4'`).join('\n') + '\n', { flag: 'wx' });
-        await writeFile(join(directory, 'sources.json'), JSON.stringify(sources, null, 2), { flag: 'wx' });
-        await this.command(['-n', '-v', 'error', '-f', 'concat', '-safe', '1', '-i', manifest, '-c', 'copy', '-movflags', '+faststart', asset], context, 180000, ffmpeg);
-        title = input.title; caption = `${sources.length} 个已有镜头按顺序拼接；统一 ${input.ratio} 画幅，保留原镜头声音，无音轨镜头补静音。`;
+        await update({status:'rendering'});
+        edit = await renderLocalEdit({
+          input, directory, asset, context,
+          inspect:path => this.inspectMedia(path,ffmpeg,context),
+          encode:args => this.command(args,context,180000,ffmpeg)
+        });
+        title = input.title;
+        caption = '';
+        await context.reportProgress?.({phase:'rendering',message:'正在完整解码成片并核对帧数和声音。'});
       } else {
         let config;
         if (kind === 'news') {
@@ -528,16 +666,32 @@ export class MediaAutomation {
         await update({ status: 'rendering' });
         await this.command([join(this.projectRoot, `tools/${kind === 'news' ? 'news' : 'product'}_video/render.py`), '--config', configFile, '--out', asset], context, 960000);
       }
-      const media = await this.verifyMedia(asset, ffmpeg, context);
+      const media = await this.verifyMedia(asset, ffmpeg, context, { edit:!!edit });
+      const extra = {};
+      if (edit) {
+        extra.editVerification = checkLocalEdit(edit,media);
+        const [workspace,ledger] = await Promise.all([this.workspace?.read(),this.store.read()]);
+        const known = sourceDeclaration(edit.sources,workspace?.value,ledger.value.jobs);
+        const declaration = context.studio?.declaration === 'ai-generated' ? 'ai-generated' : known || context.studio?.declaration;
+        if (context.studio) {
+          extra.studioRef = context.studio.ref;
+          extra.editVerification.projectId = context.studio.ref.projectId;
+        }
+        if (declaration) extra.contentDeclaration = declaration;
+        media.seconds = edit.frames/edit.rate;
+      }
+      cancelled(context.signal);
       if (kind === 'wan' && Math.abs(media.seconds - input.duration) > 0.6) throw fail('实际生成时长与请求不符，保留输出待检查。');
-      const complete = await update({ status: 'completed', asset, media, title, caption, finishedAt: timestamp() });
-      return { status: 'completed', output: await this.archive(complete) };
+      const complete = await update({ status: 'completed', asset, media, title, caption, ...extra, finishedAt: timestamp() });
+      const output = await this.archive(complete);
+      if (edit) output.temporaryFiles = await edit.releaseSegments();
+      return { status: 'completed', output };
     } catch (error) {
       let receipt; try { receipt = JSON.parse(await readFile(join(outputDir, 'request.json'), 'utf8')); } catch {}
       const current = (await this.store.read()).value.jobs.find(j => j.id === id);
       if (current.status === 'completed') throw error; // Projection can safely resume without generation.
       const remoteUnknown = kind === 'wan' && !!current.submitIntentAt && receipt?.status !== 'failed_before_submit';
-      const status = remoteUnknown ? 'uncertain' : error.code === 'cancelled' ? 'cancelled' : 'requires_action';
+      const status = remoteUnknown ? 'uncertain' : context.signal?.aborted || error.code === 'cancelled' ? 'cancelled' : 'requires_action';
       await update({ status, error: String(error.message).slice(0, 1000), remoteStatus: receipt?.status || '', finishedAt: timestamp() });
       // Recovery is GET-only and requires an already-returned FileData. Never
       // call the generator again, even if recovery fails or the process exits.

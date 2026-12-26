@@ -1,0 +1,61 @@
+#douyin-tracking-root {
+  display: grid;
+  min-width: 0;
+  gap: 16px;
+  margin-bottom: 16px;
+  container-type: inline-size;
+}
+#douyin-tracking-root .card {min-width: 0; overflow-wrap: anywhere}
+#douyin-tracking-root .card-title {flex-wrap: wrap; gap: 7px; margin-bottom: 6px}
+#douyin-tracking-root .card-title h3 {font-size: 16px}
+#douyin-tracking-root .form-hint {font-size: 12px; line-height: 1.65; color: #52615a; margin: 6px 0}
+#douyin-tracking-root .form-actions {margin: 14px 0 10px; flex-wrap: wrap}
+#douyin-tracking-root .grid {align-items: start}
+#douyin-tracking-root h4 {font-size: 15px; margin: 0 0 8px}
+#douyin-tracking-root .field {margin: 14px 0 10px}
+#douyin-tracking-root .field label {font-size: 13px}
+#douyin-tracking-root article a {color: var(--green-dark); text-underline-offset: 3px}
+#douyin-tracking-root .tracking-next {color: var(--green-dark); font-weight: 600}
+#douyin-tracking-root .tracking-plan {
+  margin-block: 16px;
+  border: 1px solid var(--line);
+  padding: 12px 14px;
+  border-radius: 12px;
+  background: #f8faf7;
+}
+.tracking-rule, .tracking-time, .tracking-choice {display: flex; align-items: center; gap: 9px; font-size: 13px}
+.tracking-rule {flex-wrap: wrap; gap: 12px 24px}
+.tracking-rule .button {margin-left: auto}
+.tracking-choice {font-weight: 550; color: #223429; cursor: pointer}
+.tracking-choice input {margin: 0; accent-color: var(--green-dark); width: 17px; height: 17px; flex: 0 0 auto}
+.tracking-choice:has(input:disabled) {color: #66716a; cursor: default}
+.tracking-time input {color: var(--ink); background: white; border: 1px solid #c6d2ca; border-radius: 8px; padding: 6px 8px}
+.tracking-extra {padding-top: 12px; margin-top: 12px; border-top: 1px solid var(--line)}
+.tracking-edits:not([hidden]) {display: flex; flex-wrap: wrap; gap: 8px 16px; font-size: 13px; color: #7b490a; margin-top: 12px; align-items: center}
+.tracking-edits .button {margin-left: auto}
+#douyin-tracking-root #tracking-extra-note {margin: 4px 0 0 26px}
+#douyin-tracking-root .tracking-history{border-block:1px solid var(--line);margin:14px 0}
+.tracking-history summary{cursor:pointer;color:var(--green-dark);font-size:13px;font-weight:650;padding:11px 2px}
+.tracking-history label{display:flex;align-items:center;gap:10px;font-size:13px}
+.tracking-history select{padding:5px 10px;border:1px solid #c6d2ca;border-radius:7px;color:inherit;background:var(--paper)}
+.tracking-history ol{list-style:none;margin:12px 0 0;padding:0;display:grid;gap:7px;font-variant-numeric:tabular-nums}
+.tracking-history li{display:grid;align-items:center;gap:10px;grid-template-columns:minmax(75px,auto) minmax(24px,1fr) minmax(3em,auto);font-size:12px}
+.tracking-history small{color:#55645b;font-size:11px;margin-left:2px}
+.tracking-history i,.tracking-history i b{display:block;height:7px;border-radius:8px;background:#edf1ec}
+.tracking-history i b{background:#388356}
+.tracking-history strong{text-align:right}
+.tracking-history .form-hint{margin:12px 0;color:#55645b}
+@supports (grid-template-columns: subgrid) {
+  .tracking-history ol {grid-template-columns: minmax(75px, auto) minmax(24px, 1fr) minmax(3em, auto); column-gap: 10px}
+  .tracking-history li {grid-column: 1 / -1; grid-template-columns: subgrid; column-gap: inherit}
+}
+@container (max-width: 640px) {
+  .tracking-rule {gap: 10px 16px}
+  .tracking-rule .button {margin-left: 0}
+  #douyin-tracking-root .grid {grid-template-columns: minmax(0, 1fr)}
+}
+@container (max-width: 410px) {
+  .tracking-rule {align-items: flex-start; flex-direction: column}
+  .tracking-history small {display: block; margin: 0}
+  .tracking-history ol, .tracking-history li {gap: 7px}
+}

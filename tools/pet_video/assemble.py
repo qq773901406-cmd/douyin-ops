@@ -8,21 +8,34 @@ import array
 import hashlib
 import json
 import math
+import os
 from pathlib import Path
 import random
 import re
 import subprocess
 import sys
+import tempfile
 import wave
 
+if __package__:
+    from . import quality
+elif __name__ == "__main__":
+    import quality
+else:
+    # Also support existing integrations loading assemble.py directly by path.
+    import importlib.util
+    _spec = importlib.util.spec_from_file_location("pet_quality", Path(__file__).with_name("quality.py"))
+    quality = importlib.util.module_from_spec(_spec)
+    _spec.loader.exec_module(quality)
+
 RATE = 48000
-DURATION = 20
-WIDTH, HEIGHT, FPS = 468, 832, 16
+DURATION = quality.SHOT_SECONDS * quality.SHOTS
+WIDTH, HEIGHT, FPS = 468, 832, quality.FPS
 
 
-def run(ffmpeg, args, binary=False, timeout=180):
+def run(ffmpeg, args, binary=False, timeout=180, *, cwd=None):
     result = subprocess.run([str(ffmpeg), "-hide_banner", "-nostdin", *map(str, args)],
-                            capture_output=True, timeout=timeout,
+                            capture_output=True, timeout=timeout, cwd=cwd,
                             creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
     if result.returncode:
         raise ValueError("FFmpeg failed: " + result.stderr.decode("utf-8", "replace")[-2000:])
@@ -37,31 +50,182 @@ def sha256(path):
     return digest.hexdigest()
 
 
-def probe_video(ffmpeg, path):
-    output, report = run(ffmpeg, ["-xerror", "-i", path, "-map", "0:v:0", "-an", "-fps_mode", "passthrough", "-progress", "pipe:1", "-f", "null", "-"])
+def local_path(path):
+    if (not isinstance(path, (str, Path)) or not str(path).strip() or "\0" in str(path)
+            or str(path).replace("\\", "/").startswith("//") or re.match(r"^[A-Za-z][\w+.-]+:", str(path))):
+        raise ValueError("Expected a local media file")
+    return Path(path)
+
+
+def media_input(path, *, audio=False, still=False):
+    """Keep inspection and rendering local even for mislabeled playlists."""
+    source = local_path(path).resolve(strict=True)
+    if not source.is_file() or str(source).startswith(("//", "\\\\")):
+        raise ValueError("Expected a local media file")
+    if still:
+        codec = {".jpg": "mjpeg", ".jpeg": "mjpeg", ".png": "png", ".webp": "webp"}.get(source.suffix.lower())
+        if not codec or audio:
+            raise ValueError("Expected a single local reference image")
+        # A literal name containing a percent sign must never select a sequence.
+        return ["-protocol_whitelist", "file", "-format_whitelist", "image2",
+                "-f", "image2", "-pattern_type", "none", "-c:v", codec, "-i", source]
+    formats = "wav" if audio else "mov,mp4,m4a,3gp,3g2,mj2,matroska,webm"
+    return ["-protocol_whitelist", "file", "-format_whitelist", formats, "-i", source]
+
+
+def publish_files(pairs):
+    """Commit staged files without replacement, writing the receipt last."""
+    created = []
+    try:
+        for src, dest in pairs:
+            # On Windows rename refuses an existing destination, even on
+            # filesystems without hard links. POSIX rename would overwrite it.
+            identity = src.stat()
+            if os.name == "nt":
+                src.rename(dest)
+            else:
+                os.link(src, dest)
+            created.append((identity, dest))
+    except OSError:
+        for identity, dest in reversed(created):
+            try:
+                if not dest.is_symlink() and os.path.samestat(identity, dest.stat()):
+                    dest.unlink()
+            except FileNotFoundError:
+                pass
+        raise
+
+
+def frame_timing(report, count, width, height, fps, selected=(), *, timeline=False):
+    """Use actual presentation timestamps, not the container's average fps."""
+    bases = re.findall(r"config in time_base: (\d+)/(\d+)", report)
+    if len(bases) != 1 or min(map(int, bases[0])) < 1:
+        raise ValueError("Cannot verify a constant video time base")
+    numerator, denominator = map(int, bases[0])
+    pts = []
+    for line in report.splitlines():
+        if "Parsed_showinfo_" not in line or "pts_time:" not in line:
+            continue
+        row = re.search(r"\bn:\s*(\d+)\s+pts:\s*(-?\d+)\s", line)
+        shape = re.search(r"\bsar:(\d+)/(\d+)\s+s:(\d+)x(\d+)\s+i:(\w)", line)
+        if not row or int(row[1]) != len(pts) or not shape:
+            raise ValueError("Missing frame timestamps or display geometry")
+        if (int(shape[3]), int(shape[4])) != (width, height) or shape[5] != "P":
+            raise ValueError("Video must be progressive without display rotation or resizing")
+        if int(shape[1]) not in (0, int(shape[2])):
+            raise ValueError("Non-square pixels would change the displayed framing")
+        pts.append(int(row[2]))
+    if not pts or len(pts) != count:
+        raise ValueError("Cannot verify all presentation timestamps")
+    times = [(value - pts[0]) * numerator / denominator for value in pts]
+    if not math.isfinite(fps) or fps <= 0 or any(i < 0 or i >= count for i in selected):
+        raise ValueError("Invalid video rate or selected frame outside the video")
+    errors = [abs(t - index / fps) for index, t in enumerate(times)]
+    worst = max(errors)
+    # Millisecond-based containers round 62.5 ms steps to alternating ticks.
+    return {"checkedFrames": count, "firstSeconds": round(pts[0] * numerator / denominator, 6),
+            **({"selectedSeconds": [round(times[i], 6) for i in selected]} if selected else {}),
+            # Use the same precision as prepare.selection for fractional rates.
+            **({"timelineSeconds": [round(t, 7) for t in times]} if timeline else {}),
+            "maxDriftMs": round(worst * 1000, 4), "worstFrame": errors.index(worst),
+            "passed": worst <= .0011 and all(b > a for a, b in zip(times, times[1:]))}
+
+
+def probe_video(ffmpeg, path, *, selected=(), timeline=False):
+    output, report = run(ffmpeg, ["-xerror", "-nostats", *media_input(path), "-map", "0:v:0", "-an",
+                                  "-vf", "showinfo=checksum=0", "-fps_mode", "passthrough",
+                                  "-progress", "pipe:1", "-f", "null", "-"])
     line = next((line for line in report.splitlines() if "Stream #0:" in line and "Video:" in line), "")
     dimensions = re.search(r"\b(\d{2,5})x(\d{2,5})\b", line)
-    fps = re.search(r"([\d.]+) fps", line)
+    rate = re.search(r"config in time_base: \d+/\d+, frame_rate: (\d+)/(\d+)", report)
+    # The human-readable stream summary rounds e.g. 24000/1001 to 23.98.
+    # That rounding alone would accumulate a false timing error after a cut.
+    fps = int(rate[1]) / int(rate[2]) if rate and int(rate[2]) else 0
+    if not fps:
+        fallback = re.search(r"([\d.]+) fps", line)
+        fps = float(fallback[1]) if fallback else 0
     frames = re.findall(r"^frame=(\d+)\s*$", output, re.M)
     duration = re.search(r"Duration: (\d+):(\d+):([\d.]+)", report)
     if not dimensions or not fps or not frames or not duration:
         raise ValueError("Cannot verify video stream and complete frame decode: " + str(path))
-    return {"width": int(dimensions[1]), "height": int(dimensions[2]), "fps": float(fps[1]),
-            "frames": int(frames[-1]), "seconds": int(duration[1]) * 3600 + int(duration[2]) * 60 + float(duration[3]), "decoded": True}
+    width, height, count = int(dimensions[1]), int(dimensions[2]), int(frames[-1])
+    return {"width": width, "height": height, "fps": fps, "frames": count,
+            "hasAudio": any("Stream #0:" in row and "Audio:" in row for row in report.splitlines()),
+            "timing": frame_timing(report, count, width, height, fps, selected, timeline=timeline),
+            "seconds": int(duration[1]) * 3600 + int(duration[2]) * 60 + float(duration[3]), "decoded": True}
+
+
+def fit_filter(fit):
+    if fit == "contain":
+        return (f"scale={WIDTH}:{HEIGHT}:force_original_aspect_ratio=decrease:force_divisible_by=2,"
+                f"pad={WIDTH}:{HEIGHT}:(ow-iw)/2:(oh-ih)/2")
+    if fit == "cover":
+        return f"scale={WIDTH}:{HEIGHT}:force_original_aspect_ratio=increase,crop={WIDTH}:{HEIGHT}"
+    raise ValueError("Assembly fit must be cover or contain")
+
+
+def samples(ffmpeg, path, *, fit=None, frames=quality.SHOT_FRAMES, select_frames=None, still=False):
+    if still and (frames != 1 or select_frames is not None):
+        raise ValueError("Reference images supply exactly one frame")
+    if select_frames is not None:
+        if (len(select_frames) != frames or any(type(i) is not int or i < 0 for i in select_frames)
+                or sorted(set(select_frames)) != select_frames):
+            raise ValueError("Expected distinct ordered frame indices")
+        select = "select=" + "+".join(f"eq(n\\,{i})" for i in select_frames) + ","
+    else:
+        select = ""
+    resize = fit_filter(fit) + ",setsar=1," if fit else ""
+    vf = select + resize + f"scale={quality.SAMPLE_WIDTH}:{quality.SAMPLE_HEIGHT}:flags=area,format=yuv444p"
+    data = run(ffmpeg, ["-v", "error", "-xerror", *media_input(path, still=still), "-map", "0:v:0", "-an", "-vf", vf,
+                        "-fps_mode", "passthrough", "-frames:v", frames, "-f", "rawvideo", "-"], binary=True).stdout
+    size = quality.FRAME_BYTES
+    if len(data) != size * frames:
+        raise ValueError(f"Expected {frames} decoded frames without padding: {path}")
+    return [data[index:index + size] for index in range(0, len(data), size)]
 
 
 def measure_motion(ffmpeg, path):
-    result = run(ffmpeg, ["-v", "error", "-xerror", "-i", path, "-t", "5", "-an", "-vf", "fps=2,scale=32:32:flags=area,format=gray", "-f", "rawvideo", "-"], binary=True)
-    data = result.stdout
-    if len(data) < 9 * 1024 or len(data) % 1024:
-        raise ValueError("Not enough decoded motion samples: " + str(path))
-    frames = [data[index:index + 1024] for index in range(0, len(data), 1024)]
-    changes = [sum(abs(a - b) for a, b in zip(left, right)) / 1024 for left, right in zip(frames, frames[1:])]
-    changing = sum(change >= 0.5 for change in changes)
-    passed = changing >= max(3, len(changes) // 2) and sum(changes) / len(changes) >= 0.5
-    return {"checked": True, "passed": passed, "sampleCount": len(frames), "changingPairs": changing,
-            "meanPixelDifference": round(sum(changes) / len(changes), 5),
-            "method": "2 fps grayscale frame differences; verifies variation, not semantic motion quality"}
+    return quality.motion(samples(ffmpeg, path))
+
+
+def require_shot_video(video, label):
+    if (video["seconds"] < quality.SHOT_SECONDS or video["frames"] < quality.SHOT_FRAMES or
+            video["width"] < WIDTH or video["height"] < HEIGHT or video["fps"] != FPS):
+        raise ValueError(f"{label} must supply five seconds at {FPS} fps and at least {WIDTH}x{HEIGHT}")
+    timing = video["timing"]
+    if not timing["passed"]:
+        raise ValueError(f"{label} has uneven frame timing at frame {timing['worstFrame']} ({timing['maxDriftMs']} ms)")
+
+
+def check_sources(ffmpeg, clips, fit):
+    metadata, shots = [], []
+    for index, path in enumerate(clips, start=1):
+        video = probe_video(ffmpeg, path)
+        require_shot_video(video, f"Shot {index}")
+        metadata.append(video)
+        shots.append(samples(ffmpeg, path, fit=fit))
+    checks = quality.inspect_shots(shots)
+    if checks["nearDuplicatePairs"]:
+        raise ValueError(f"Repeated visual content in shots {checks['nearDuplicatePairs']}")
+    for index, item in enumerate(checks["shots"], start=1):
+        if not item["passed"]:
+            raise ValueError(f"Shot {index} failed motion verification: {', '.join(item['reasons'])}")
+    checks["distinctSourceCount"] = len(shots)
+    return metadata, shots, checks
+
+
+def check_edit(ffmpeg, path, shots):
+    video = probe_video(ffmpeg, path)
+    if (video["frames"] != DURATION * FPS or abs(video["seconds"] - DURATION) > .1 or
+            video["fps"] != FPS or video["width"] != WIDTH or video["height"] != HEIGHT
+            or not video["timing"]["passed"] or abs(video["timing"]["firstSeconds"]) > .0011):
+        raise ValueError("Output video duration or dimensions did not pass verification: " + json.dumps(video))
+    frames = samples(ffmpeg, path, frames=DURATION * FPS)
+    edit = quality.compare_edit(shots, frames)
+    for row in edit["shots"]:
+        if not row["matchesSource"] or not row["motion"]["passed"]:
+            raise ValueError(f"Output shot {row['shot']} does not match the source or failed motion verification")
+    return video, edit
 
 
 def compose_music(path, seed):
@@ -94,22 +258,55 @@ def compose_music(path, seed):
 
 
 def measure_audio(ffmpeg, path):
-    result = run(ffmpeg, ["-v", "error", "-xerror", "-i", path, "-map", "0:a:0", "-vn", "-ac", "1", "-ar", str(RATE), "-f", "s16le", "-"], binary=True)
+    result = run(ffmpeg, ["-v", "error", "-xerror", *media_input(path, audio=Path(path).suffix.lower()==".wav"), "-map", "0:a:0", "-vn",
+                          "-t", DURATION + 1, "-ac", "1", "-ar", RATE, "-f", "s16le", "-"], binary=True)
     samples = array.array("h")
     samples.frombytes(result.stdout)
     if sys.byteorder != "little":
         samples.byteswap()
     if not samples:
         raise ValueError("No decoded audio samples")
-    rms = math.sqrt(sum(sample * sample for sample in samples) / len(samples)) / 32768
-    peak = max(abs(sample) for sample in samples) / 32768
-    rms_db = 20 * math.log10(max(rms, 1e-12))
-    peak_db = 20 * math.log10(max(peak, 1e-12))
+    def db(value):
+        return round(20 * math.log10(max(value / 32768, 1e-12)), 3)
+
+    def rms_db(window):
+        return db(math.sqrt(sum(sample * sample for sample in window) / max(1, len(window))))
+
+    level = rms_db(samples)
+    peak_db = db(max(abs(sample) for sample in samples))
     seconds = len(samples) / RATE
-    non_silent = rms_db > -45 and peak_db > -25 and abs(seconds - DURATION) <= .15
-    return {"decoded": True, "nonSilent": non_silent, "rmsDb": round(rms_db, 3), "peakDb": round(peak_db, 3),
-            "seconds": round(seconds, 5), "sampleRate": RATE, "channels": 1,
-            "source": "Original code-composed melody, bass and percussion; no external samples or reference audio"}
+    levels = [rms_db(samples[i * RATE:(i + 1) * RATE]) for i in range(DURATION)]
+    silent = [i for i, value in enumerate(levels) if value <= -55]
+    clipping = sum(abs(sample) >= 32767 for sample in samples) / len(samples)
+    non_silent = level > -45 and peak_db > -25 and abs(seconds - DURATION) <= .15
+    return {"decoded": True, "nonSilent": non_silent, "rmsDb": level, "peakDb": peak_db,
+            "seconds": round(seconds, 5), "sampleRate": RATE, "channels": 1, "rmsDbBySecond": levels,
+            "silentSeconds": silent, "clippedFraction": round(clipping, 7),
+            "passed": non_silent and not silent and clipping <= .001}
+
+
+def verify_media(ffmpeg, clips, output, fit="contain"):
+    """Independent recheck for a saved edit. Never renders, publishes or writes."""
+    metadata, shots, checks = check_sources(ffmpeg, clips, fit)
+    video, edit = check_edit(ffmpeg, output, shots)
+    return {"video": video, "audio": measure_audio(ffmpeg, output), "edit": edit,
+            "sources": [{"video": v, "motion": m} for v, m in zip(metadata, checks["shots"])]}
+
+
+def render(ffmpeg, clips, output, music, fit):
+    resize = fit_filter(fit)
+    # Present each of the selected frames once. Do not let an incoming offset
+    # or a muxer's CFR duplication policy fill a gap in a short shot.
+    filters = [f"[{index}:v:0]trim=end_frame={quality.SHOT_FRAMES},setpts=PTS-STARTPTS,{resize},setsar=1[v{index}]"
+               for index in range(quality.SHOTS)]
+    filters.append(f"[v0][v1][v2][v3]concat=n=4:v=1:a=0,settb=1/{FPS},setpts=N[outv]")
+    args = ["-v", "error", "-xerror", "-n"]
+    for path in clips:
+        args += media_input(path)
+    args += [*media_input(music, audio=True), "-filter_complex", ";".join(filters), "-map", "[outv]", "-map", "4:a:0", "-c:v", "libx264",
+             "-preset", "veryfast", "-crf", "18", "-pix_fmt", "yuv420p", "-r", FPS, "-fps_mode", "cfr",
+             "-c:a", "aac", "-b:a", "128k", "-ar", RATE, "-movflags", "+faststart", output]
+    run(ffmpeg, args)
 
 
 def assemble(config, ffmpeg):
@@ -120,49 +317,47 @@ def assemble(config, ffmpeg):
         raise ValueError("Assembly fit must be cover or contain")
     if not isinstance(config.get("clips"), list) or len(config["clips"]) != 4:
         raise ValueError("Exactly four newly generated clips are required")
-    clips = [Path(path).resolve(strict=True) for path in config["clips"]]
-    output = Path(config["output"]).resolve()
-    if output.exists() or output in clips:
+    if type(config.get("seed", 0)) is not int:
+        raise ValueError("The music seed must be an integer")
+    output = local_path(config.get("output")).absolute()
+    clips = [local_path(path).resolve(strict=True) for path in config["clips"]]
+    if not all(path.is_file() for path in clips):
+        raise ValueError("Expected four source files")
+    if output.suffix.lower() != ".mp4":
+        raise ValueError("Output must be an MP4 video")
+    if output.exists() or output.is_symlink() or output in clips:
         raise ValueError("Refusing to overwrite output or source video")
     if not output.parent.is_dir():
         raise ValueError("Output directory must already exist")
     hashes = [sha256(path) for path in clips]
     if len(set(hashes)) != 4:
         raise ValueError("Repeated clips cannot stand in for four new shots")
-    measured = [probe_video(ffmpeg, path) for path in clips]
-    for metadata in measured:
-        if metadata["seconds"] < 5 or metadata["frames"] / metadata["fps"] < 5 or metadata["width"] < WIDTH or metadata["height"] < HEIGHT or metadata["fps"] != FPS:
-            raise ValueError("A generated shot is too short or too small; no loops or frame filling are allowed")
-    motions = [measure_motion(ffmpeg, path) for path in clips]
-    if not all(item["passed"] for item in motions):
-        raise ValueError("At least one generated shot has insufficient measured frame movement")
     music = output.parent / "original-music.wav"
-    if music.exists():
-        raise ValueError("Music already exists; inspect the previous attempt instead of overwriting")
-    compose_music(music, int(config.get("seed", 0)))
-    # Imported generators may place branding at the edge. Contain preserves
-    # the entire source frame instead of cropping the wider reference ratio.
-    resize = (f"scale={WIDTH}:{HEIGHT}:force_original_aspect_ratio=decrease:force_divisible_by=2,pad={WIDTH}:{HEIGHT}:(ow-iw)/2:(oh-ih)/2"
-              if fit == "contain" else f"scale={WIDTH}:{HEIGHT}:force_original_aspect_ratio=increase,crop={WIDTH}:{HEIGHT}")
-    filters = [f"[{index}:v]trim=start_frame=0:end_frame={5 * FPS},setpts=PTS-STARTPTS,{resize},setsar=1[v{index}]" for index in range(4)]
-    filters.append("[v0][v1][v2][v3]concat=n=4:v=1:a=0[outv]")
-    args = ["-v", "error", "-n"]
-    for path in clips:
-        args += ["-i", path]
-    args += ["-i", music, "-filter_complex", ";".join(filters), "-map", "[outv]", "-map", "4:a:0", "-c:v", "libx264",
-             "-preset", "veryfast", "-crf", "18", "-pix_fmt", "yuv420p", "-r", str(FPS), "-fps_mode", "cfr", "-frames:v", str(DURATION * FPS), "-t", str(DURATION),
-             "-c:a", "aac", "-b:a", "128k", "-ar", str(RATE), "-movflags", "+faststart", output]
-    run(ffmpeg, args)
-    video = probe_video(ffmpeg, output)
-    if video["frames"] != DURATION * FPS or abs(video["seconds"] - DURATION) > .1 or video["width"] != WIDTH or video["height"] != HEIGHT:
-        raise ValueError("Output video duration or dimensions did not pass verification: " + json.dumps(video))
-    audio = measure_audio(ffmpeg, output)
-    if not audio["nonSilent"]:
-        raise ValueError("Output does not contain the expected audible original soundtrack")
-    receipt = {"status": "completed", "asset": str(output), "seconds": video["seconds"], "sha256": sha256(output), "video": video, "fit": fit,
-               "audioVerification": audio, "motionVerification": {"checked": True, "passed": True, "shots": motions, "distinctSourceCount": 4},
-               "sourceHashes": hashes, "visualAndListeningReview": "Technical verification only; not a human semantic, visual or listening review"}
-    (output.parent / "assembly-verification.json").write_text(json.dumps(receipt, ensure_ascii=False, indent=2), encoding="utf-8")
+    report = output.parent / "assembly-verification.json"
+    if any(p.exists() or p.is_symlink() for p in (music, report)):
+        raise ValueError("Refusing to overwrite music or an existing assembly report")
+    metadata, shots, checks = check_sources(ffmpeg, clips, fit)
+    # Private staging on the same volume. Publish only fully verified files,
+    # placing the receipt last as a completion marker without replacing files.
+    with tempfile.TemporaryDirectory(prefix=".pet-assembly-", dir=output.parent) as temp:
+        staged = Path(temp) / output.name
+        wav = Path(temp) / music.name
+        compose_music(wav, int(config.get("seed", 0)))
+        render(ffmpeg, clips, staged, wav, fit)
+        video, edit = check_edit(ffmpeg, staged, shots)
+        audio = measure_audio(ffmpeg, staged)
+        if not audio["passed"]:
+            raise ValueError("Output audio is missing, too quiet, interrupted or clipped")
+        if hashes != [sha256(path) for path in clips]:
+            raise ValueError("Source changed during assembly")
+        audio["source"] = "Original code-composed melody, bass and percussion"
+        receipt = {"status": "completed", "asset": str(output), "seconds": video["seconds"], "sha256": sha256(staged),
+                   "video": video, "fit": fit, "audioVerification": audio, "motionVerification": checks,
+                   "editVerification": edit, "sourceHashes": hashes, "sourceVideos": metadata,
+                   "visualAndListeningReview": "Technical verification only; visual and listening review required"}
+        staged_report = Path(temp) / report.name
+        staged_report.write_text(json.dumps(receipt, ensure_ascii=False, indent=2), encoding="utf-8")
+        publish_files([(wav, music), (staged, output), (staged_report, report)])
     return receipt
 
 
@@ -173,7 +368,7 @@ def main():
     args = parser.parse_args()
     if not args.ffmpeg.is_file():
         parser.error("FFmpeg executable does not exist")
-    config = json.loads(args.config.read_text(encoding="utf-8"))
+    config = json.loads(args.config.read_text(encoding="utf-8-sig"))
     print(json.dumps(assemble(config, args.ffmpeg), ensure_ascii=False))
 
 

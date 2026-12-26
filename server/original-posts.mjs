@@ -177,7 +177,7 @@ export function createOriginalPosts({ runtimeDir, now = () => Date.now() } = {})
     const source = await sources(), state = local?.state || (await localState()).state;
     const broken = local?.broken === true;
     if (broken) source.warnings.push('本地修改记录无法安全读取，编辑已暂停；请保留原文件检查。');
-    for (const draft of state.drafts) source.records.push({ key: draft.key, base: { title: draft.title, caption: draft.caption, proposedAt: draft.proposedAt }, sourceDigest: digest(JSON.stringify(draft)), cover: join(localAssets, draft.assetName), expectedHash: draft.sha256, status: 'draft', account: draft.account, displayId: '', submitted: false, editable: true, metrics: null, verifiedAt: '', aiGenerated: draft.aiGenerated });
+    for (const draft of state.drafts) source.records.push({ key: draft.key, createdAt: draft.createdAt, base: { title: draft.title, caption: draft.caption, proposedAt: draft.proposedAt }, sourceDigest: digest(JSON.stringify(draft)), cover: join(localAssets, draft.assetName), expectedHash: draft.sha256, status: 'draft', account: draft.account, displayId: '', submitted: false, editable: true, metrics: null, verifiedAt: '', aiGenerated: draft.aiGenerated });
     const posts = [];
     for (const record of source.records) {
       const edit = state.overrides[record.key];
@@ -186,7 +186,7 @@ export function createOriginalPosts({ runtimeDir, now = () => Date.now() } = {})
       const imageAvailable = await coverAvailable(record);
       const value = usable ? edit : record.base;
       const overdue = dateStamp(value.proposedAt);
-      posts.push({ key: record.key, title: value.title, caption: value.caption, proposedAt: value.proposedAt, status: record.status, account: record.account, displayId: record.displayId, coverUrl: `/api/original-posts/${record.key}/cover`, imageAvailable,
+      posts.push({ key: record.key, createdAt: record.createdAt, updatedAt: usable ? edit.updatedAt : undefined, title: value.title, caption: value.caption, proposedAt: value.proposedAt, status: record.status, account: record.account, displayId: record.displayId, coverUrl: `/api/original-posts/${record.key}/cover`, imageAvailable,
         platformWorkId: record.platformWorkId || '', metrics: record.metrics, verifiedAt: record.verifiedAt, aiGenerated: record.aiGenerated, submitted: record.submitted,
         editable: record.editable && !broken, modified: !!usable, reschedulingRequired: record.editable && overdue !== null && overdue <= now() });
     }
@@ -238,7 +238,7 @@ export function createOriginalPosts({ runtimeDir, now = () => Date.now() } = {})
       if (input.reset) { delete state.overrides[input.key]; return; }
       const content = textFields(input), proposedAt = proposedTime(input.proposedAt, post.proposedAt, now());
       if (content.title === record.base.title && content.caption === record.base.caption && proposedAt === record.base.proposedAt) delete state.overrides[input.key];
-      else state.overrides[input.key] = { ...content, proposedAt, sourceDigest: record.sourceDigest };
+      else state.overrides[input.key] = { ...content, proposedAt, updatedAt: new Date(now()).toISOString(), sourceDigest: record.sourceDigest };
     });
   }
   async function create(input, revision, edition = null) {

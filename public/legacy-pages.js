@@ -1,4 +1,94 @@
 import { esc } from './workspace-ui.js';
+import { shopPlatforms } from '../workbuddy/connector/lib/shop-products.mjs';
+import { captureTarget } from '../workbuddy/connector/lib/capture-target.mjs';
+import { beijingTaskInput, firstExecution } from '../workbuddy/connector/lib/task-time.mjs';
+
+const pendingJobs = new Map();
+export async function captureJobRequest(values) {
+  const body = {
+    label: values.jobLabel.trim(), url: values.jobUrl.trim(), extractor: values.extractor,
+    repeat: values.repeat, nextRunAt: firstExecution(values.nextRunAt).iso };
+  body.url = captureTarget(body.url, body.extractor).href;
+  const digest = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(JSON.stringify(body)));
+  const key = 'doufeng.capture.' + Array.from(new Uint8Array(digest), b => b.toString(16).padStart(2, '0')).join('');
+  let requestId = pendingJobs.get(key);
+  try { requestId ||= sessionStorage.getItem(key); } catch {}
+  if (!/^[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}$/i.test(requestId || '')) requestId = crypto.randomUUID();
+  pendingJobs.set(key, requestId);
+  try { sessionStorage.setItem(key, requestId); } catch {}
+  return { body: { ...body, requestId },
+    matches(job) {
+      return job?.id === 'capture-' + requestId.toLowerCase() && job.url === body.url &&
+        job.extractor === body.extractor && job.repeat === body.repeat;
+    },
+    acknowledge() {
+      if (pendingJobs.get(key) === requestId) pendingJobs.delete(key);
+      try { if (sessionStorage.getItem(key) === requestId) sessionStorage.removeItem(key); } catch {}
+    }
+  };
+}
+
+export function captureJobStatus(job, running) {
+  if (job.status === 'running') return '正在回采';
+  if (job.status === 'completed') return '回采完成';
+  if (['interrupted', 'unknown', 'requires_action', 'failed'].includes(job.status)) return '需要核实';
+  if (!job.enabled) return '已停用';
+  if (job.runner !== 'local' || !job.taskId || job.status !== 'scheduled') return '等待接入';
+  if (!running) return '调度未就绪';
+  return '已排期';
+}
+
+export function captureJobRow(job, running) {
+  const status = captureJobStatus(job, running);
+  const color = ['已排期', '回采完成'].includes(status) ? 'green' : ['已停用', '正在回采'].includes(status) ? '' : 'orange';
+  const time = job.nextRunAt && beijingTaskInput(job.nextRunAt).replace('T', ' ');
+  const link = job.taskId ? `<a href="#operations?record=${encodeURIComponent(job.taskId)}">查看任务</a>` : '';
+  const frequency = { once: '单次', daily: '每天', weekly: '每周' }[job.repeat] || '未知';
+  const reason = status === '需要核实' && (job.syncError || job.lastResult?.error ||
+    job.lastResult?.requiresAction?.message || job.lastResult?.output?.summary);
+  return `<tr><td>${esc(job.label)}${reason ? `<p class="muted">${esc(String(reason).slice(0, 160))}</p>` : ''}</td>
+    <td>${esc(time || '—')}</td><td>${esc(frequency)}</td><td><span class="pill ${color}">${status}</span></td>
+    <td>${link} <button class="text-link" data-job-delete="${esc(job.id)}">删除</button></td></tr>`;
+}
+
+export function browserCommandTimeout(action) {
+  // Allow the local CLI to finish prepare/start/claim (or cleanup) before the
+  // UI releases its busy guard. A timed-out browser fetch cannot cancel a CLI.
+  if (action === 'start') return 160000;
+  if (action === 'navigate') return 120000;
+  return 60000;
+}
+
+export function browserSessionControls(status, btn, preference = '') {
+  const browsers = status.browsers || [];
+  const current = browsers.find(browser => browser.id === status.activeBrowserId);
+  const active = !!status.sessionId;
+  const pending = !!status.cleanupPending;
+  const busy = !!status.busy;
+  const check = pending || status.previewCheckRequired || status.windowCheckRequired;
+  const available = active && status.connected && (!status.activeBrowserId || current) && !pending && !busy && !check;
+  const disabled = when => when ? 'disabled' : '';
+  const chooser = !active && !pending && !check && browsers.length > 1 ? `<label class="field">用于本次预览的浏览器
+    <select id="connector-browser" ${disabled(busy)}><option value="">请选择已连接的浏览器</option>
+    ${browsers.map(browser => `<option value="${esc(browser.id)}" ${browser.id === preference ? 'selected' : ''}>${esc(browser.name)} · ${esc(browser.id.slice(-6))}</option>`).join('')}</select></label>` : '';
+  const message = pending && status.startCheckAt
+    ? `上次启动未收到确认。可在北京时间 ${new Date(status.startCheckAt).toLocaleString('zh-CN', { timeZone: 'Asia/Shanghai', hour12: false })} 后核对原窗口。核对仅查询会话，不会新开窗口。`
+    : pending ? '上次关闭结果还未确认。可先只读核对原窗口，或核对并结束本次会话。'
+    : busy ? '浏览器正在处理上一项操作，请稍候。'
+    : check ? '原窗口状态待核实。核对只读取会话列表，不会开启或关闭浏览器窗口。'
+    : active && !available ? '原会话的浏览器当前不可用，请检查扩展连接或结束会话。'
+    : active ? `已领取${current ? ' ' + current.name + ' ' : ''}会话。打开页面和观察均复用这个窗口。`
+    : '启动后可在同一窗口查看抖音页面。这里不会上传或发布内容。';
+  return `${chooser}<p role="status" class="form-hint">${esc(message)}</p>
+    <div class="form-actions">
+    ${check ? btn('核对原窗口', 'connector-verify', 'button-green', disabled(busy)) :
+      active || pending ? '' : btn('启动会话', 'connector-start', 'button-green', disabled(!status.connected || busy))}
+    ${btn('打开抖音', 'open-douyin', 'button-light', disabled(!available))}
+    ${btn('打开创作者中心', 'open-creator', 'button-light', disabled(!available))}
+    ${btn('观察当前页面', 'connector-observe', 'button-light', disabled(!available))}
+    ${btn(pending ? '核对并结束原会话' : '结束会话', 'connector-stop', 'button-light', disabled(busy || !pending && (check || !active)))}
+    </div>`;
+}
 
 // Existing specialized forms remain isolated from application routing and persistence.
 export function renderLegacyPage(name, { state, runtime, head, card, btn, field, metric, empty }) {
@@ -22,25 +112,23 @@ function comments(){return `${head('COMMUNITY CARE','评论回复','为评论准
   <div class="notice orange" style="margin-bottom:15px"><span>ⓘ</span><span>WorkBuddy 可通过 BrowserSkill 读取评论。发送前会展示目标评论和最终文本；请避免泄露隐私、虚假承诺或引战。</span></div><div class="grid grid-2"><div>${card('生成回复草稿',`<form id="comment-form"><div class="form-grid">${field('评论原文','commentText','粘贴需要回复的评论','textarea','','full')}${field('视频主题','commentContext','这条评论对应哪条内容？','text','','full')}<div class="field"><label>回复场景</label><select name="replyType"><option>普通交流</option><option>用户提问</option><option>被夸 / 闲聊</option><option>观点不同</option></select></div><div class="field"><label>回复风格</label><select name="replyStyle"><option>简短自然</option><option>直球带梗</option><option>先认同再补充</option><option>温和解释</option></select></div></div><div class="form-actions"><button class="button button-green">生成回复模板</button><span class="form-hint">发送前请核对事实和语气。</span></div></form><div id="reply-output"></div>`)}</div><div>${card('回复边界',`<div class="check-row"><span>✓</span><span>先回应对方真正说的内容，不套用万能话术。</span></div><div class="check-row"><span>✓</span><span>涉及隐私、争议或专业建议时，收敛表达并核实信息。</span></div><div class="check-row"><span>✓</span><span>一条一条确认，控制对话质量；不批量轰炸。</span></div><div class="check-row"><span>✓</span><span>遇到平台警告、验证码或异常提示，停止操作并人工处理。</span></div>`)}</div></div><div class="section-row"><h2>回复草稿记录</h2><span class="pill">${state.comments.length} 条</span></div>${state.comments.length?`<div class="grid grid-2">${[...state.comments].reverse().map(c=>`<article class="card"><div class="kb-meta"><span>${esc(c.date)} · ${esc(c.replyType)}</span><button class="text-link" data-delete="comments:${esc(c.id)}">删除</button></div><p style="font-size:11px;color:#839087">评论：${esc(c.comment)}</p><p class="quote">${esc(c.reply)}</p><button class="button button-light" data-copy="${esc(c.reply)}">复制回复</button></article>`).join('')}</div>`:empty('▤','暂时没有回复草稿','粘贴一条评论，准备一条自然、合适的回应。')}`;}
 
 function tracking(){
-    const last=state.metrics.at(-1);
-    const shown=(value,suffix='')=>value===undefined||value===null||value===''?'—':`${esc(value)}${suffix}`;
-    const interactions=last&&[last.likes,last.mComments,last.shares].every(value=>value!==undefined&&value!==null&&value!==''&&Number.isFinite(Number(value)))?Number(last.likes)+Number(last.mComments)+Number(last.shares):'—';
-    const latest=last?`<div class="metric-value">${shown(last.plays)}<span style="font-size:12px;color:#87928b"> 次播放</span></div><p class="muted" style="font-size:11px">${esc(last.mTitle||last.title)} · ${esc(last.date)}</p><div class="grid grid-3" style="margin:14px 0">${[['完播率',shown(last.completion,'%')],['互动量',interactions],['粉丝转化',shown(last.conversion,'%')]].map(v=>`<div class="card" style="padding:11px;background:#fafbf9"><small class="muted">${v[0]}</small><b style="display:block;font-size:15px">${v[1]}</b></div>`).join('')}</div>${last.baseline?`<div class="notice ${Number(last.plays)>=Number(last.baseline)?'green':''}">对比基线 ${esc(last.baseline)} 次 · ${Number(last.plays)>=Number(last.baseline)?'达到或超过':'低于'}当前基线</div>`:''}`:empty('⌁','等待第一条数据','绑定已提交作品自动回采，或录入官方后台真实数据。');
-    const history=state.metrics.length?`<div class="card table-wrap"><table class="data-table"><thead><tr><th>日期</th><th>内容</th><th>播放</th><th>完播率</th><th>点赞</th><th>评论</th><th>复盘</th><th></th></tr></thead><tbody>${[...state.metrics].reverse().map(m=>`<tr><td>${esc(m.date)}</td><td>${esc(m.mTitle||m.title)}</td><td>${shown(m.plays)}</td><td>${shown(m.completion,'%')}</td><td>${shown(m.likes)}</td><td>${shown(m.mComments)}</td><td>${esc(m.reflection||'—')}</td><td><button class="text-link" data-delete="metrics:${esc(m.id)}">删除</button></td></tr>`).join('')}</tbody></table></div>`:empty('⌁','还没有效果记录','发布后把真实数据加进来，形成内容闭环。');
+    const latest = '<div id="metric-latest"></div>';
+    const history = '<section id="metric-history" aria-label="历史表现"></section>';
     return `${head('PERFORMANCE REVIEW','效果追踪','核实作品审核状态和真实数据，对照账号基线，复盘下一步内容动作。')}
     <div id="douyin-tracking-root"><section class="card"><p role="status">正在读取自动回采状态…</p></section></div>
-    <div class="notice green" style="margin-bottom:15px"><span>⌁</span><span>自动回采保留平台实际提供的指标。缺失数据标为“—”；也可在下方补录官方后台数据。</span></div><div class="grid grid-2"><div>${card('手动补录效果数据',`<form id="metrics-form"><div class="form-grid"><div class="field full"><label for="metric-draft">关联发布作品（可选）</label><select name="draftId" id="metric-draft"><option value="">不关联，按标题记录</option>${state.drafts.map(d=>`<option value="${esc(d.id)}">${esc(d.pubTitle||d.title)}</option>`).join('')}</select></div>${field('视频标题 / 标识','mTitle','便于回查')}${field('发布时间','mPublished','','date')}${field('播放量','plays','0','number')}${field('点赞','likes','0','number')}${field('评论','mComments','0','number')}${field('分享','shares','0','number')}${field('收藏','saves','0','number')}${field('完播率（%）','completion','例如 35','number')}${field('5 秒留存（%）','retention','例如 60','number')}${field('粉丝转化（%）','conversion','例如 2','number')}${field('账号播放基线','baseline','最近 5 条平均播放量','number')}${field('观察与下一步','reflection','下条视频打算调整什么？','textarea','','full')}</div><div class="form-actions"><button class="button button-green">保存效果记录</button></div></form>`)}</div><div>${card('最近一次表现',latest)}${card('建议的复盘节点',`<div class="task-row"><span class="pill">T+1</span><span style="font-size:11px">观察首日播放、互动和留存</span></div><div class="task-row" style="margin-top:8px"><span class="pill blue">T+7</span><span style="font-size:11px">观察一周表现，判断是否值得复用</span></div><p class="muted" style="font-size:10px;margin-top:12px">已绑定作品每天集中检查一次，同轮复用一个临时窗口；自动采样按天更新同一条效果记录。</p>`)}</div></div><div class="section-row"><h2>历史表现</h2><span class="pill">${state.metrics.length} 条</span></div>${history}`;
+    <div id="bilibili-tracking-root"></div>
+    <div class="notice green" style="margin-bottom:15px"><span>⌁</span><span>自动回采保留平台实际提供的指标。缺失数据标为“—”；也可在下方补录官方后台数据。</span></div><div class="grid grid-2"><div>${card('手动补录效果数据',`<form id="metrics-form"><div class="form-grid"><div class="field full"><label for="metric-draft">关联发布作品（可选）</label><select name="draftId" id="metric-draft"><option value="">不关联，按标题记录</option>${state.drafts.map(d=>`<option value="${esc(d.id)}">${esc((shopPlatforms[d.platform] ? shopPlatforms[d.platform] + ' · ' : '') + (d.pubTitle || d.title))}</option>`).join('')}</select></div>${field('视频标题 / 标识','mTitle','便于回查')}<div class="field"><label for="metric-platform">作品平台</label><select name="platform" id="metric-platform"><option value="">沿用关联作品或留空</option>${Object.entries(shopPlatforms).map(([key, label]) => `<option value="${esc(key)}">${esc(label)}</option>`).join('')}</select></div>${field('发布日期','mPublished','','date')}${field('观察时间（北京时间，可选）','observedAt','','datetime-local')}${field('播放量','plays','0','number')}${field('点赞','likes','0','number')}${field('评论','mComments','0','number')}${field('分享','shares','0','number')}${field('收藏','saves','0','number')}${field('新增粉丝','followers','0','number')}${field('完播率（%）','completion','例如 35','number')}${field('5 秒留存（%）','retention','例如 60','number')}${field('粉丝转化（%）','conversion','例如 2','number')}${field('账号播放基线','baseline','最近 5 条平均播放量','number')}${field('观察与下一步','reflection','下条视频打算调整什么？','textarea','','full')}</div><div class="form-actions"><button class="button button-green">保存效果记录</button></div></form>`)}</div><div>${card('最近一次表现',latest)}${card('建议的复盘节点',`<div class="task-row"><span class="pill">T+1</span><span style="font-size:11px">观察首日播放、互动和留存</span></div><div class="task-row" style="margin-top:8px"><span class="pill blue">T+7</span><span style="font-size:11px">观察一周表现，判断是否值得复用</span></div><p class="muted" style="font-size:10px;margin-top:12px">已绑定作品每天集中检查一次，同轮复用一个临时窗口；自动采样按天更新同一条效果记录。</p>`)}</div></div>${history}`;
   }
 
 function live(){const c=runtime.browserSkill||{};const connected=c.installed&&c.connected;return `${head('WORKBUDDY INTEGRATION','WorkBuddy 接入','Skill、MCP Connector 与腾讯 BrowserSkill 已拆分成可安装的 WorkBuddy 能力包。',btn('刷新状态','connector-refresh','button-light'))}
   <div class="grid grid-3"><div>${metric('Buddy 应用',runtime.workbuddy?.packageReady?'就绪':'待生成','配置草案','WB')}</div><div>${metric('MCP 工具','已接入','内容与商品读写','⌘')}</div><div>${metric('浏览器',connected?'已连接':c.installed?'待连接':'未安装','腾讯 BrowserSkill','◎')}</div></div>
   <div class="notice ${connected?'green':'orange'}" style="margin:15px 0"><span>${connected?'✓':'!'}</span><span><b>${connected?'BrowserSkill 已连接':c.installed?'BrowserSkill 已安装，浏览器扩展尚未连接':'未检测到 BrowserSkill'}</b><br>${esc(c.message||'安装 bsk CLI 与浏览器扩展后运行 bsk doctor。')}</span></div>
-  <div class="grid grid-2"><div>${card('浏览器会话（只读预览）',`<div class="form-actions">${btn('启动会话','connector-start','button-green')}${btn('打开抖音','open-douyin','button-light')}${btn('打开创作者中心','open-creator','button-light')}${btn('观察当前页面','connector-observe','button-light')}${btn('结束会话','connector-stop','button-light')}</div><p class="form-hint">本页仅提供导航和页面观察。输入、上传、评论与发布由 WorkBuddy 调用 BrowserSkill，并按 Skill 规则先确认。</p>`)}</div>
+  <div class="grid grid-2"><div>${card('浏览器会话（只读预览）',browserSessionControls(c,btn,runtime.previewBrowser))}</div>
   <div>${card('最近执行结果',`<pre id="connector-output" class="output-card console-output">${esc(runtime.output||'等待操作。')}</pre>`)}</div></div>
   <div class="grid grid-2" style="margin-top:15px"><div>${card('WorkBuddy 安装包',`<div class="check-row"><span>01</span><span><b>运营 Skill</b><br><small>SKILL.md 与业务参考资料</small></span></div><div class="check-row"><span>02</span><span><b>MCP Connector</b><br><small>workbuddy/connector，提供结构化数据工具</small></span></div><div class="check-row"><span>03</span><span><b>Buddy 应用配置</b><br><small>workbuddy/buddy-app.preview.json</small></span></div><div class="notice green" style="margin-top:12px"><span>→</span><span>在 WorkBuddy 开放平台创建 Buddy 应用后，绑定 douyin-ops Skill、豆蜂 Connector 和 browser-skill。</span></div>`)}</div>
-  <div>${card('数据回采计划',`<form id="job-form"><div class="form-grid">${field('任务名称','jobLabel','例如：视频 001 T+1 回采')}${field('抖音页面地址','jobUrl','https://www.douyin.com/video/...','url')}<div class="field"><label>读取内容</label><select name="extractor"><option value="currentVideo">视频公开数据</option><option value="creatorMetrics">创作者后台数据</option><option value="account">账号主页信息</option></select></div>${field('首次执行时间','nextRunAt','','datetime-local')}<div class="field"><label>重复</label><select name="repeat"><option value="once">仅一次</option><option value="daily">每天</option><option value="weekly">每周</option></select></div></div><div class="form-actions"><button class="button button-green">保存计划</button><span class="form-hint">本地任务调度器按排期调用 BrowserSkill，只读采集并保存真实回执；缺登录时停止并提示处理。</span></div></form>`)}</div></div>
+  <div>${card('数据回采计划',`<form id="job-form"><div class="form-grid">${field('任务名称','jobLabel','例如：视频 001 T+1 回采')}${field('抖音页面地址','jobUrl','https://www.douyin.com/video/...','url')}<div class="field"><label for="job-extractor">读取内容</label><select name="extractor" id="job-extractor"><option value="currentVideo">视频公开数据</option><option value="creatorMetrics">创作者后台数据</option><option value="account">账号主页信息</option></select></div>${field('首次执行时间（北京时间）','nextRunAt','','datetime-local')}<div class="field"><label>重复</label><select name="repeat"><option value="once">仅一次</option><option value="daily">每天</option><option value="weekly">每周</option></select></div></div><div class="form-actions"><button class="button button-green">保存计划</button><span class="form-hint">本地任务调度器按排期调用 BrowserSkill，只读采集并保存真实回执；缺登录时停止并提示处理。</span></div></form>`)}</div></div>
   <div style="margin-top:15px">${card('素材准备',`<form id="upload-form"><div class="form-grid"><div class="field full"><label>视频、封面或图文素材</label><input id="media-file" name="media" type="file" accept="video/mp4,video/quicktime,video/webm,image/png,image/jpeg,image/webp" required></div></div><div class="form-actions"><button class="button button-green">复制到工作区素材目录</button><span class="form-hint">准备后的路径可交给 WorkBuddy；BrowserSkill 在本地模式下完成上传。</span></div>${runtime.lastUploadPath?`<div class="output-card" style="margin-top:12px">${esc(runtime.lastUploadPath)}</div>`:''}</form>`)}</div>
-  <div class="section-row"><h2>回采任务</h2><span class="pill">${runtime.jobs.length} 个</span></div>${runtime.jobs.length?`<div class="card table-wrap"><table class="data-table"><thead><tr><th>任务</th><th>计划时间</th><th>频率</th><th>执行器</th><th></th></tr></thead><tbody>${runtime.jobs.map(j=>`<tr><td>${esc(j.label)}</td><td>${esc(j.nextRunAt?new Date(j.nextRunAt).toLocaleString('zh-CN'):'—')}</td><td>${esc(j.repeat)}</td><td><span class="pill green">${j.runner === 'local' ? '本地执行器' : '等待接入'}</span></td><td><button class="text-link" data-job-delete="${esc(j.id)}">删除</button></td></tr>`).join('')}</tbody></table></div>`:empty('⌁','没有回采计划','添加 T+1、T+7 或周期性数据采集计划。')}
+  <div class="section-row"><h2>回采任务</h2><span class="pill">${runtime.jobs.length} 个</span></div>${runtime.jobs.length?`<div class="card table-wrap"><table class="data-table"><thead><tr><th>任务</th><th>下次执行（北京时间）</th><th>频率</th><th>状态</th><th></th></tr></thead><tbody>${runtime.jobs.map(job => captureJobRow(job, runtime.jobsRunning)).join('')}</tbody></table></div>`:empty('⌁','没有回采计划','添加 T+1、T+7 或周期性数据采集计划。')}
   <div class="section-row"><h2>本地执行记录</h2><span class="pill">${runtime.activity.length} 条</span></div>${runtime.activity.length?`<div class="card">${runtime.activity.slice(0,12).map(a=>`<div class="kb-item"><div class="kb-meta"><span>${esc(new Date(a.at).toLocaleString('zh-CN'))} · ${esc(a.type)}</span><span class="pill ${a.ok?'green':'orange'}">${a.ok?'成功':'需处理'}</span></div><b>${esc(a.label||a.action||'浏览器任务')}</b><p>${esc(a.message||'已记录执行结果')}</p></div>`).join('')}</div>`:empty('⌘','还没有执行记录','启动 BrowserSkill 会话后，状态会记录在这里。')}`;}
 
 function settings(){return `${head('WORKSPACE SETTINGS','连接与设置','管理账号定位、人设和本地数据。工作台数据会同步保存到本地服务。')}

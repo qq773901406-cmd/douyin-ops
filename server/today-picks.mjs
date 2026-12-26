@@ -54,6 +54,11 @@ function priority(run,{ap,advisor,works,plans,now,day}){
     return rank(0,'这是今天已采纳的计划对应的待审稿，优先核对成品。');
   }
   if(coast)return rank(1,coastReason(run));
+  if(run.comparison){
+    const intro=run.comparison.cut==='making'?'用本集赛道展示铺路、搭景和实机试跑。':
+      '把'+run.comparison.options.join('和')+'放在同一里程对比。';
+    return rank(1,intro+'番外不计票，投票留在第 '+run.comparison.episode+' 集正片。');
+  }
   if(checks.some(c=>c.label==='近期相似稿'))return rank(8,'和近期稿件相似，先核对这期独有的看点。');
   if(series&&advisor.autoReduce&&slowedToday(rows(advisor.signals?.cooldowns).filter(r=>sameAccount(r,ap.account)),series,now))
     return rank(7,'同栏目连续三篇吸粉较低，今天在降频期，建议先看其他稿件。');
@@ -88,6 +93,9 @@ export function todayPicks({ap,advisor,now}={}){
     if(!text(r.id)||r.status!=='review'||r.draftId||r.postKey||r.queueStatus||r.supersededBy||tracked.has(r.id)||
       !text(r.content?.title)||!text(r.content.caption)||!preview(r))continue;
     if(r.episode?.coast&&(!coast?.selected||coast.stage!=='review'||coast.runId!==r.id||coast.episode!==r.episode.episode))continue;
+    if(r.comparison&&(!coast?.selected||!['bind','voting'].includes(coast.stage)||r.comparison.sourceRunId!==coast.runId||
+      r.comparison.episode!==coast.episode||!Array.isArray(r.comparison.options)||r.comparison.options.length!==2||
+      r.comparison.options.some((o,i)=>o!==coast.options?.[i])))continue;
     const key=copyKey(r);
     if(!key||seen.has(key))continue;
     candidates.push({...priority(r,{ap,advisor:context,works,plans,now,day}),key});

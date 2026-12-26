@@ -73,6 +73,8 @@ test('read-only shortlist keeps the ballot first and remembers a selected altern
   assert.equal(view.stage,'review');
   assert.equal(view.day,'2026-12-15');
   assert.equal(view.choices[0].id,first.id);
+  assert.equal(view.choices[0].producedDay,view.day);
+  assert.equal(view.choices[0].contentDeclaration,'ai-generated');
   assert.match(view.choices[0].reason,/投票|地图/);
   assert.deepEqual(new Set(view.choices.map(c=>c.id)),new Set([first.id,second,third]));
   assert.equal(view.choices.find(c=>c.id===second).canQueue,false);
@@ -92,8 +94,49 @@ test('read-only shortlist keeps the ballot first and remembers a selected altern
   f.clock.time+=60000;
   const tomorrow=await today.view();
   assert.equal(tomorrow.day,'2026-12-16');
+  assert.equal(tomorrow.choices[0].producedDay,view.day);
   assert.equal(tomorrow.stage,'review');
   assert.deepEqual(tomorrow.choices.map(r=>r.id),[first.id,third]);
+});
+
+test('首页没有配置文件夹也能把本机成片送审，重启后可定位，原稿、声明和暂停状态保留', async t => {
+  const {today,ap,queue,workspace,root,restart} = await setup(t);
+  await queue.update(s => {s.config.folder='';});
+  const before=await queue.read(), view=await today.view();
+  assert.equal(view.choices[0].canQueue,true);
+  assert.equal((await ap.snapshot()).queueReady,true);
+  const result=await today.decide(input(view,'queue'),view.revision);
+  assert.equal(result.stage,'pending',result.message);
+  const {value:{items,config}}=await queue.read();
+  assert.deepEqual(config,before.value.config);
+  assert.equal(config.enabled,false);
+  assert.equal(items.length,1);
+  const [item]=items, [draft]=(await workspace.read()).value.drafts;
+  assert.equal(item.sourceDraftId,draft.id);
+  assert.equal(item.status,'pending');
+  assert.equal(item.approval,null);
+  assert.equal(item.contentDeclaration,'ai-generated');
+  assert.equal(item.aiGenerated,true);
+  assert.match(item.localDraftSha256,/^[a-f0-9]{64}$/);
+  const preview=await ap.automation.preview(item.id);
+  assert.equal(preview.directory,join(root,'automation','inbox'));
+  assert.deepEqual(await readFile(preview.path),await readFile(draft.asset));
+  assert.equal((await restart()).done.entryId,item.id);
+  await assert.rejects(today.decide(input(view,'queue'),view.revision),{status:409});
+});
+
+test('首页遇到账号不符仍能收稿，不显示会失败的送审操作', async t => {
+  const {today,ap,queue,unchanged}=await setup(t);
+  await queue.update(s=>Object.assign(s.config,{folder:'',reviewSince:'2021-01-01',reviewWorkspace:'另一个工作区'}));
+  const view=await today.view(), blocked=await ap.snapshot();
+  assert.equal(blocked.queueReady,false);
+  assert.match(blocked.queueIssue,/工作区/);
+  assert.equal(view.choices[0].canQueue,false);
+  assert.equal(view.queueRevision,'');
+  await assert.rejects(today.decide({...input(view,'queue'),queueRevision:(await queue.read()).revision},view.revision),{status:409});
+  await unchanged();
+  assert.equal((await today.decide(input(view,'draft'),view.revision)).stage,'saved');
+  assert.equal((await queue.read()).value.items.length,0);
 });
 
 test('a video saved as a local draft never changes the queue or approval state',async t=>{

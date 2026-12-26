@@ -63,6 +63,8 @@ async function* ownedPages(cli, limit) {
 async function ownedVideo(cli, workId) {
   for await (const page of ownedPages(cli, videoPages)) {
     const video = page.videos.find(row => row.id === workId);
+    if (video?.visibility && !['public','unknown'].includes(video.visibility))
+      throw invalid('该作品当前不可公开查看，请核对可见范围与审核状态。');
     if (video) return video;
   }
   throw invalid('未在当前抖音账号最近 10 页作品中核实该作品 ID，请核对账号、作品及可见性。');
@@ -78,6 +80,7 @@ export async function recentCoastVideos(cli, expectedOwner, matches) {
   for await (const page of ownedPages(cli, 3)) {
     hasMore = page.hasMore;
     for (const row of page.videos) {
+      if (row?.visibility && !['public','unknown'].includes(row.visibility)) continue;
       if (!positiveId(row?.id) || row.id.length < 6 || !matches(row)) continue;
       if (!found.has(row.id)) found.set(row.id, { workId: row.id, title: row.title, createdAt: row.createdAt || '' });
     }

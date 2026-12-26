@@ -21,12 +21,24 @@ export function restoreTrash(state, id) {
   state[entry.collection].push(structuredClone(entry.item)); state.trash.splice(index, 1);
 }
 
+export const metricKeys = Object.freeze(['plays', 'likes', 'mComments', 'shares', 'saves', 'followers', 'baseline', 'completion', 'retention', 'conversion']);
+const percentages = new Set(['completion', 'retention', 'conversion']);
+export const isPlatformMetric = row => row?.source === 'douyin-tracking' || row?.source === 'bilibili-tracking';
+const missing = value => value == null || typeof value === 'string' && !value.trim();
+
+// Manual HTML inputs use strings. Platform measurements use numbers. Neither
+// an absent field nor a non-numeric label represents a measured zero.
+export function metricValue(value, key) {
+  if (typeof value === 'string' && /^(?:\d+\.?\d*|\.\d+)$/.test(value.trim())) value = Number(value.trim());
+  if (!Number.isFinite(value) || value < 0) return null;
+  return (percentages.has(key) ? value <= 100 : Number.isSafeInteger(value)) ? value : null;
+}
+
 export function validateMetric(item) {
   if (!String(item.mTitle || item.title || '').trim()) throw new Error('请填写视频标题。');
-  for (const key of ['plays', 'likes', 'mComments', 'shares', 'saves', 'followers', 'baseline', 'completion', 'retention', 'conversion']) {
-    if (item[key] === '' || item[key] === undefined) continue;
-    const number = Number(item[key]);
-    if (!Number.isFinite(number) || number < 0 || (['completion', 'retention', 'conversion'].includes(key) ? number > 100 : !Number.isSafeInteger(number))) throw new Error('数量应为非负整数，百分比应在 0–100 之间。');
+  for (const key of metricKeys) {
+    if (!missing(item[key]) && metricValue(item[key], key) === null)
+      throw new Error('数量应为非负整数，百分比应在 0–100 之间。');
   }
   return item;
 }

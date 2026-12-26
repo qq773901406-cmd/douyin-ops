@@ -1,3 +1,6 @@
+import { videoAttachment, checkedCut, shotRate } from './local-video.mjs';
+import { referenceFile, referenceRange, referenceDuration, referenceIssue, sameAsReference, motionPrompt, secondsText } from './motion-reference.mjs';
+
 export const videoStatuses = { planned: '构思中', ready: '待制作', producing: '制作中', blocked: '遇到问题', completed: '已完成' };
 export const videoRatios = ['9:16', '16:9', '1:1'];
 export const videoReviewStatuses = { pending: '待验收', approved: '已通过', rejected: '需返工' };
@@ -13,6 +16,11 @@ function optionalText(value, maximum, label, singleLine = false) {
 }
 
 export function newShot(overrides = {}) {
+  if (overrides.localVideo && overrides.localVideo.path !== overrides.asset) {
+    overrides = { ...overrides };
+    delete overrides.localVideo;
+    delete overrides.cut;
+  }
   return {
     seconds: 5, action: '', camera: '中景，固定机位。',
     referenceImage: '', startState: '', endState: '', asset: '', reviewStatus: 'pending', reviewNotes: '',
@@ -21,7 +29,102 @@ export function newShot(overrides = {}) {
   };
 }
 
+// These are the actual five-second I2V inputs when a creator explicitly
+// chooses fixed prompts. Never infer this mode from a project name.
+export function kittenDuetPrompts() {
+  return [
+    'From beside its ear, the black and white kitten on the right reaches its inner paw towards the lens. Its pink pad fills the lower foreground below both eyes. Both paws return to its chest. The orange tabby tilts its head. Static camera.',
+    'The orange tabby on the left lifts both front paws from its chest to the sides of its ears, eyes visible. The black and white kitten blinks. The tabby lowers both paws to its chest, still standing. Static camera.',
+    'The orange tabby on the left offers its inner paw for a high five. The black and white kitten raises its outer paw on screen right. Their paws miss. The tabby retracts its paw. The outer paw stays raised. Static wide shot.',
+    'The black and white kitten on the right looks at its raised outer paw and slowly draws it to its chest. The orange tabby tracks the paw. Both face the camera. The tabby tilts its head. Only ears twitch. Static camera.'
+  ];
+}
+
+export function kittenDuetStory(prompts) {
+  // Changing even one fixed prompt leaves this authored storyboard.
+  if (!Array.isArray(prompts) || prompts.length !== 4 || kittenDuetPrompts().some((p, i) => prompts[i] !== p)) return '';
+  return '右边的黑白猫把粉扑扑的爪垫伸向镜头。左边的橘猫跟着举起双爪，轻轻贴在耳边。橘猫伸爪等着击掌，黑白猫却举起了外侧的爪子，扑了个空。它瞄一眼举错的爪，默默收回胸前。两只猫一起看向镜头，橘猫歪了歪头。';
+}
+
+export const kittenDuetTitles = Object.freeze([
+  '说好一起击掌，怎么举错爪了', '橘猫的爪子在半空等了一会儿', '黑白猫悄悄收回了那只爪', '击掌的时候，队友举了另一只爪'
+]);
+export const kittenDuetCaptions = Object.freeze([
+  '橘猫的爪子都伸好了，你猜黑白猫举了哪一边？',
+  '你先注意到那只举错的爪子，还是最后那个歪头？',
+  '黑白猫低头看了看自己的爪子。它是不是也发现了？',
+  '这次没对上。再来一遍，它俩能击到掌吗？'
+]);
+
+// Exclude quotes, escapes and JSON delimiters from the model grammar.
+export const petPromptPattern = "^[A-Za-z][A-Za-z ,.!?:;()'-]{79,449}$";
+const promptCharacters = new RegExp(petPromptPattern);
+export function petPromptIssue(prompt) {
+  if (typeof prompt !== 'string' || !promptCharacters.test(prompt) || (prompt.match(/[A-Za-z]{2,}/g) || []).length < 12) {
+    return '请写 80–450 个字符、至少 12 个词的英文动作。以英文字母开头，只用英文和常用标点。';
+  }
+  return '';
+}
+
+export function actionSignature(prompt) {
+  // Keep subject words such as "the first kitten". Only remove standalone
+  // sequence labels, punctuation and spacing that can hide a repeated beat.
+  return prompt.toLowerCase()
+    .replace(/^(?:the )?(?:(?:first|second|third|fourth|last|final|opening|closing) (?:shot|scene|clip|take)|(?:shot|scene|clip|take) (?:one|two|three|four|first|second|third|fourth|[a-d]))\b[ .,:!-]*/u, '')
+    .replace(/^(?:first|second|third|fourth|last|finally|next|then)\s*[:,.-]\s*/u, '')
+    .replace(/[^a-z]+/gu, ' ').trim();
+}
+
+function kittenDuet() {
+  const poses = [
+    '橘猫在左后方，两只前爪悬在胸前。右前方的黑白猫张着嘴，双爪贴着耳边看镜头。',
+    '两猫站立，前爪收在胸前。左边橘猫歪着头，右边黑白猫张嘴望向镜头。',
+    '两猫看向镜头，橘猫在左，黑白猫在右，各自双爪停在胸口，后脚稳稳着地。',
+    '两猫并排，左边橘猫双爪停在胸前，右边黑白猫歪头，把靠画面右边的外侧前爪举到耳边，另一爪留在胸前。',
+    '两猫前爪都收至胸前，一起看镜头，橘猫学着黑白猫的样子歪头。'
+  ];
+  const scenes = [
+    ['第一秒，黑白猫把靠画面中间的前爪从耳旁探向镜头。到第 2 秒，粉色爪垫靠近镜头下沿，双眼仍然可见。接着它把两爪收至胸前，橘猫晚半拍歪头。',
+      '固定低机位，黑白猫在右前方，左后方保留橘猫全身。只有伸出的爪垫变大，镜头不推近。'],
+    ['第一秒，橘猫抬起胸前的双爪。第 2 到 3 秒，两爪分开轻贴耳边，露出两眼。黑白猫慢半拍眨眼。最后两秒橘猫放低双爪，仍然站着。',
+      '固定低机位，橘猫占左前景，黑白猫留在右后方。两猫的耳尖和前爪都入画。'],
+    ['第一秒橘猫望向同伴，伸出靠中间的前爪等它击掌。黑白猫慢半拍举起靠画面右边的外侧前爪。两爪隔空错开。最后一秒橘猫缩回爪子，黑白猫仍举着那只爪。',
+      '正面固定全景，橘猫在左，黑白猫在右。保留两猫之间的空隙、耳尖和脚掌接地点。'],
+    ['第一秒黑白猫瞄向自己举错的爪。第 2 到 3 秒，它把这只爪缓缓收回胸前，橘猫的目光跟着爪子移动。两猫一起看向镜头，橘猫晚半拍歪头，最后半秒只动耳尖。',
+      '低机位双猫同框。保持上一镜的站位和地面接触点，两张脸都在焦内。']
+  ];
+  return {
+    ...newVideo(), title: '说好一起击掌，怎么举错爪了',
+    subject: '两只写实幼猫。左侧是额头带条纹的橘色虎斑猫，右侧是头顶有黑斑、鼻梁和胸口雪白的黑白猫。',
+    setting: '同一间明亮的屋子，浅色地砖，窗光从画面左侧照入，背景家具位置固定。',
+    style: '真实毛发与柔和日光，动作俏皮。用视线、前爪和半拍的时间差讲故事。',
+    visualIdentity: '全程只有这两只猫，保持脸纹、体型、尾巴与左右关系。后脚承重，前爪从肩部自然带动，两猫轮廓分开。光线和地面倒影一致，无新增服饰或道具。全镜静音，始终不叠加字幕、对白文字或贴纸。',
+    notes: '按四个五秒镜头准备独立首帧。核对伸爪、抱头、举错爪和收爪的先后。单镜保持静音，合成时再配原创音乐。',
+    shots: scenes.map(([action, camera], index) => newShot({ action, camera, startState: poses[index], endState: poses[index + 1] }))
+  };
+}
+
+/** Only the visible actions transfer to a local planning draft. Never infer
+ * media, approval, notes, cost, or a production request from a project. */
+export function petBriefsFromVideo(project) {
+  const shots = project?.shots;
+  if (!Array.isArray(shots) || shots.length !== 4 || shots.some(shot => shot?.seconds !== 5)) {
+    throw new Error('请选择四个镜头、每镜五秒的制作项目。');
+  }
+  return shots.map((shot, i) => {
+    const text = typeof shot.action === 'string' ? shot.action.trim().replace(/\s+/gu, ' ') : '';
+    if (!text || text.length > 180 || /[\u0000-\u001f\u007f]/u.test(text)) {
+      throw new Error(`镜头 ${i + 1} 的动作需要 1–180 字，请在制作台精简后再带入。`);
+    }
+    if (/(?:https?:\/\/|file:|[a-z]:[\\/]|\\\\|\/(?:home|users|mnt|tmp|var)\/)/iu.test(text)) {
+      throw new Error(`镜头 ${i + 1} 的动作里有路径或网址，请只保留动作说明。`);
+    }
+    return text;
+  });
+}
+
 export function newVideo(template = 'blank') {
+  if (template === 'kitten-duet') return kittenDuet();
   const kitten = template === 'kitten';
   const states = [
     '同一客厅木地板上，小猫坐着，粉色蝴蝶结发夹在前爪旁的地上。',
@@ -50,9 +153,38 @@ export function newVideo(template = 'blank') {
   };
 }
 
+// Archival metadata belongs to one rendered file. It is retained on ordinary
+// edits, never accepted as proof of a new render or a publication.
+const renderFields = ['localVideo', 'generationReceipt', 'audioVerification', 'motionVerification', 'editVerification',
+  'sourceProductionId', 'sourceProductionResumeId', 'sourceMediaTaskId', 'originalTaskId', 'originalMediaId', 'downloadRecovery'];
+const aiContent = video => video?.aiGenerated === true || video?.contentDeclaration === 'ai-generated';
+
+export function saveVideoEdit(input, original) {
+  const next = { ...input };
+  const same = original?.asset && original.asset === String(input.asset || '').trim() && original.id === input.id;
+  for (const key of renderFields) {
+    delete next[key];
+    if (same && Object.hasOwn(original,key)) next[key] = original[key];
+  }
+  if (aiContent(original)) {
+    next.aiGenerated = true;
+    next.contentDeclaration = 'ai-generated';
+  } else if (original?.contentDeclaration) next.contentDeclaration = original.contentDeclaration;
+  const project=validateVideo(next);
+  if(original?.motionReference && original.id===input.id) {
+    const byId=new Map(original.shots.map(shot=>[shot.id,shot]));
+    for(const shot of project.shots) {
+      if(shot.reviewStatus==='approved' && (original.motionReference.sha256!==project.motionReference?.sha256 ||
+         JSON.stringify(byId.get(shot.id)?.motion)!==JSON.stringify(shot.motion))) shot.reviewStatus='pending';
+    }
+  }
+  return project;
+}
+
 export function copyVideo(input) {
   const copy = structuredClone(input);
   delete copy.id; delete copy.createdAt; delete copy.updatedAt;
+  for (const key of renderFields) delete copy[key];
   copy.title = `${short(input.title, 114) || '视频项目'}（副本）`;
   copy.status = 'planned'; copy.asset = ''; copy.blocker = ''; copy.cost = '';
   copy.shots = (copy.shots || []).map(shot => newShot({ ...shot, id: undefined, asset: '', reviewStatus: 'pending', reviewNotes: '' }));
@@ -72,6 +204,7 @@ export function validateVideo(input) {
   }
   project.characterReference = optionalText(input.characterReference, 2000, '角色参考图', true);
   project.visualIdentity = optionalText(input.visualIdentity, 5000, '角色视觉约束');
+  if (input.motionReference!==undefined) project.motionReference=referenceFile(input.motionReference);
   project.ratio = input.ratio ?? '9:16';
   project.status = input.status ?? 'planned';
   project.budget = input.budget ?? 'free';
@@ -97,12 +230,19 @@ export function validateVideo(input) {
     shotIds.add(id);
     const reviewStatus = shot.reviewStatus === undefined ? 'pending' : shot.reviewStatus;
     if (typeof reviewStatus !== 'string' || !Object.hasOwn(videoReviewStatuses, reviewStatus)) throw new Error(`分镜 ${index + 1} 验收状态无效。`);
+    const asset = optionalText(shot.asset, 2000, `分镜 ${index + 1} 素材路径`, true);
+    const attachment = videoAttachment(asset,shot.localVideo);
+    if (shot.localVideo && asset && shot.localVideo.path === asset && !attachment)
+      throw new Error(`分镜 ${index + 1} 的本机素材记录不完整，请重新选择视频。`);
+    const motion=referenceRange(shot.motion,project.motionReference);
+    const cut = shot.localVideo && shot.localVideo.path!==asset ? undefined : checkedCut(shot.cut,attachment,shotRate({motion}));
     return {
+      ...(motion ? {motion} : {}),
       id, seconds, action, camera: short(shot.camera, 1000),
       referenceImage: optionalText(shot.referenceImage, 2000, `分镜 ${index + 1} 参考图`, true),
       startState: optionalText(shot.startState, 2000, `分镜 ${index + 1} 起点状态`),
       endState: optionalText(shot.endState, 2000, `分镜 ${index + 1} 终点状态`),
-      asset: optionalText(shot.asset, 2000, `分镜 ${index + 1} 素材路径`, true),
+      asset, ...(attachment ? {localVideo:attachment} : {}), ...(cut ? {cut} : {}),
       reviewStatus,
       reviewNotes: optionalText(shot.reviewNotes, 5000, `分镜 ${index + 1} 验收备注`)
     };
@@ -110,15 +250,72 @@ export function validateVideo(input) {
   if (project.status === 'blocked' && !project.blocker) throw new Error('请记录遇到的问题，方便下次继续。');
   if (project.status === 'completed' && !project.asset) throw new Error('标记完成前，请填写成片文件路径或链接。');
   for (const key of ['id', 'createdAt', 'updatedAt', 'sourceProductId']) if (input[key]) project[key] = short(input[key], 100);
+  if (aiContent(input)) {
+    project.aiGenerated = true;
+    project.contentDeclaration = 'ai-generated';
+  } else if (input.contentDeclaration === 'external-source') project.contentDeclaration = input.contentDeclaration;
+  if (project.asset) {
+    for (const key of renderFields) if (input[key] != null) project[key] = structuredClone(input[key]);
+  }
   return project;
+}
+
+export function studioDraft(project, state) {
+  const video = validateVideo(project);
+  if (!video.id || video.status !== 'completed') throw new Error('请先完成制作并填写成片路径。');
+  if (sameAsReference(video.motionReference,video)) throw new Error('原动作参考片不能代替成片，请核对项目结果。');
+  const matches = state.drafts.filter(d => d.sourceVideoId === video.id);
+  if (matches.length > 1) throw new Error('此项目已有多份发布草稿，请到发布计划核对原稿。');
+  if (matches.length) return { draft:matches[0], existing:true, changed:matches[0].asset !== video.asset };
+  if (state.trash?.some(entry => entry.collection === 'drafts' && entry.item.sourceVideoId === video.id))
+    throw new Error('此项目的发布草稿已在回收站，请在数据管理中恢复原稿。');
+  if (video.sourceProductionId) throw new Error('此项目由每日生产管理，请在那里核对原稿与回执。');
+  const draft = {
+    id:crypto.randomUUID(), sourceVideoId:video.id, sourceProductId:video.sourceProductId || '',
+    platform:'douyin', pubTitle:video.title, format:'视频', asset:video.asset, caption:'', hashtags:'', cover:'',
+    status:'待人工准备', date:new Date().toLocaleDateString('zh-CN')
+  };
+  if (video.localVideo) draft.localVideo = structuredClone(video.localVideo);
+  if (video.contentDeclaration) draft.contentDeclaration = video.contentDeclaration;
+  if (video.aiGenerated) draft.aiGenerated = true;
+  if (video.sourceMediaTaskId) draft.sourceMediaTaskId = video.sourceMediaTaskId;
+  return { draft, existing:false, changed:false };
+}
+
+/** Compare the written cut, without inferring what the video actually shows. */
+export function shotBoundary(shots, index) {
+  if (!Number.isInteger(index) || index < 1 || !shots?.[index] || !shots[index - 1]) return null;
+  const text = value => typeof value === 'string' ? value.trim() : '';
+  const before = text(shots[index - 1].endState);
+  const after = text(shots[index].startState);
+  const comparable = value => value.replace(/\s+/gu, ' ');
+  return { before, after, status: !before || !after ? 'missing' : comparable(before) === comparable(after) ? 'match' : 'check' };
+}
+
+/** Each review includes the cut into the shot. Preserve notes, assets and explicit rejections. */
+export function resetChangedCuts(previous, current) {
+  const incoming = shots => new Map(shots.map((shot, i) => {
+    const last = shots[i - 1];
+    return [shot.id, last && JSON.stringify([last.id, last.asset?.trim(), last.endState?.trim(), Number(last.seconds),last.cut?.startFrame,last.cut?.endFrame])];
+  }));
+  const was = incoming(previous), now = incoming(current);
+  const reset = [];
+  for (const [i, shot] of current.entries()) {
+    if (shot.reviewStatus === 'approved' && was.has(shot.id) && was.get(shot.id) !== now.get(shot.id)) {
+      shot.reviewStatus = 'pending';
+      reset.push(i);
+    }
+  }
+  return reset;
 }
 
 /** A record checklist, not a filesystem check or an automatic visual quality verdict. */
 export function videoQuality(input = {}) {
   const shots = Array.isArray(input?.shots) ? input.shots : [];
   const hasText = value => typeof value === 'string' && !!value.trim();
-  const comparable = value => typeof value === 'string' ? value.replace(/\s+/gu, ' ').trim() : '';
-  const issues = [];
+  const issues = [], assets = new Map();
+  const timing=referenceIssue({...input,shots});
+  if(timing) issues.push({code:'motion-timeline',message:timing});
   if (!hasText(input?.characterReference)) issues.push({ code: 'character-reference', message: '尚未绑定角色参考图。' });
   if (!hasText(input?.visualIdentity)) issues.push({ code: 'visual-identity', message: '尚未填写角色外观与道具的视觉约束。' });
   if (!shots.length) issues.push({ code: 'no-shots', message: '尚未添加分镜。' });
@@ -126,19 +323,48 @@ export function videoQuality(input = {}) {
     const shot = value || {};
     const add = (code, message) => issues.push({ code, message: `分镜 ${shotIndex + 1}：${message}`, shotId: shot.id, shotIndex });
     if (!hasText(shot.action)) add('shot-action', '单镜动作待补充。');
+    if(sameAsReference(input.motionReference,shot)) add('motion-source','请用实际生成结果替换参考原片。');
     if (!Number.isInteger(Number(shot.seconds)) || Number(shot.seconds) < 1 || Number(shot.seconds) > 120) add('shot-duration', '镜头时长须为 1–120 秒的整数。');
     if (!hasText(shot.referenceImage) && !hasText(input?.characterReference)) add('shot-reference', '缺少镜头参考图或可继承的角色参考图。');
     if (!hasText(shot.startState)) add('start-state', '起点状态待补充。');
     if (!hasText(shot.endState)) add('end-state', '终点状态待补充。');
     if (!hasText(shot.asset)) add('missing-asset', '尚未记录镜头素材。');
+    else {
+      const asset = shot.asset.trim();
+      const key = /^[a-z]:[\\/]/i.test(asset) ? asset.replaceAll('\\', '/').toLowerCase() : asset;
+      if (assets.has(key)) add('reused-asset', `与分镜 ${assets.get(key) + 1} 记录了同一素材，请核对是否误用了相同视频。`);
+      else assets.set(key, shotIndex);
+    }
     if (shot.reviewStatus === 'rejected') add('rejected', `镜头需返工${hasText(shot.reviewNotes) ? `：${shot.reviewNotes.trim()}` : '，请补充问题备注'}。`);
     else if (shot.reviewStatus !== 'approved') add('pending-review', '镜头尚未验收通过。');
-    const previous = shots[shotIndex - 1];
-    if (previous && hasText(previous.endState) && hasText(shot.startState) && comparable(previous.endState) !== comparable(shot.startState)) {
+    if (shotBoundary(shots, shotIndex)?.status === 'check') {
       add('continuity-review', '起点与上一镜终点的记录不同，请核对动作、道具位置和场景衔接；文字不同不代表画面一定有误。');
     }
   }
   return { shotCount: shots.length, approvedCount: shots.filter(shot => shot?.reviewStatus === 'approved').length, readyForAssembly: issues.length === 0, issues };
+}
+
+/** A single generation prompt excludes file locations and production records. */
+export function shotPrompt(project, index) {
+  const shot = project?.shots?.[index];
+  if (!Number.isInteger(index) || index < 0 || !shot) throw new Error('请选择已有分镜。');
+  if (shot.motion) return motionPrompt(project,index);
+  const seconds = Number(shot.seconds);
+  if (!Number.isInteger(seconds) || seconds < 1 || seconds > 120) throw new Error('请先核对本镜时长。');
+  if (!videoRatios.includes(project.ratio)) throw new Error('请先核对画幅。');
+  const sentence = value => {
+    const text = String(value || '').trim().replace(/\s+/gu, ' ');
+    return text && !/[。！？.!?]$/u.test(text) ? text + '。' : text;
+  };
+  if (!sentence(shot.action)) throw new Error('请先填写本镜动作。');
+  return [
+    `${seconds} 秒，${project.ratio}，一镜到底。`,
+    ...[project.subject, project.setting, project.style, shot.camera].map(sentence),
+    shot.startState?.trim() && `开场时，${sentence(shot.startState)}`,
+    sentence(shot.action),
+    shot.endState?.trim() && `收尾时，${sentence(shot.endState)}`,
+    sentence(project.visualIdentity)
+  ].filter(Boolean).join('');
 }
 
 export function videoPrompt(input) {
@@ -146,13 +372,18 @@ export function videoPrompt(input) {
   const quality = videoQuality(p);
   let elapsed = 0;
   const shots = p.shots.map((shot, index) => {
-    const start = elapsed; elapsed += shot.seconds;
+    const start = elapsed; elapsed = Number((elapsed+referenceDuration(shot)).toFixed(6));
     return [
       `分镜 ${index + 1}｜${start}–${elapsed} 秒｜编号：${shot.id}`,
+      ...(shot.motion ? [
+        '原动作区间 '+secondsText(shot.motion.startUs)+'–'+secondsText(shot.motion.endUs)+' 秒，出点不含，原片逐帧对照。',
+        '本镜替换提示词　'+motionPrompt(p,index)
+      ]:[]),
       `参考图：${shot.referenceImage || p.characterReference || '待绑定，先确认角色与关键帧'}`,
       `起点状态：${shot.startState || '待补充'}`, `单镜动作：${shot.action}`,
       `镜头：${shot.camera || '自然构图，动作清晰'}`, `终点状态：${shot.endState || '待补充'}`,
       `镜头素材记录：${shot.asset || '缺少素材，尚未记录生成结果'}`,
+      ...(shot.cut ? [`使用范围 ${(shot.cut.startFrame/shotRate(shot)).toFixed(3)}–${(shot.cut.endFrame/shotRate(shot)).toFixed(3)} 秒，按 ${shotRate(shot)} 帧/秒拼接`] : []),
       `验收记录：${videoReviewStatuses[shot.reviewStatus]}${shot.reviewNotes ? `；${shot.reviewNotes}` : ''}`
     ].join('\n');
   });
@@ -161,6 +392,8 @@ export function videoPrompt(input) {
     `主角：${p.subject || '按分镜设定保持一致'}`, `场景：${p.setting || '按分镜设定'}`, `风格：${p.style || '自然连贯'}`,
     `角色参考图：${p.characterReference || '待绑定'}`, `视觉约束：${p.visualIdentity || '待补充角色、服饰与道具的固定特征'}`,
     `参考视频：${p.referenceVideo || '未指定'}`,
+    ...(p.motionReference ? ['本机原动作参考片　'+p.motionReference.fileName+'，'+p.motionReference.frames+' 帧'+
+      (p.motionReference.estimatedEnd?'，片尾时长为估算值':'')+'。按每段原片范围绑定视频与角色参考图。'] : []),
     '', ...shots.flatMap(shot => [shot, '']),
     `制作检查：${quality.approvedCount}/${quality.shotCount} 个镜头已登记验收通过。`,
     ...(quality.issues.length ? quality.issues.map(issue => `待处理：${issue.message}`) : ['镜头记录已齐备；进入剪辑前仍需核实每个素材文件、播放效果与使用范围。']),

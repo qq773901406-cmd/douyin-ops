@@ -8,9 +8,15 @@
   <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 40 40'%3E%3Crect width='40' height='40' rx='10' fill='%23174e38'/%3E%3Ctext x='20' y='30' text-anchor='middle' font-size='29' font-weight='bold' fill='white'%3E蜂%3C/text%3E%3C/svg%3E" />
   <link rel="stylesheet" href="./app.css" />
   <link rel="stylesheet" href="./product.css" />
+  <link rel="stylesheet" href="./planner-materials.css" />
+  <link rel="stylesheet" href="./workspace-repair.css" />
   <link rel="stylesheet" href="./shop.css" />
   <link rel="stylesheet" href="./amazon-workspace.css" />
   <link rel="stylesheet" href="./automation.css" />
+  <link rel="stylesheet" href="./operations.css" />
+  <link rel="stylesheet" href="./douyin-tracking.css" />
+  <link rel="stylesheet" href="./metric-history.css" />
+  <link rel="stylesheet" href="./bilibili-tracking.css" />
   <link rel="stylesheet" href="./douyin-cli-console.css" />
   <link rel="stylesheet" href="./studio.css" />
   <link rel="stylesheet" href="./pulse.css" />
@@ -33,16 +39,28 @@
       <div id="sync-status" class="sync-status">
         <span data-sync-message role="status" aria-live="polite">正在读取工作区…</span>
         <div class="sync-actions">
+          <button type="button" data-sync="restore-cache" hidden>使用浏览器副本</button>
+          <button type="button" data-sync="repair" hidden>检查工作区备份</button>
+          <button type="button" data-sync="start-empty" hidden>新建空白工作区</button>
           <button type="button" data-sync="retry" hidden>重试同步</button>
+          <button type="button" data-sync="compare" hidden>核对差异</button>
           <button type="button" data-sync="backup" hidden>导出本页备份</button>
           <button type="button" data-sync="recoveries" hidden>未同步备份</button>
           <button type="button" data-sync="reload" hidden>载入最新数据</button>
         </div>
       </div>
-      <section id="view" class="view" tabindex="-1"></section>
+      <section id="view" class="view" tabindex="-1">
+        <div data-startup class="card df-empty" role="status">
+          <strong>正在打开豆蜂…</strong>
+          <p data-startup-failure hidden>工作台组件没有加载完整。请确认本地服务正在运行，更新代码后需重新启动服务。无需清空浏览器数据。</p>
+          <noscript>请启用 JavaScript 后再打开工作台。</noscript>
+          <a class="button button-light" href="./" data-startup-reload>重新加载工作台</a>
+        </div>
+      </section>
     </main>
   </div>
   <div id="toast" class="toast" role="status" aria-live="polite"></div>
+  <script defer src="./startup.js"></script>
   <script type="module" src="./app.js"></script>
 </body>
 </html>

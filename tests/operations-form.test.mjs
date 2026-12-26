@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { operationsCatalog } from '../server/operations-catalog.mjs';
-import { restorePendingForm, operationRequestBody } from '../public/operations-form.js';
+import { beijingTaskInput, restorePendingForm, operationRequestBody } from '../public/operations-form.js';
 import { createOperations } from '../public/operations.js';
 
 const definition = kind => operationsCatalog.find(row => row.kind === kind);
@@ -15,6 +15,34 @@ function roundTrip(kind, form, intent = 'run') {
   assert.equal(JSON.stringify(retried), pending.fingerprint);
   return { original, restored, pending };
 }
+
+test('本机时区切换不改变北京表单的首次排期、周几、恢复显示和任务指纹', () => {
+  const previous = process.env.TZ;
+  try {
+    for (const tz of ['UTC', 'America/Los_Angeles', 'Asia/Shanghai', 'Pacific/Auckland']) {
+      process.env.TZ = tz;
+      for (const repeat of ['once', 'daily', 'weekly']) {
+        const at = '2026-12-28T00:10';
+        const { original, restored } = roundTrip('content.diagnosis', { name: '新的一周', at, repeat }, 'schedule');
+        const first = original.schedule.at || original.schedule.startAt;
+        assert.equal(first, '2026-12-27T16:10:00.000Z');
+        assert.equal(beijingTaskInput(Date.parse(first)), at);
+        assert.equal(restored.formDraft.at, at);
+        if (repeat === 'weekly') assert.deepEqual(original.schedule.daysOfWeek, [1]);
+      }
+    }
+  } finally {
+    if (previous === undefined) delete process.env.TZ;
+    else process.env.TZ = previous;
+  }
+});
+
+test('表单拒绝不存在的日期与跨日溢出时间', () => {
+  for (const at of ['', '2026-02-29T08:00', '2026-02-30T08:00', '2026-12-31T24:00', '2026-02-15T10:61', '2026-02-15T10:00Z']) {
+    assert.throws(() => operationRequestBody({ fields: [] }, 'test', { at }, 'schedule'), /有效的北京时间/);
+  }
+  assert.equal(operationRequestBody({ fields: [] }, 'test', { at: '2028-02-29T08:00' }, 'schedule').schedule.at, '2028-02-29T00:00:00.000Z');
+});
 
 test('重载恢复旧版 pending 记录中的任务类型、名称、输入和原始时间，重试指纹保持一致', () => {
   const { restored } = roundTrip('media.wan', {
@@ -75,6 +103,29 @@ test('损坏、缺少 key、未知类型或失效排期的 pending 记录不恢�
   }
 });
 
+test('下拉目标丢失、重复或读取失败时保留原编号并给出提示，不改成其他操作', async () => {
+  const { operationSelection } = await import('../public/operations-form.js');
+  const base = { id: 'chosen', title: '我的原任务', name: '我的原任务', platform: 'douyin', imageCount: 1 };
+  for (const [type, key, row] of [
+    ['product', 'products', base], ['draft', 'drafts', base], ['wanTask', 'tasks', { ...base, kind: 'media.wan' }]
+  ]) {
+    const field = { type, label: '测试目标' };
+    const selected = operationSelection(field, 'chosen', { [key]: [row] });
+    assert.equal(selected.problem, '');
+    assert.equal(selected.selected, 'chosen');
+    assert.match(selected.choices[0][1], /我的原任务/);
+    const missing = operationSelection(field, 'chosen', { [key]: [{ ...row, id: 'other' }] });
+    assert.equal(missing.absent, true);
+    assert.equal(missing.selected, 'chosen');
+    assert.match(missing.problem, /不可用/);
+    assert.match(operationSelection(field, 'chosen', { [key]: [row, row] }).problem, /编号重复/);
+  }
+  assert.equal(operationSelection({ type: 'bilibiliJob' }, '', {}).problem, '');
+  assert.match(operationSelection({ type: 'bilibiliJob' }, '', { bilibili: { error: '读取失败' } }).problem, /读取失败/);
+  assert.match(operationSelection({ type: 'bilibiliJob' }, 'abc', {}).problem, /原投稿/);
+  assert.match(operationSelection({ type: 'select', options: { douyin: '抖音' } }, 'bilibili', {}).problem, /原选项/);
+});
+
 test('Wan 恢复入口只预填原任务表单，下拉仅显示 Wan 任务且不提交执行', async t => {
   const elements = new Map(['[data-ops-status]', '[data-ops-list]', '[data-ops-editor]'].map(key => [key, { textContent: '', innerHTML: '' }]));
   const page = { querySelector: selector => elements.get(selector) };
@@ -98,7 +149,7 @@ test('Wan 恢复入口只预填原任务表单，下拉仅显示 Wan 任务且�
   const entry = { dataset: { operationKind: 'media.wanRecover', sourceTaskId: 'wan-original' } };
   await operations.handleClick({ target: { closest: selector => selector === '[data-operation-kind]' ? entry : null } });
   const html = operations.render();
-  assert.match(html, /<select name="taskId" id="ops-taskId" required>/);
+  assert.match(html, /<select name="taskId" id="ops-taskId" required aria-describedby="ops-choice-taskId">/);
   assert.match(html, /<option value="wan-original" selected>待恢复视频（结果待核实）<\/option>/);
   assert.doesNotMatch(html, /<option value="other-task"/);
   assert.deepEqual(navigations, ['operations']); assert.deepEqual(requests, [{ path: '/api/operations', method: 'GET' }]);

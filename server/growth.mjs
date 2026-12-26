@@ -51,11 +51,27 @@ function weeklyRecord(input,now){
   if(![plays,visits,Math.abs(net)].every(integer)||typeof net!=='number'||[likes,comments,shares].some(v=>v!=null&&!integer(v)))throw invalid('请使用创作者中心的整数，净增粉丝可以为负。');
   return {start:day(ms-6*DAY),end,plays,visits,net,likes:likes??null,comments:comments??null,shares:shares??null,observedAt:new Date(now).toISOString()};
 }
-export function growthView(s,state,posts,now){
+export function reviewEvidence(state,posts,since){
+  if(!since)return {state,posts};
+  const start=Date.parse(since+'T00:00:00+08:00');
+  const recent=row=>{
+    const stamp=row.platformPublishedAt||row.publishedAt||row.collectedAt||row.verifiedAt||row.createdAt||row.date;
+    const date=/^(\d{4})[-/](\d{1,2})[-/](\d{1,2})$/.exec(stamp);
+    return date?date[1]+'-'+date[2].padStart(2,'0')+'-'+date[3].padStart(2,'0')>=since:Date.parse(stamp)>=start;
+  };
+  const filtered={...state};
+  for(const key of ['metrics','ideas','research','videos'])filtered[key]=(state[key]||[]).filter(recent);
+  return {state:filtered,posts:posts.filter(recent)};
+}
+export function growthView(s,state,posts,now,since=''){
   const profile=profileFor(s,state.account);
   const series=profile.series, seriesId=idFor([state.account,series]);
   const runs=s.runs.filter(r=>r.account===state.account);
-  const metrics=growthMetrics({state,posts,runs:s.runs,now,seriesId,observations:profile.observations});
+  const counts=profile.counts.filter(row=>!since||row.day>=since);
+  const weeks=(profile.weeks||[]).filter(row=>!since||row.start>=since);
+  const start=Date.parse(since+'T00:00:00+08:00');
+  const observations=(profile.observations||[]).filter(row=>!since||Date.parse(row.observedAt)>=start);
+  const metrics=growthMetrics({...reviewEvidence(state,posts,since),runs:s.runs,now,seriesId,observations});
   const history=runs.filter(r=>r.episode?.seriesId===seriesId&&['review','accepted','delivering','uncertain'].includes(r.status));
   const index=Math.max(profile.sequence[seriesId]||0, ...history.map(r=>r.episode.episode));
   const coast=coastView(s,profile);
@@ -72,8 +88,8 @@ export function growthView(s,state,posts,now){
     const {hook}=planEpisode({series,history,preferredVariant,index,now});
     return {variant:preferredVariant,hook};
   });
-  return {series,seriesId,upcoming,openings,coast,enabled:profile.enabled,metrics,account:summarizeCounts(profile.counts),
-    weekly:weeklySummary(profile.weeks),weeks:profile.weeks||[],presets:[gameSeries,petSeries],game:series.name===gameSeries.name,
+  return {series,seriesId,upcoming,openings,coast,enabled:profile.enabled,metrics,account:summarizeCounts(counts),
+    weekly:weeklySummary(weeks),weeks,presets:[gameSeries,petSeries],game:series.name===gameSeries.name,
     sync:profile.sync||null,goal:profile.goal??null,index,configured:!!profile.configured,
     tracked:profile.observations.slice(-300).map(({runId,workId,plays,followers,observedAt})=>({runId,workId,plays,followers,observedAt}))};
 }
@@ -131,6 +147,7 @@ export async function episodeCopy({run,config,strategy,topic,brain,now,signal,ru
 export function attachEpisode(content,episode,flags){
   if(!episode)return content;
   if(episode.coast){
+    if(/番\s*外/.test(content.title.normalize('NFKC')))throw invalid('同一集的番外不计票，正片标题请勿标为番外。');
     if(!content.title.includes('落日海岸')||episode.coast.options.some(o=>!content.title.includes(o)||!content.caption.includes(o)))throw invalid('赛车投票稿的标题需保留“落日海岸”，标题和正文请保留本轮两项选项。');
     flags.push('采用实机画面。改稿只调整发布文案，请检查与片尾选项是否一致。');
     return {...content,series:{name:episode.seriesName,episode:episode.episode,nextTitle:episode.nextTitle}};

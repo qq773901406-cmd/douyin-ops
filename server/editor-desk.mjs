@@ -1,13 +1,16 @@
 import {createHash,randomUUID} from 'node:crypto';
+import {deskReader} from './desk-reads.mjs';
 import {editorEvidence} from './editor-evidence.mjs';
+import {reviewProfile} from './growth-advisor.mjs';
 import {refineDraft} from './editor-coach.mjs';
 import {editedContent} from './autopilot-brain.mjs';
 import {attachEpisode} from './growth.mjs';
+import {checkComparisonCopy} from './coast-side-story.mjs';
 import {validatePublishText} from '../shared/automation-model.mjs';
 
 const fail=(message,status=409)=>{throw Object.assign(new Error(message),{status});};
 const digest=data=>createHash('sha256').update(JSON.stringify(data)).digest('hex');
-const sourceKey=(run,config)=>digest([run.account,run.id,run.format,run.topic,run.episode,run.content,config.mode,config.model]);
+const sourceKey=(run,config)=>digest([run.account,run.id,run.format,run.topic,run.episode,run.comparison,run.content,config.mode,config.model]);
 const ttl=20*60*1000;
 const copyFields=['title','caption','hook','beats','cta','tags'];
 const same=(x,y)=>JSON.stringify(x)===JSON.stringify(y);
@@ -18,6 +21,7 @@ function validatedEdit(run,ledger,result){
   const clean=editedContent(edit,run.topic);
   validatePublishText(clean.title,clean.caption);
   attachEpisode(clean,run.episode,[]);
+  if(run.comparison)checkComparisonCopy(clean,run.comparison);
   if(!['model','rules'].includes(result.method)||copyFields.slice(2).some(k=>!same(clean[k],run.content[k])))
     fail('本次输出改变了原有分镜、互动或标签，未采纳。',422);
   if(norm(clean.caption)===norm(run.content.caption)&&norm(clean.title)===norm(run.content.title))
@@ -69,14 +73,14 @@ export class EditorDesk {
       return keep;
     }
   }
-  async evidence(ledger,account,growth,{summary=false}={}){
-    const history=ledger.runs.filter(r=>r.account===account);
-    const reviews=history.filter(r=>r.status==='review'&&r.content&&r.topic);
+  async evidence(ledger,account,growth,{summary=false,reviewSince='',targets=ledger.runs,read=deskReader()}={}){
+    const reviews=targets.filter(r=>r.account===account&&r.status==='review'&&r.content&&r.topic);
     if(!reviews.length||!account)return {};
+    const history=ledger.runs.filter(r=>r.account===account);
     let profile={},missing=false;
     try{
-      const db=summary?null:await this.service.advisor?.store?.read();
-      profile=db?.value?.profiles?.find(r=>r.account===account)||{};
+      const db=summary?null:await read(this.service.advisor?.store);
+      profile=reviewProfile(db?.value?.profiles?.find(r=>r.account===account)||{},reviewSince);
     }catch{missing=true;}
     const result={};
     for(const run of reviews){

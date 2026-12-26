@@ -1,26 +1,24 @@
+import { createFormMemory } from './form-memory.js';
+import { attachCaptureForm } from './capture-form.js';
 import { cachedState, createStateSync } from './state-sync.js';
 import { normalizeState } from '../workbuddy/connector/lib/workspace-model.mjs';
-import { moveToTrash, validateMetric } from '../workbuddy/connector/lib/workspace-actions.mjs';
+import { moveToTrash } from '../workbuddy/connector/lib/workspace-actions.mjs';
+import { addMetricWithReview } from '../workbuddy/connector/lib/metric-entry.mjs';
+import { firstExecution } from '../workbuddy/connector/lib/task-time.mjs';
 import { createVideoStudio } from './video-studio.js';
 import { createPublishPlanner } from './publish-planner.js';
 import { createContentLibrary } from './content-library.js';
 import { createDataCenter } from './data-center.js';
-import { createShopWorkspace } from './shop-workspace.js';
-import { createAutomationWorkspace } from './automation.js';
-import { createDailyProduction } from './daily-production.js';
+import { shopCacheStore } from './shop-editor-cache.js';
 import { createDouyinTracking } from './douyin-tracking.js';
-import { createOperations } from './operations.js';
-import { createSuperagentPanel } from './superagent-panel.js';
-import { createDouyinOpenPanel } from './douyin-open-panel.js';
-import { createDouyinCliConsole } from './douyin-cli-console.js';
+import { createMetricHistory } from './metric-history.js';
 import { createEditorial } from './editorial.js';
-import { createAutopilot } from './autopilot.js';
 import { createAdvisor } from './advisor.js';
 import './phone-pair.js';
 import { icon, mark } from './icons.js';
 import { navNames,navigation,sectionFor } from './workspace-navigation.js';
-import { renderLegacyPage } from './legacy-pages.js';
-import { esc, request, download, localDay, createFormMemory } from './workspace-ui.js';
+import { renderLegacyPage, browserCommandTimeout, captureJobRequest, captureJobStatus } from './legacy-pages.js';
+import { esc, request, download, localDay, deferredPanel } from './workspace-ui.js';
 
 const defaults = normalizeState({ account: '我的账号', persona: '表达直接、自然，用具体信息帮助观众。视频前三秒有钩子，结尾留一个自然问题。' });
 let state = cachedState(defaults), page = 'home', toastTimer, refreshing = false, connectorBusy = false;
@@ -29,7 +27,7 @@ const $ = (selector, root = document) => root.querySelector(selector);
 const $$ = selector => [...document.querySelectorAll(selector)];
 const makeId = () => crypto.randomUUID();
 const today = () => new Date().toLocaleDateString('zh-CN');
-const memory = createFormMemory();
+const memory = createFormMemory(() => state, notify);
 const save = () => sync.save();
 
 function notify(message) {
@@ -78,31 +76,66 @@ function go(next, fromHistory = false) {
 }
 function track(id) {
   const draft = state.drafts.find(item => item.id === id); if (!draft) return;
-  go('tracking'); $('#mTitle').value = draft.pubTitle || draft.title || ''; $('#metric-draft').value = id;
-  if (draft.publishedAt || draft.scheduledAt) $('#mPublished').value = localDay(new Date(draft.publishedAt || draft.scheduledAt));
-  $('#mTitle').dispatchEvent(new Event('input', { bubbles: true }));
+  go('tracking'); memory.selectMetric($('#metrics-form'), id);
 }
 
-const studio = createVideoStudio({ getState: () => state, save, go, openDraft: id => planner.open(id), notify, esc });
-const planner = createPublishPlanner({ getState: () => state, save, render, notify, go, remove, track });
-const shop = createShopWorkspace({ getState: () => state, save, render, notify, go, openDraft: id => planner.open(id), openVideo: id => studio.open(id), remove });
+const studio = createVideoStudio({ getState: () => state, save, go, openDraft: id => planner.open(id), notify, esc,
+  savedRevision:()=>sync.savedRevision(), refreshWorkspace:()=>sync.refreshSaved() });
+const planner = createPublishPlanner({ getState: () => state, save, render, notify, go, remove, track,
+  savedRevision: () => sync.savedRevision(), active: () => page === 'publish' });
+const shopCache = shopCacheStore();
+const shop = deferredPanel(async () => {
+  const { createShopWorkspace } = await import('./shop-workspace.js');
+  const panel = createShopWorkspace({ getState: () => state, save, render, notify, go, cacheStore:shopCache,
+    openDraft: id => planner.open(id), openVideo: id => studio.open(id), remove });
+  // Shop events are delegated once, when this panel is first used.
+  return { ...panel, mount() {} };
+});
+let productRequest = 0;
+async function openProduct(id) {
+  const version = ++productRequest, route = routeVersion, original = state, account = state.account;
+  try {
+    const panel = await shop.load();
+    if (version === productRequest && route === routeVersion && original === state && account === state.account
+        && !document.querySelector('dialog[open]')) panel.edit(id);
+  } catch {
+    if (version === productRequest && route === routeVersion) notify('商品编辑组件暂时不可用，请检查本地服务后刷新。');
+  }
+}
 const editorial = createEditorial({ getState: () => state, notify, refreshWorkspace: () => sync.refreshSaved() });
-const autopilot = createAutopilot({notify,refreshWorkspace:()=>sync.refreshSaved()});
+const autopilot = deferredPanel(async () => (await import('./autopilot.js')).createAutopilot({notify,refreshWorkspace:()=>sync.refreshSaved()}));
 const advisor=createAdvisor({notify,getAccount:()=>state.account});
-const library = createContentLibrary({ getState: () => state, save, render, notify, openVideo: id => studio.open(id), openDraft: id => planner.open(id), openProduct: id => shop.edit(id), openPost: editorial.edit, remove,
+const library = createContentLibrary({ getState: () => state, save, render, notify, openVideo: id => studio.open(id), openDraft: id => planner.open(id), openProduct, openPost: editorial.edit, remove,
   openTool:(name,section)=>go(pageHash(name,section).slice(1)) });
 const dataCenter = createDataCenter({ getState: () => state, getSync: () => sync, save, render, notify });
-const automation = createAutomationWorkspace({ notify });
-const dailyProduction = createDailyProduction({ notify, refreshWorkspace: () => sync.refreshSaved() });
+const automation = deferredPanel(async () => (await import('./automation.js')).createAutomationWorkspace({ notify }));
+const dailyProduction = deferredPanel(async () => (await import('./daily-production.js')).createDailyProduction({ notify, refreshWorkspace: () => sync.refreshSaved(), getVideos: () => state.videos }));
 const douyinTracking = createDouyinTracking({ notify, refreshWorkspace: () => sync.refreshSaved() });
-const operations = createOperations({ notify, go, refreshWorkspace: () => sync.refreshSaved() });
+const metricHistory = createMetricHistory({
+  getState: () => state, removeMetric: id => remove('metrics', id), editMetric: id => library.edit('metrics', id)
+});
+const bilibiliTracking = deferredPanel(async () => (await import('./bilibili-tracking.js')).createBilibiliTracking({
+  notify, refreshWorkspace: () => sync.refreshSaved(),
+}));
+const operations = deferredPanel(async () => (await import('./operations.js')).createOperations({ notify, go, refreshWorkspace: () => sync.refreshSaved() }));
 const recordPages=new Map([['automation',automation],['production',dailyProduction],['operations',operations]]);
-const superagent = createSuperagentPanel({ notify });
-const douyinOpen = createDouyinOpenPanel({ notify });
-const douyinConsole = createDouyinCliConsole({ notify, onAccountChanged: () => douyinOpen.mount() });
-const sync = createStateSync({ getState: () => state, setState(value, { initial = false } = {}) {
-  state = value; studio.reset({ preserveEditor: initial }); planner.reset({ preserveEditor: initial }); shop.reset({ preserveEditor: initial });
-  if (!initial) memory.reset();
+const superagent = deferredPanel(async () => (await import('./superagent-panel.js')).createSuperagentPanel({ notify }));
+const douyinOpen = deferredPanel(async () => (await import('./douyin-open-panel.js')).createDouyinOpenPanel({ notify }));
+const douyinConsole = deferredPanel(async () => (await import('./douyin-cli-console.js')).createDouyinCliConsole({ notify, onAccountChanged: () => douyinOpen.mount() }));
+const panelRoutes = new Map([
+  ['shop', [shop]],
+  ...Array.from(recordPages, ([name, panel]) => [name, [panel]]),
+  ['superagent', [superagent]], ['autopilot', [autopilot]], ['growth', [autopilot]],
+  ['account', [douyinOpen]], ['tools', [douyinOpen, douyinConsole]]
+]);
+let routeVersion = 0;
+const sync = createStateSync({ emptyState:defaults, getState: () => state, setState(value, { initial = false } = {}) {
+  const previousAccount = state.account;
+  state = value; studio.reset({ preserveEditor: initial }); planner.reset({ preserveEditor: initial });
+  if (shop.current) shop.current.reset({ preserveEditor:initial });
+  else if (!initial && previousAccount === state.account) shopCache.clear(previousAccount);
+  if (!initial) memory.reset(previousAccount);
+  else if (page === 'tracking' && state.account === previousAccount) metricHistory.refresh();
 }, render, notify });
 
 const head = (eyebrow, title, desc, actions = '') => `<div class="page-head"><div><p class="eyebrow">${eyebrow}</p><h1>${title}</h1><p>${desc}</p></div><div class="page-actions">${actions}</div></div>`;
@@ -134,7 +167,12 @@ function connectionStatus() {
   $('#connection-status').innerHTML = `<span class="status-dot ${runtime.online ? 'connected' : ''}"></span>${runtime.online ? '本地服务已连接' : '本地服务未连接'}`;
 }
 function render() {
+  const version = ++routeVersion;
   advisor.unmount();
+  planner.unmount();
+  if (page !== 'video') studio.unmount();
+  operations.unmount();
+  dailyProduction.unmount();
   autopilot.unmount();
   editorial.unmount();
   douyinOpen.unmount();
@@ -144,27 +182,57 @@ function render() {
   $('#side-account').textContent = state.account; $('#page-title').textContent = label;
   $('.profile-mini .avatar').textContent = Array.from(state.account || '蜂')[0].toUpperCase();
   document.title = `${label} · 豆蜂`;
-  try { $('#view').innerHTML = pages[page](); memory.restore(); }
+  $('#nav').innerHTML=navigation(page,section);
+  connectionStatus();
+  const pending = panelRoutes.get(page)?.filter(panel => !panel.current);
+  if (pending?.length) {
+    // An optional editor may be missing while the local service is being
+    // upgraded. Do not let that delay home or replace a newer navigation.
+    $('#view').innerHTML = `<div class="df-empty" role="status">正在打开${esc(label)}…</div>`;
+    Promise.all(pending.map(panel => panel.load())).then(() => {
+      if (version === routeVersion) render();
+    }, () => {
+      if (version !== routeVersion) return;
+      $('#view').innerHTML = `<section class="df-card df-empty" role="alert"><b>暂时无法打开${esc(label)}</b>
+        <p>请检查本地服务是否已更新，刷新后再试。其他页面可以继续使用。</p>
+        <div class="form-actions">${btn('重新加载', 'reload-panel')}<button class="button button-green" data-go="home">返回今天</button></div></section>`;
+    });
+    return;
+  }
+  try {
+    $('#view').innerHTML = pages[page]();
+    memory.restore();
+    if (page === 'live') attachCaptureForm($('#job-form'));
+  }
   catch (error) {
     console.error(error);
     $('#view').innerHTML = `${head('WORKSPACE', '暂时无法显示页面', '可以导出当前数据，或打开数据管理恢复备份。')}<div class="notice orange">${esc(error.message)}</div><div class="form-actions">${btn('导出当前数据', 'export-data')}<button class="button button-green" data-go="data">数据管理</button></div>`;
   }
-  $('#nav').innerHTML=navigation(page,section);
   editorial.mount(page);
+  if (page === 'publish') void planner.mount();
   if(page==='advisor')advisor.mount();
   if (page === 'autopilot' || page === 'growth') autopilot.mount(page,section);
-  connectionStatus(); if (page === 'data') void dataCenter.mount();
+  if (page === 'data') void dataCenter.mount();
   if (recordPages.has(page)) void mountRecordPage(page);
-  if (page === 'tracking') void douyinTracking.mount();
+  if (page === 'tracking') {
+    metricHistory.mount();
+    void douyinTracking.mount();
+    void bilibiliTracking.load().then(panel => {
+      if (version === routeVersion) return panel.mount();
+    }).catch(() => {
+      const host = $('#bilibili-tracking-root');
+      if (host && version === routeVersion) host.textContent = 'B 站回采记录暂时无法显示，请刷新页面重试。';
+    });
+  }
   if (page === 'superagent') void superagent.mount();
   if (page === 'account' || page === 'tools') void douyinOpen.mount();
   if (page === 'tools') void douyinConsole.mount();
   const automaticPages = { account: ['content.diagnosis', '自动诊断'], research: ['content.research', '自动采集研究'], ideas: ['content.ideas', '从来源生成脚本'], remix: ['content.remix', '自动分析参考'], comments: ['content.comments', '采集评论并拟稿'], video: ['media.wan', '自动生成与剪辑'], shop: ['content.productResearch', '自动研究商品'], tracking: ['content.insights', '生成数据复盘'], data: ['backup.full', '完整素材与回执备份'] };
   if (automaticPages[page]) { const [kind, label] = automaticPages[page]; const entry = document.createElement('div'); entry.className = 'form-actions'; entry.innerHTML = `<button type="button" class="button button-green" data-operation-kind="${kind}">${label}</button>`; $('#view').prepend(entry); }
 }
-async function refreshRuntime(checkBrowser = false) {
+async function refreshRuntime(checkBrowser = false, afterCommand = false) {
   if (refreshing) {
-    if(checkBrowser&&refreshing==='health')refreshing='pending';
+    if(checkBrowser && (refreshing==='health' || afterCommand))refreshing='pending';
     return;
   }
   refreshing = checkBrowser?'full':'health';
@@ -172,7 +240,7 @@ async function refreshRuntime(checkBrowser = false) {
     const details=checkBrowser||page==='live';
     const [health, jobs, activity] = await Promise.all([request('/api/health'), details?request('/api/jobs'):null, details?request('/api/activity'):null]);
     runtime.online = true; runtime.workbuddy = health.workbuddy || runtime.workbuddy;
-    if(details){runtime.jobs = jobs.jobs || []; runtime.activity = activity.activity || [];}
+    if(details){runtime.jobs = jobs.jobs || []; runtime.jobsRunning = jobs.schedulerRunning; runtime.activity = activity.activity || [];}
     if (checkBrowser) {
       try { runtime.browserSkill = await request('/api/browser-skill/status', { signal: AbortSignal.timeout(25000) }); }
       catch (error) { runtime.browserSkill = { installed: false, connected: false, message: error.message }; }
@@ -188,28 +256,47 @@ async function refreshRuntime(checkBrowser = false) {
 }
 async function runConnector(input, label) {
   if (connectorBusy) { notify('上一个浏览器操作仍在执行'); return; }
+  if (input.action === 'start') {
+    const choice = $('#connector-browser');
+    if (choice && !choice.value) { choice.focus(); notify('请先选择本次预览使用的浏览器'); return; }
+    input.browserId = choice?.value || runtime.browserSkill.browsers?.[0]?.id;
+  } else if (runtime.browserSkill.sessionId) input.sessionId = runtime.browserSkill.sessionId;
   connectorBusy = true; runtime.output = `${label}执行中…`; if ($('#connector-output')) $('#connector-output').textContent = runtime.output;
   try {
-    const result = await request('/api/browser-skill/execute', { method: 'POST', body: JSON.stringify(input), signal: AbortSignal.timeout(45000) });
+    const result = await request('/api/browser-skill/execute', { method: 'POST', body: JSON.stringify(input), signal: AbortSignal.timeout(browserCommandTimeout(input.action)) });
     if (result.ok === false) throw new Error(result.message || result.stderr || '执行失败');
-    runtime.output = JSON.stringify(result.data ?? result.stdout ?? result, null, 2); notify(`${label}完成`);
-  } catch (error) { runtime.output = `${label}失败：${error.message}`; notify(runtime.output); }
-  finally { connectorBusy = false; if ($('#connector-output')) $('#connector-output').textContent = runtime.output; await refreshRuntime(true); }
+    runtime.output = result.message || result.stdout || JSON.stringify(result.data ?? result, null, 2); notify(`${label}完成`);
+  } catch (error) {
+    runtime.output = error.name === 'TimeoutError' ? `${label}结果尚未确认，请刷新状态，避免重复操作。` : `${label}失败：${error.message}`;
+    notify(runtime.output);
+  } finally { connectorBusy = false; if ($('#connector-output')) $('#connector-output').textContent = runtime.output; await refreshRuntime(true, true); }
 }
+document.addEventListener('change', event => {
+  if (event.target.id === 'connector-browser') runtime.previewBrowser = event.target.value;
+});
 function addRecord(type, category, title, summary, extra = {}) {
   state.records.push({ id: makeId(), type, category, title, summary, date: today(), createdAt: new Date().toISOString(), ...extra });
 }
 
 document.addEventListener('click', async event => {
   try {
-    if (await douyinOpen.handleClick(event)) return;
-    if (await douyinConsole.handleClick(event)) return;
-    if (await superagent.handleClick(event)) return;
-    if (await operations.handleClick(event)) return;
+    if (await douyinOpen.current?.handleClick(event)) return;
+    if (await douyinConsole.current?.handleClick(event)) return;
+    if (await superagent.current?.handleClick(event)) return;
+    if (event.target.closest('[data-operation-kind]') && !operations.current) {
+      await operations.load().catch(() => { throw new Error('运营任务组件暂时不可用，请检查本地服务后刷新。'); });
+      if (!event.target.isConnected) return;
+    }
+    if (await operations.current?.handleClick(event)) return;
     if (await studio.handleClick(event)) return;
     const target = event.target;
     const nav = target.closest('[data-page]'); if (nav) { go(nav.dataset.page); return; }
     const link = target.closest('[data-go]'); if (link) {
+      if (page==='home' && link.dataset.go==='automation' && link.dataset.previewRevision) {
+        const panel = await automation.load().catch(() => { throw new Error('预览组件暂时不可用，请检查本地服务后刷新。'); });
+        if (link.isConnected && page==='home') await panel.previewEdition(link,()=>state.account,editorial.refreshHome);
+        return;
+      }
       go(pageHash(link.dataset.go,link.dataset.run||link.dataset.record||link.dataset.section).slice(1)); return;
     }
     const video = target.closest('[data-open-video]'); if (video) { studio.open(video.dataset.openVideo); return; }
@@ -218,10 +305,12 @@ document.addEventListener('click', async event => {
     const job = target.closest('[data-job-delete]');
     if (job) { if (confirm('删除这个回采计划？')) { await request(`/api/jobs/${encodeURIComponent(job.dataset.jobDelete)}`, { method: 'DELETE' }); await refreshRuntime(); render(); notify('计划已删除'); } return; }
     const action = target.closest('[data-action]')?.dataset.action; if (!action) return;
-    if (action.startsWith('go-')) go(action.slice(3));
+    if (action === 'reload-panel') location.reload();
+    else if (action.startsWith('go-')) go(action.slice(3));
     else if (action === 'connector-page') go('live');
     else if (action === 'connector-refresh') await refreshRuntime(true);
     else if (action === 'connector-start') await runConnector({ action: 'start' }, '启动会话');
+    else if (action === 'connector-verify') await runConnector({ action: 'verify' }, '核对原窗口');
     else if (action === 'connector-stop') await runConnector({ action: 'stop' }, '结束会话');
     else if (action === 'connector-observe') await runConnector({ action: 'observe' }, '观察页面');
     else if (action === 'open-douyin') await runConnector({ action: 'navigate', url: 'https://www.douyin.com/' }, '打开抖音');
@@ -270,8 +359,8 @@ const formHandlers = {
     state.comments.push({ id: makeId(), date: today(), comment: x.commentText, context: x.commentContext, replyType: x.replyType, reply });
   },
   'metrics-form'(x) {
-    validateMetric(x); state.metrics.push({ ...x, id: makeId(), date: today(), createdAt: new Date().toISOString() });
-    addRecord('复盘', '复盘', x.mTitle, `播放 ${x.plays || 0}；完播 ${x.completion || 0}%；互动 ${x.likes || 0} 赞 / ${x.mComments || 0} 评 / ${x.shares || 0} 分享。\n下一步：${x.reflection || '待补'}`, { draftId: x.draftId || '' });
+    if (x.observedAt) x.observedAt = firstExecution(x.observedAt).iso;
+    addMetricWithReview(state, x, makeId);
   },
   'record-form'(x) { if (!x.recordTitle.trim()) throw new Error('请填写标题'); addRecord('手动记录', x.category, x.recordTitle, x.recordSummary || ''); }
 };
@@ -279,7 +368,7 @@ document.addEventListener('submit', async event => {
   if(event.target.matches('[data-quick-plan]')){
     event.preventDefault();await advisor.quick(event.target,go);return;
   }
-  if (operations.handleSubmit(event)) return;
+  if (operations.current?.handleSubmit(event)) return;
   if (studio.handleSubmit(event) || planner.handleSubmit(event)) return;
   const form = event.target; if (!(form instanceof HTMLFormElement) || form.closest('dialog')) return;
   event.preventDefault(); if (form.dataset.busy) return;
@@ -287,8 +376,15 @@ document.addEventListener('submit', async event => {
   form.dataset.busy = 'true'; if (button) button.disabled = true;
   try {
     if (form.id === 'job-form') {
-      await request('/api/jobs', { method: 'POST', body: JSON.stringify({ label: values.jobLabel, url: values.jobUrl, extractor: values.extractor, repeat: values.repeat, nextRunAt: new Date(values.nextRunAt).toISOString() }) });
-      form.reset(); await refreshRuntime(); render(); notify('回采计划已创建'); return;
+      const attempt = await captureJobRequest(values);
+      const result = await request('/api/jobs', { method: 'POST', body: JSON.stringify(attempt.body) });
+      if (!attempt.matches(result.job)) throw new Error('回采回执与原请求不一致，请先刷新核对原任务。');
+      attempt.acknowledge(); memory.clear(form); form.reset();
+      runtime.jobs = [...runtime.jobs.filter(item => item.id !== result.job.id), result.job];
+      runtime.jobsRunning = result.schedulerRunning;
+      await refreshRuntime(); render();
+      notify((result.created === false ? '已找到原回采计划，' : '回采计划已保存，') + captureJobStatus(result.job, result.schedulerRunning));
+      return;
     }
     if (form.id === 'upload-form') {
       const file = $('#media-file')?.files?.[0]; if (!file) throw new Error('请选择素材文件');
@@ -296,15 +392,12 @@ document.addEventListener('submit', async event => {
       const result = await response.json(); if (!response.ok) throw new Error(result.message || '素材准备失败'); runtime.lastUploadPath = result.path; render(); notify('素材已保存到本机'); return;
     }
     if (!formHandlers[form.id]) return;
-    formHandlers[form.id](values); memory.clear(form); save(); render();
+    if (!memory.current(form)) { render(); throw new Error('工作区内容已变更，请检查当前账号和表单后再保存。'); }
+    memory.validate(form);
+    formHandlers[form.id](values); save(); memory.clear(form); render();
     notify(form.id === 'ideas-form' ? '已创建 3 个写作模板，可在内容库继续编辑' : form.id === 'comment-form' ? '回复模板已保存，请补充具体内容' : '已记录，正在保存到本机');
   } catch (error) { notify(error.message); }
   finally { delete form.dataset.busy; if (button) button.disabled = false; }
-});
-document.addEventListener('change', event => {
-  if (event.target.id !== 'metric-draft') return;
-  const draft = state.drafts.find(item => item.id === event.target.value);
-  if (draft && $('#mTitle')) { $('#mTitle').value = draft.pubTitle || draft.title || ''; $('#mTitle').dispatchEvent(new Event('input', { bubbles: true })); }
 });
 document.addEventListener('keydown', event => { if (event.key === 'Escape') $('#sidebar').classList.remove('open'); });
 window.addEventListener('hashchange', () => go(location.hash.slice(1) || 'home', true));

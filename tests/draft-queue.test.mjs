@@ -127,6 +127,46 @@ test('普通历史视频可送审且不依赖自主运营账本，不接受手�
   assert.equal(items.length,1); assert.equal(items[0].sourceDraftId,'camera');
 });
 
+test('已导入成片按原摘要核对，扫描文件夹模式和本机模式都拒绝被替换的素材', async t => {
+  for (const managed of [true,false]) {
+    const f = await fixture(t), asset = join(f.root,'original.mp4');
+    if (managed) await f.automation.store.update(s => { s.config.folder = ''; });
+    const sha256 = createHash('sha256').update('first').digest('hex');
+    await f.workspace.update(s => { s.drafts=[{id:'finished',asset,title:'本地视频',localVideo:{sha256}}]; });
+    await writeFile(asset,'other');
+    await assert.rejects(f.planner(),/成片内容已变化/);
+    await f.empty();
+    await writeFile(asset,'first');
+    await f.planner();
+    const {value:{ items:[item] }} = await f.automation.store.read();
+    assert.equal(managed ? item.localDraftSha256 : item.expectedDraftSha256,sha256);
+    assert.equal(item.status,'pending');
+    assert.equal(item.approval,null);
+  }
+});
+
+test('改名另存的视频保留旧稿来源，已登记的抖音投稿和回收站关联都阻止入队', async t => {
+  const f = await fixture(t), asset = join(f.root,'renamed.mp4');
+  const sha256 = createHash('sha256').update('newclip').digest('hex');
+  await writeFile(asset,'newclip');
+  const current = {id:'new',title:'改名后',asset,localVideo:{sha256}};
+  const original = {id:'old',asset:'original.mp4',localVideo:{sha256},aiGenerated:true,status:'已发布'};
+  await f.workspace.update(s => { s.drafts = [current,original]; });
+  await assert.rejects(f.planner(),/相同视频/);
+  await f.empty();
+  await f.workspace.update(s => { s.trash = [{id:'deleted',collection:'drafts',item:s.drafts.pop()}]; });
+  await assert.rejects(f.planner(),/相同视频/);
+  await f.empty();
+  await f.workspace.update(s => { s.trash[0].item.platform='bilibili'; });
+  await f.planner();
+  const {value:{items:[copy]}} = await f.automation.store.read();
+  assert.equal(copy.contentDeclaration,'ai-generated');
+  assert.equal(copy.aiGenerated,true);
+  assert.equal(copy.status,'pending');
+  assert.equal(copy.approval,null);
+  assert.deepEqual((await f.workspace.read()).value.drafts,[current]);
+});
+
 test('发布计划保留记录效果入口，已关联草稿不显示送审，已入队转到原队列且不重复请求', async t => {
   const handlers = {}, requests = [], notices = [], pages = [];
   globalThis.document = { addEventListener(event,handler) { handlers[event]=handler; } };
@@ -140,8 +180,12 @@ test('发布计划保留记录效果入口，已关联草稿不显示送审，�
     ],metrics:[{draftId:'linked',platformWorkId:'123'}]
   };
   const queue = {ok:true,revision:'queue-v1',items:[{sourceDraftId:'local',status:'uncertain'}]};
+  const id = randomUUID();
   t.mock.method(globalThis,'fetch',async (url,options) => {
     requests.push({url,options});
+    if (options?.method === 'POST') return { ok:true, json:async () => ({
+      ok:true,revision:'queue-v2',result:{added:true,id},items:[{id,status:'pending',sourceDraftId:'local'}]
+    })};
     return {ok:true,json:async () => queue};
   });
   const planner = createPublishPlanner({getState:()=>state,notify:message=>notices.push(message),go:page=>pages.push(page)});
@@ -161,4 +205,43 @@ test('发布计划保留记录效果入口，已关联草稿不显示送审，�
   assert.equal(sent.options.headers['If-Match'],'queue-v1');
   assert.deepEqual(JSON.parse(sent.options.body),{draftId:'local',workspaceAccount:'当前账号',updatedAt:'v1'});
   assert.match(notices.at(-1),/尚未投稿/);
+  assert.equal(pages.at(-1),'automation?record='+id);
+});
+
+test('保存后立即双击送审只写一次，丢失回执后找到原记录，改稿或换账号中断送审', async t => {
+  const handlers = {}, requests = [], notices = [], pages = [];
+  globalThis.document = { addEventListener(event, handler) { handlers[event] = handler; } };
+  globalThis.window = { addEventListener() {} };
+  t.after(() => { delete globalThis.document; delete globalThis.window; });
+  const state = { account:'当前账号', drafts:[{id:'local', asset:'sample.mp4', updatedAt:'v2'}], metrics:[] };
+  const queue = {ok:true, revision:'queue-v1', items:[]};
+  let release;
+  const savedRevision = () => new Promise(resolve => { release = resolve; });
+  const id = randomUUID();
+  t.mock.method(globalThis, 'fetch', async (url, options) => {
+    requests.push({url,options});
+    if (options?.method === 'POST') {
+      queue.items=[{id,sourceDraftId:'local',status:'pending'}];
+      throw new Error('lost confirmation');
+    }
+    return {ok:true,json:async()=>queue};
+  });
+  createPublishPlanner({ getState:()=>state, notify:msg=>notices.push(msg), go:path=>pages.push(path), savedRevision });
+  const button = { dataset:{plan:'enqueue',id:'local'}, textContent:'送至待审批' };
+  const click = () => handlers.click({target:{closest:()=>button}});
+  const ready = async () => { release('saved'); await new Promise(resolve=>setImmediate(resolve)); };
+  click(); click();
+  assert.equal(requests.length,0);
+  assert.ok(button.disabled);
+  await ready();
+  assert.deepEqual(requests.map(r=>r.options.method||'GET'),['GET','POST','GET']);
+  assert.equal(JSON.parse(requests[1].options.body).workspaceRevision, 'saved');
+  assert.equal(button.disabled,false);
+  assert.match(notices.at(-1),/未重复送审/);
+  assert.deepEqual(pages,['automation?record='+id]);
+  queue.items=[];
+  click(); state.drafts[0].updatedAt='v3'; await ready();
+  click(); state.account='另一账号'; await ready();
+  assert.match(notices.at(-1),/未送审/);
+  assert.equal(requests.length,3);
 });

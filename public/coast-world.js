@@ -287,7 +287,9 @@ function roadSurface(scene,variant){
     const g=new T.BufferGeometry();
     g.setAttribute('position',new T.Float32BufferAttribute(pos,3));g.setAttribute('uv',new T.Float32BufferAttribute(uv,2));
     g.setIndex(indices);g.computeVertexNormals();
-    const m=new T.Mesh(g,material);m.receiveShadow=true;scene.add(m);
+    const m=new T.Mesh(g,material);m.receiveShadow=true;
+    if(material===paving)m.userData.paving=true;
+    scene.add(m);
   }
   for(let s=-120;s<LENGTH+300;s+=160){
     strip(s,s+160,-8,8,0,0,paving);
@@ -503,6 +505,7 @@ function streets(scene,map){
   place('gantry',LENGTH,0);place('gantry',-9,0);
   for(const [slot,group] of batches){
     const chunk=new T.Group();
+    chunk.userData.metres=slot*110+55;
     for(const [name,transforms] of group){
       const model=kit[name];
       model.updateMatrixWorld(true);

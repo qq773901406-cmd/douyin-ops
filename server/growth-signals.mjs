@@ -216,6 +216,16 @@ function frequency(reviews, recent, now) {
   return result;
 }
 
+function comparisonGroup(reviews, work, start, window, compareFollowers=true) {
+  const plays = [], paired = [], field = 'h'+window;
+  for (const row of historyOf(reviews, work, start)) {
+    if (row[field]?.plays > 0 && plays.length < 12) plays.push(row[field].plays);
+    if (evaluated(row[field])) paired.push(row[field]);
+    if (paired.length === 12 || !compareFollowers && plays.length === 12) break;
+  }
+  return { plays, paired, baseline: paired.length >= 3 ? median(paired.map(rate)) : null };
+}
+
 function findSignals(reviews, recent, cooldowns) {
   const recommendations = [], breakouts = [];
   const cooling = new Set(cooldowns.map(row => row.series));
@@ -226,29 +236,38 @@ function findSignals(reviews, recent, cooldowns) {
       plays: sample.plays, followers: sample.followers, perK: sample.perK, manual: sample.manual };
     // Peers are strictly older distinct works from the same account. We
     // never compare 24h plays against 72h totals or unrestricted lifetime data.
-    const recentPlays = [], paired = [];
-    const checkEfficiency = !cooling.has(work.series) && sample.followers >= 3;
-    for (const row of historyOf(reviews, work, index + 1)) {
-      if (row[field]?.plays > 0 && recentPlays.length < 12) recentPlays.push(row[field].plays);
-      if (checkEfficiency && evaluated(row[field])) paired.push(row[field]);
-      if (recentPlays.length === 12 && (!checkEfficiency || paired.length === 12)) break;
-    }
-    if (recentPlays.length < 3) continue;
-    const base = median(recentPlays);
-    if (sample.plays >= base * 2) {
+    const peers = comparisonGroup(reviews, work, index + 1, window, evaluated(sample));
+    const base = peers.plays.length >= 3 ? median(peers.plays) : null;
+    if (base !== null && sample.plays >= base * 2) {
       const multiple = round(sample.plays / base);
-      breakouts.push({ ...item, baseline: base, samples: recentPlays.length, multiple, cooling: cooling.has(work.series),
-        reason: `${window} 小时播放 ${sample.plays}，为此前 ${recentPlays.length} 条相同时段中位数的 ${multiple} 倍。` +
-          (sample.followers === null ? '尚无单篇吸粉数据。' : `每千播放吸粉 ${sample.perK} 人。`) });
+      // A reach spike and a reason to follow are separate observations. Use
+      // the existing low-efficiency thresholds only as a prompt to retest.
+      const gap = evaluated(sample) && peers.baseline >= 2 && rate(sample) < peers.baseline / 2 &&
+        peers.paired.reduce((n, row) => n + row.followers, 0) >= 10;
+      const conversion = gap ? { baseline: round(peers.baseline), samples: peers.paired.length } : null;
+      breakouts.push({ ...item, baseline: base, samples: peers.plays.length, multiple, cooling: cooling.has(work.series),
+        ...(conversion ? {conversionGap:conversion} : {}),
+        reason: `${window} 小时播放 ${sample.plays}，为此前 ${peers.plays.length} 条相同时段中位数的 ${multiple} 倍。` +
+          (sample.followers === null ? '尚无单篇吸粉数据。' : `每千播放吸粉 ${sample.perK} 人。`) +
+          (gap ? `此前 ${conversion.samples} 条同期吸粉中位数为 ${conversion.baseline} 人／千播放。保留开场，片尾试着讲清下一期能看到什么。` : '') });
     }
-    if (paired.length < 3) continue;
-    const baseline = median(paired.map(rate)), efficiency = rate(sample);
+    // Use the latest complete pair. A plays-only 72 h sample does not erase
+    // the 24 h comparison, and a true zero at 72 h must never be ignored.
+    const earlyOnly = window === 72 && sample.followers === null;
+    const pair = earlyOnly ? work.h24 : sample;
+    if (cooling.has(work.series) || !evaluated(pair) || pair.followers < 3) continue;
+    const hours = earlyOnly ? 24 : window;
+    const {paired,baseline} = earlyOnly ? comparisonGroup(reviews, work, index + 1, hours) : peers;
+    if (baseline === null) continue;
+    const efficiency = rate(pair);
     if (efficiency >= baseline * 1.25 && efficiency >= baseline + 1) {
-      recommendations.push({ ...item, baseline: round(baseline), samples: paired.length, lift: round(efficiency - baseline),
-        reason: `${window} 小时每千播放吸粉 ${sample.perK} 人，此前 ${paired.length} 条同期中位数为 ${round(baseline)} 人。建议沿用题材，换一个开场复测。` });
+      recommendations.push({ ...item, window:hours, plays:pair.plays, followers:pair.followers, perK:pair.perK, manual:pair.manual,
+        ...(earlyOnly ? {earlyOnly:true} : {}), baseline: round(baseline), samples: paired.length, lift: round(efficiency - baseline),
+        reason: `${hours} 小时每千播放吸粉 ${pair.perK} 人，此前 ${paired.length} 条同期中位数为 ${round(baseline)} 人。` +
+          (earlyOnly ? '72 小时缺单篇吸粉，仅作早期线索。' : '') + '建议沿用题材，换一个开场复测。' });
     }
   }
-  recommendations.sort((a, b) => b.lift - a.lift || b.followers - a.followers);
+  recommendations.sort((a, b) => Number(!!a.earlyOnly) - Number(!!b.earlyOnly) || b.lift - a.lift || b.followers - a.followers);
   breakouts.sort((a, b) => b.multiple - a.multiple || b.plays - a.plays);
   return { recommendations, breakouts };
 }

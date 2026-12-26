@@ -7,7 +7,7 @@ import {createSound} from './coast-sound.js';
 const $=id=>document.getElementById(id);
 const status=document.body.dataset;
 const {map:track,car:model,mode:gameMode,recordKey}=settings(location.href);
-export function mount(studio=false){
+export function mount(studio=false, renderPass){
   const canvas=$('scene'),mobile=matchMedia('(pointer:coarse)').matches;
   const renderer=new T.WebGLRenderer({canvas,antialias:true,powerPreference:'high-performance',alpha:false});
   const gpu=renderer.getContext(),info=gpu.getExtension('WEBGL_debug_renderer_info');
@@ -224,7 +224,7 @@ export function mount(studio=false){
   const set=(v,s,x,y)=>{
     const p=road(s,x);v.set(p.x,p.y+y,p.z);
   };
-  function pose(dt){
+  function pose(dt,pan=0){
     const r=race,p=road(r.s,r.x),menuView=status.mode==='menu',narrow=aspect<.84;
     const replaying=status.mode==='replay';
     const reel=status.mode==='demo';
@@ -246,6 +246,30 @@ export function mount(studio=false){
       fov=narrow?57:Math.max(31,Math.min(49,68/aspect));
       if(narrow){set(point,-7.65,-3.58,1.02);set(focus,0,.28,2.17);}
       else{set(point,-5.8,-4.13+sweep*.48,1.27+sweep*.14);set(focus,-.11,-1.39,.83);}
+    }else if(studio&&(style===5||style===11)){
+      // Tracking rig. Keep the chassis in shot while the lens swings behind it.
+      const pack=r.s<90,arc=(pack?.55-.48*pan:.68-.51*pan)*(style===11?-1:1);
+      const dist=narrow?8.6:pack?7.1:6.9;
+      set(point,r.s-Math.cos(arc)*dist,r.x-Math.sin(arc)*dist,pack?3.75-1.68*pan:1.24+pan*.42);
+      set(focus,r.s+.14,r.x+(style===11?-.29:.29),pack?1.04:.91);fov=pack?48:43;
+    }else if(studio&&style===6){
+      set(point,r.s+(narrow?9.1:6.8),r.x+3.7-1.72*pan,.86+pan*.35);
+      set(focus,r.s-.11,r.x+.25,.88);fov=41;
+    }else if(studio&&style===7){
+      set(point,r.s-7.8,r.x+3.4-5*pan,7.1-3.4*pan);
+      set(focus,r.s+3.8,r.x,.55);fov=55;
+    }else if(studio&&style===8){
+      // Film the outside rear tyre. The sign of this bend is the same in
+      // both maps, so the lens can stay on one side across the loop.
+      set(point,r.s-5.6,r.x-3.18,1.34);
+      set(focus,r.s+.32,r.x+.21,.8);fov=46;
+    }else if(studio&&style===9){
+      // A descending crane follows the real road spline through a corner.
+      set(point,r.s-11-4*pan,18-19*pan,112-pan*77);
+      set(focus,r.s+19-pan*11,.5,0);fov=50;
+    }else if(studio&&style===10){
+      set(point,r.s-23+pan*14,8*(1-pan)+r.x*pan,19-16*pan);
+      set(focus,r.s+4,-7*(1-pan)+r.x*pan,.6);fov=51;
     }else if(style===3){
       set(point,r.s-(narrow?7:5.6),r.x-3,1.09);set(focus,r.s+.25,r.x+(narrow?.46:0),.83);fov=45;
     }else if(style===4){
@@ -287,14 +311,55 @@ export function mount(studio=false){
   if(studio){
     start(true);
     status.mode='run';
-    return (time,cam)=>{
+    return (time,cam,shot)=>{
       const events=[];
-      while(race.time<time&&!race.finished){
+      let nextTick;
+      if(shot){
+        // A/B reels match the distance on two different roads. Re-simulate from
+        // the grid on a backward cut, without carrying smoke or sound across it.
+        if(race.s>shot.metres||shot.metres-race.s>8){
+          for(const o of smoke){o.life=0;o.sprite.visible=false;}
+          if(race.s>shot.metres)race=grid();
+        }
+        if(canvas.height!==shot.height||canvas.width!==shot.width){
+          renderer.setPixelRatio(1);renderer.setSize(shot.width,shot.height,false);
+          camera.aspect=aspect=shot.width/shot.height;
+        }
+        // Shift the sensor framing, keeping the full 3D projection and the
+        // car clear of the timing graphics and the two vote previews.
+        if(shot.rise)camera.setViewOffset(shot.width,shot.height,0,shot.height*shot.rise,shot.width,shot.height);
+        else if(camera.view?.enabled)camera.clearViewOffset();
+        let prev;
+        while(race.s<shot.metres&&!race.finished){
+          if(shot.metres-race.s<1)prev=snapshot(race);
+          const add=step(race,driver(race,gameMode),1/120);
+          if(shot.metres-race.s<2.6)events.push(...add);
+        }
+        // Draw between fixed 120 Hz ticks. Never feed a smoothed frame back
+        // into the physics or let a sub-frame change the next driver's input.
+        if(prev&&race.s>prev.s){
+          nextTick=race;
+          const fraction=(shot.metres-prev.s)/(race.s-prev.s);
+          for(const k of ['s','x','v','time','steer','drift','boost','fuel','bestDrift','chain']){
+            prev[k]+=(race[k]-prev[k])*fraction;
+          }
+          prev.cars.forEach((c,i)=>{
+            for(const k of ['s','x','v'])c[k]+=(race.cars[i][k]-c[k])*fraction;
+          });
+          race=prev;
+        }
+        time=race.time;
+      }else while(race.time<time&&!race.finished){
         const add=step(race,driver(race),1/120);
         if(race.time>=time-.05)events.push(...add);
       }
-      t=time;view=cam;pose(1/24);renderer.render(scene,camera);
-      return {canvas,race,events,sector:sector(race.s,track),challenge:challenge(gameMode,race)};
+      if(gpu.isContextLost())throw new Error('实机录制中断，请检查图形设备。');
+      t=time;view=cam;pose(1/(shot?.fps||24),shot?.pan);
+      if(renderPass)renderPass({T,scene,renderer,camera,car:car.root,road,race,shot});
+      else renderer.render(scene,camera);
+      const result={canvas,race,events,sector:sector(race.s,track),challenge:challenge(gameMode,race)};
+      if(nextTick)race=nextTick;
+      return result;
     };
   }
   menu();requestAnimationFrame(render);

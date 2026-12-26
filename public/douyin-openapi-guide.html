@@ -1,0 +1,45 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>接入抖音开放平台 · 豆蜂</title>
+<style>
+*{box-sizing:border-box}body{margin:0;background:#f6f8f5;color:#1a342d;font:15px/1.75 system-ui,"Microsoft YaHei",sans-serif}
+main{max-width:750px;padding:24px 18px 52px;margin:auto}nav{display:flex;justify-content:space-between;align-items:center;font-size:14px}
+h1{font-size:clamp(24px,5vw,32px);letter-spacing:-.04em;margin:25px 0 4px}h2{font-size:18px;margin:0 0 8px}p{margin:5px 0 10px}a{color:#086b56;text-underline-offset:4px}
+article{background:white;border:1px solid #dde6df;border-radius:16px;margin-top:20px;padding:0 24px}
+section{padding:22px 0;border-bottom:1px solid #e7eee9}section:last-child{border:0}section p{color:#465e55}
+span{color:#08785d;font-weight:650;padding-right:10px}code{font:14px/1.6 Consolas,monospace;color:#145f4a;background:#edf6ef;border-radius:5px;padding:2px 5px;overflow-wrap:anywhere}
+.block{display:block;padding:11px 14px;margin:12px 0;background:#163b32;color:#e0fae9;border-radius:9px}
+aside{background:#fff6e5;color:#764f16;border-radius:12px;padding:12px 16px;margin-top:18px}small{display:block;color:#526a60;margin-top:16px}
+</style></head>
+<body><main>
+<nav><strong>豆蜂 · 发布设置</strong><a href="/#automation">返回自动发布</a></nav>
+<h1>接入抖音开放平台</h1>
+<p>接入后，豆蜂会在你确认的时间直接向抖音投稿。投稿无需浏览器扩展，必须保持电脑和豆蜂服务运行。</p>
+<aside><b>还没有应用？先完成第 1 步。</b> 授权前调度可以待命，所有作品仍留在本地。已有的抖音 CLI 登录不能替代应用授权。</aside>
+<article>
+<section><h2><span>01</span>申请发布权限</h2>
+<p>前往<a href="https://developer.open-douyin.com/" target="_blank" rel="noopener noreferrer">抖音开放平台</a>，完成开发者认证，创建符合条件的网站或移动应用。在应用详情的能力管理中申请「代替用户发布内容到抖音」<code>video.create.bind</code>。应用资质、账号关系与使用场景须满足<a href="https://developer.open-douyin.com/docs/resource/zh-CN/dop/operation-standard/platform-capabilities/usage-spec" target="_blank" rel="noopener noreferrer">平台使用规范</a>，是否获批由平台决定。</p>
+<p>需要自动核实作品时，另行申请并让用户授权 <code>posting.behavior</code>。这项权限可选。平台未返回明确公开状态时，仍需到抖音核实。</p>
+</section>
+<section><h2><span>02</span>完成账号授权</h2>
+<p>网站应用须先配置你控制的 <a href="https://developer.open-douyin.com/docs/resource/zh-CN/dop/develop/openapi/account-permission/" target="_blank" rel="noopener noreferrer">HTTPS 授权回调地址</a>。使用专门的回调页，确保它不会抢先兑换授权码。在豆蜂项目目录的本机终端运行下方命令，按提示用目标抖音号授权。此方式只申请投稿权限。</p>
+<code class="block">node scripts/setup-douyin-openapi.mjs --authorize</code>
+<p>如果应用后端已经完成 <a href="https://developer.open-douyin.com/docs/resource/zh-CN/dop/develop/openapi/account-permission/get-access-token" target="_blank" rel="noopener noreferrer">OAuth 换码</a>，可改用下方命令，按提示导入该应用返回的授权数据。请确认应用 OpenID 和抖音号对应同一账号。</p>
+<code class="block">node scripts/setup-douyin-openapi.mjs</code>
+<p>密钥、授权回调和令牌只在本机隐藏输入时填写。不要发到聊天、粘贴到命令参数或提交到 Git。授权文件存于当前用户主目录的 <code>.doufeng</code> 下。</p>
+</section>
+<section><h2><span>03</span>检查并绑定</h2>
+<p>可用下方命令离线检查文件权限、授权范围和有效期。检查不会上传视频，也不能保证线上授权未被撤销。</p>
+<code class="block">node scripts/setup-douyin-openapi.mjs --check</code>
+<p>回到<a href="/#automation">自动发布</a>，刷新状态，核对抖音号和账号指纹后绑定。原队列有已批准、执行中或结果不明的任务时，须先处理这些任务。</p>
+</section>
+<section><h2><span>04</span>确认作品和排期</h2>
+<p>预览视频，核对完整文案、公开范围、封面处理方式、目标账号和北京时间，勾选确认并批准。只送审或保存文案不会触发投稿。</p>
+<p>普通视频使用<a href="https://developer.open-douyin.com/docs/resource/zh-CN/dop/develop/openapi/video-management/douyin/create-video/upload-video" target="_blank" rel="noopener noreferrer">官方上传</a>与<a href="https://developer.open-douyin.com/docs/resource/zh-CN/dop/develop/openapi/video-management/douyin/create-video/video-create" target="_blank" rel="noopener noreferrer">创建视频</a>接口。标题和正文含换行共限 1000 字，视频不超过 15 分钟、4 GB。接口文档未提供可核实的 AI 生成或转载声明参数，带这些声明的作品会留在待审队列。</p>
+</section>
+</article>
+<small>上传成功只代表素材传输完成。收到投稿回执后还需平台审核。中断或结果不明时，先在「历史与回执」和抖音中核实，豆蜂不会自动重新投稿或改用浏览器。</small>
+</main></body></html>

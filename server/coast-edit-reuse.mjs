@@ -2,15 +2,21 @@ import { mkdir, realpath, writeFile } from 'node:fs/promises';
 import { join, relative } from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
 
-// The gameplay renderer reads only the episode number and coast payload.
-// Never reuse another episode's footage, even if its map happens to match.
+// Reuse only a byte-verified edition made from an identical filming plan.
+// The main reel and an A/B side story are distinct even for the same ballot.
+function sameFilm(run,source) {
+  if (run.comparison || source.comparison) {
+    return !run.episode && !source.episode && !!run.comparison?.sourceRunId &&
+      isDeepStrictEqual(run.comparison,source.comparison);
+  }
+  return !!run.episode?.coast && !!run.episode.seriesId && run.episode.seriesId === source.episode?.seriesId &&
+    Number.isInteger(run.episode.episode) && run.episode.episode === source.episode.episode &&
+    isDeepStrictEqual(run.episode.coast, source.episode.coast);
+}
 export async function reuseCoastMedia(service, run, source, signal) {
   if (!source || !run.editedFrom || source.id !== run.editedFrom || run.id === source.id ||
       source.status !== 'review' || !run.account || source.account !== run.account ||
-      source.format !== 'both' || run.format !== source.format ||
-      !run.episode?.coast || !run.episode.seriesId || run.episode.seriesId !== source.episode?.seriesId ||
-      !Number.isInteger(run.episode.episode) || run.episode.episode !== source.episode.episode ||
-      !isDeepStrictEqual(run.episode.coast, source.episode.coast)) return null;
+      source.format !== 'both' || run.format !== source.format || !sameFilm(run,source)) return null;
 
   const signatures = source.checksums;
   if (!['poster', 'video'].every(key => /^[a-f0-9]{64}$/.test(signatures?.[key]))) return null;
@@ -34,8 +40,9 @@ export async function reuseCoastMedia(service, run, source, signal) {
   await writeFile(join(directory, 'poster.png'), poster, options);
   await writeFile(join(directory, 'video.mp4'), video, options);
   await writeFile(join(directory, 'render-receipt.json'), JSON.stringify({
-    runId: run.id, episode: run.episode.episode, setup: run.episode.coast.setup,
-    method: 'threejs-gameplay-reuse', aiGenerated: true, copiedAt: new Date(service.now()).toISOString(),
+    runId: run.id, ...(run.comparison?{comparison:run.comparison}:{episode: run.episode.episode, setup: run.episode.coast.setup}),
+    method: run.comparison?.cut==='making'?'threejs-making-reuse':run.comparison?'threejs-comparison-reuse':'threejs-gameplay-reuse',
+    aiGenerated: true, copiedAt: new Date(service.now()).toISOString(),
     sourceRunId: source.id, checksums: { poster: signatures.poster, video: signatures.video }
   }, null, 2), options);
   return signatures;

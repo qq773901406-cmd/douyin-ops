@@ -59,6 +59,100 @@ test('daily analysis and due-window reads are distinct, persistent, and coalesce
   assert.equal(s.history.length,3);
   assert.equal(s.works[0].workId,workId);
 });
+test('a plays-only window uses saved pairs without repeated list requests or opening a browser',async t=>{
+  const f=await desk(t);
+  f.advisor.tracking.snapshot=async()=>({config:{enabled:true,allowReviewWindows:false},records:f.records});
+  await f.link();
+  await f.advisor.store.update(s=>{s.profiles[0].creatorOwner=keyOf('author');});
+  f.time=start+24*hour;
+  await f.advisor.tick();
+  const first=await f.advisor.snapshot();
+  assert.equal(first.works[0].h24.followers,null);
+  assert.equal(f.calls.length,2);
+  assert.deepEqual(f.reads,[]);
+  f.time+=hour/4;
+  const wrong=observation(f.time,241,10),split=observation(f.time,241,10),extra=observation(f.time,241,10);
+  wrong.target.accountId=wrong.observation.accountId='other';
+  split.observation.metricObservedAt={plays:iso(f.time),followers:iso(f.time-1000)};
+  extra.observation.workId='987654321';
+  f.records.push(wrong,split,extra);
+  await f.advisor.tick();
+  const partial=await f.advisor.snapshot();
+  assert.equal(partial.works.length,1);
+  assert.equal(partial.works[0].h24.followers,null);
+  assert.equal(partial.scheduler.nextAt,iso(f.time+hour/4));
+  assert.equal(partial.checkedAt,first.checkedAt);
+  assert.equal(partial.attemptAt,first.attemptAt);
+  assert.equal(f.calls.length,2);
+  await f.advisor.tick();
+  assert.equal((await f.advisor.snapshot()).revision,partial.revision);
+  f.time+=hour/4;
+  f.records.push(observation(f.time,245,3));
+  await f.advisor.tick();
+  const paired=await f.advisor.snapshot();
+  assert.equal(paired.works.length,1);
+  assert.equal(paired.works[0].h24.followers,3);
+  assert.equal(paired.works[0].h24.plays,245);
+  assert.equal(paired.signals.summary.paired24,1);
+  assert.equal(paired.checkedAt,first.checkedAt);
+  assert.equal(paired.attemptAt,first.attemptAt);
+  assert.equal(paired.scheduler.nextAt,iso(start+30*hour));
+  assert.equal(f.calls.length,2);
+  assert.deepEqual(f.reads,[]);
+  f.time=start+30*hour;
+  await f.advisor.tick();
+  assert.equal(f.calls.length,3);
+  const regular=await f.advisor.snapshot();
+  assert.equal(regular.checkedAt,iso(f.time));
+  // Only the regular sync may discover a second published work from the
+  // verified creator account. The local 15-minute check did not add it.
+  assert.equal(regular.works.length,2);
+  f.time=start+72*hour;
+  await f.advisor.tick();
+  assert.equal(f.calls.length,4);
+  assert.deepEqual(f.calls.at(-1).workIds,[workId,extra.observation.workId]);
+  assert.deepEqual(f.reads,[]);
+});
+
+test('a changed review boundary stops a local-only capture and an explicit sync still checks the platform',async t=>{
+  const f=await desk(t);
+  let since='2026-12-01';
+  f.advisor.autopilot.reviewSince=async()=>since;
+  f.advisor.tracking.snapshot=async()=>({config:{enabled:false},records:f.records});
+  await f.link();f.time=start+24*hour;
+  await f.advisor.tick();
+  const current=await f.advisor.snapshot();
+  f.time+=hour/4;
+  f.advisor.tracking.snapshot=async()=>{
+    since='2026-12-02';
+    return {config:{enabled:false},records:[observation(f.time,242,2)]};
+  };
+  await f.advisor.tick();
+  assert.equal((await f.advisor.snapshot()).revision,current.revision);
+  assert.equal(f.calls.length,2);
+  await f.act({action:'sync'});
+  assert.equal(f.calls.length,3);
+  assert.deepEqual(f.reads,[]);
+});
+
+test('an early recommendation and its later reach spike share one card with explicit missing follower data',async t=>{
+  const f=await desk(t);await f.link();
+  f.time=start+24*hour;
+  await f.advisor.tick();
+  const state=await f.advisor.snapshot();
+  const work=state.works[0];
+  const row={workId:work.workId,title:'同一来源只显示一次'};
+  state.signals.recommendations=[{...row,earlyOnly:true,reason:'只使用早期吸粉。'}];
+  state.signals.breakouts=[{...row,window:72,multiple:3,reason:'播放突增。'},
+    {workId:'222',title:'另一个作品',reason:'试试结尾。',conversionGap:{baseline:4,samples:3}}];
+  const html=advisorMarkup(state,'reviews');
+  assert.equal(html.split(row.title).length,2);
+  assert.match(html,/72 小时播放达到同期中位数的 3 倍。只使用早期吸粉/);
+  assert.match(html,/早期吸粉线索/);
+  assert.match(html,/缺单篇吸粉/);
+  assert.match(html,/播放高，吸粉偏低/);
+});
+
 test('creator data needs matching account or a known work, never mix timestamps',()=>{
   const r=observation(start+24*hour,200,3);
   r.samples=[{metricObservedAt:{plays:iso(start+24*hour),followers:iso(start+25*hour)},metrics:{plays:200,followers:9}}];
@@ -131,17 +225,20 @@ test('window collection honors the daily tracking switch and only projects autho
   const dir=await mkdtemp(join(tmpdir(),'df-windows-'));t.after(()=>rm(dir,{recursive:true,force:true}));
   const binding={accountId:'author',browserId:'owned',verifiedAt:iso(start)};
   const store=new JsonStore(join(dir,'mock.json'),{config:binding}),events=[];
-  const service=new DouyinTracking(dir,{automation:{store,lease:async()=>async()=>events.push('released')},
+  const service=new DouyinTracking(dir,{automation:{store,lease:async()=>Object.assign(async()=>events.push('released'),{verify:async()=>{}})},
     dailyProduction:{store},collectBatch:async rows=>{events.push(rows.map(x=>x.ref));return rows.map(t=>({ref:t.ref,error:'fixture incomplete'}));}});
   service.targets=async()=>[{...binding,ref:'daily:1',boundWorkId:workId},{...binding,ref:'daily:2',boundWorkId:'998'},
     {...binding,ref:'queue:1',boundWorkId:'',status:'submitted'}];
-  service.projectPending=async ref=>{events.push('projection '+ref);return [];};
+  service.projectPending=async refs=>{events.push('projection '+[...refs].join(','));return [];};
   service.store=new JsonStore(join(dir,'switch.json'),{config:{enabled:false}});
   await service.collectWindow([workId]);
-  assert.deepEqual(events,['released']);
+  assert.deepEqual(events,[]);
   await service.store.update(x=>{x.config.enabled=true;});
   await service.collectWindow([workId]);
-  assert.deepEqual(events,['released',['daily:1'],'projection daily:1','released']);
+  assert.deepEqual(events,[]);
+  await service.store.update(x=>{x.config.allowReviewWindows=true;});
+  await service.collectWindow([workId]);
+  assert.deepEqual(events,[['daily:1'],'projection daily:1','released']);
   assert.equal(service.busy,false);
 });
 test('daily AI chooses only grounded directions while preserving the first unclosed vote',async()=>{

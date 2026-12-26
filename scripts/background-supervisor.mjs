@@ -9,6 +9,7 @@ import { resolve, join, isAbsolute, basename } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { setTimeout as delay } from 'node:timers/promises';
 import { parseBskJson } from '../lib/bsk-client.mjs';
+import { BskWindowJournal } from '../lib/bsk-window-journal.mjs';
 import { workbenchHealth, workbenchFailure, browserHealth, browserFailure, shortDiagnostic, restartDelayMs, mayStart, mayStopOwnedChild, stalledRecoveryDecision } from '../lib/background-service-policy.mjs';
 import { acquireBrowserMaintenance, clearExitedBrowserMaintenance } from '../lib/browser-activity.mjs';
 import { acquireRecoveryGuard } from '../lib/background-recovery-guard.mjs';
@@ -174,6 +175,7 @@ function start(service) {
 }
 
 const connectionStatePath = join(outputDir, 'browser-connection.json');
+const windows = new BskWindowJournal(config.dataDir);
 const connectionRecovery = createBrowserConnectionRecovery({
   loadState: async () => {
     try { return JSON.parse(await readFile(connectionStatePath, 'utf8')); }
@@ -230,7 +232,13 @@ async function recoverStalled(service) {
 }
 
 async function tick() {
+  // Reuse the scheduled status probe. Keep an unreadable journal untouched,
+  // and let the recovery guard block relaunch if the evidence is incomplete.
+  const reconcileWindow = await windows.beforeProbe().catch(() => null);
   const results = await Promise.all([probeBrowser(), probeWorkbench()]);
+  if (reconcileWindow && latestBrowserStatus) {
+    await reconcileWindow(latestBrowserStatus).catch(() => log({ event: 'browser-window-check-pending' }));
+  }
   if (stopping) return;
   for (const [index, service] of Object.values(services).entries()) {
     const health = results[index];

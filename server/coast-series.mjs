@@ -45,6 +45,21 @@ function script(history){
 export function coastCopy(e){
   return script(e.coast.history);
 }
+
+// A comparison has no episode payload of its own. Only the source episode
+// owns the poll and can advance the season. Derive both cars from its ballot.
+export function coastComparison(view,cut='compare'){
+  const round=rounds[view?.episode-1],key=['map','car','mode'][view?.episode-1];
+  if(!key||!round||view.history?.length!==round.episode-1||!view.runId||!['making','compare'].includes(cut))
+    throw reject('请先核对番外对应的正片。');
+  const base=build(view.history);
+  return {sourceRunId:view.runId,episode:round.episode,kind:round.kind,options:[...round.options],
+    ...(cut==='making'?{cut,setups:[base]}:{setups:round.codes.map(code=>({...base,[key]:code}))})};
+}
+function validCounts(poll){
+  return Array.isArray(poll?.counts)&&poll.counts.length===2&&poll.counts.every(n=>Number.isSafeInteger(n)&&n>=0)&&
+    Number.isSafeInteger(poll.total)&&poll.total===poll.counts[0]+poll.counts[1];
+}
 export function coastView(s,p){
   const state=p.coast||{},selected=coastSelected(p),history=state.history||[];
   const round=rounds[history.length],setup=build(history);
@@ -52,15 +67,17 @@ export function coastView(s,p){
   const poll=state.poll?.runId===run?.id?state.poll:null;
   const stage=!run?'ready':run.status==='accepted'?(round.episode===4?'finished':poll?'voting':'bind')
     :run.status==='review'?'review':run.status==='shelved'?'shelved':'uncertain';
-  const counts=poll?.counts||[0,0],complete=!!poll?.complete&&!poll?.error;
+  const valid=validCounts(poll),counts=valid?poll.counts:[0,0];
+  const error=poll?.error||(poll&&!valid?'票数与汇总不符，请刷新评论。':'');
+  const complete=valid&&poll.complete===true&&!error;
   const leader=complete&&counts[0]!==counts[1]?round.options[Number(counts[1]>counts[0])]:'';
   const reasons={ready:'可以制作本集实机视频',review:'实机视频等待审稿',bind:'实际发布后绑定本集作品，开始计票',
-    voting:poll?.error||(!complete?'评论未取完整，暂不结票':leader?'等待确认结票':'暂无有效票或票数相同，继续等评论'),
+    voting:error||(!complete?'评论未取完整，暂不结票':leader?'等待确认结票':'暂无有效票或票数相同，继续等评论'),
     finished:'本季四集已完成，已停止续做',shelved:'本集已暂存，恢复后继续',uncertain:active(run||{})?'正在处理本集':'请核对本集收稿情况'};
   return {...round,selected,stage,reason:reasons[stage],history,rounds,runId:run?.id||'',workId:poll?.workId||'',
-    counts,total:poll?.total||0,ignored:poll?.ignored||0,duplicates:poll?.duplicates||0,checkedAt:poll?.checkedAt||'',
+    counts,total:valid?poll.total:0,ignored:poll?.ignored||0,duplicates:poll?.duplicates||0,checkedAt:poll?.checkedAt||'',
     gameUrl:'./coast.html?'+new URLSearchParams(setup),setup,caption:run?.content?.caption||script(history).caption,
-    complete,leader,canClose:!!leader&&stage==='voting',error:poll?.error||''};
+    complete,leader,canClose:!!leader&&stage==='voting',error};
 }
 export function coastEpisode(view,seriesId){
   const copy=script(view.history);
@@ -68,6 +85,27 @@ export function coastEpisode(view,seriesId){
     audience:coastSeries.audience,promise:coastSeries.promise,title:copy.title,hook:copy.hook,question:view.question,
     angle:'实机连载 · '+view.kind,brief:copy.caption,nextTitle:coastSeries.topics[view.episode]||'第一季回顾',
     coast:{season:1,history:view.history,setup:view.setup,options:view.options,kind:view.kind,question:view.question}};
+}
+// Build the minimum public scene data. Keep work IDs, editor metadata and
+// the detailed ledger outside the Chromium recorder.
+export function coastFilmData(episode){
+  const c=episode?.coast,n=episode?.episode,r=rounds[n-1];
+  const invalid=()=>reject('本集设置或结票结果不一致，请先核对连载记录。');
+  const same=(a,b)=>Array.isArray(a)&&a.length===b.length&&b.every((v,i)=>a[i]===v);
+  if(!r||n!==r.episode||c?.season!==1||!Array.isArray(c.history)||c.history.length!==n-1||
+      !same(c.options,r.options)||c.question!==r.question||c.kind!==r.kind)throw invalid();
+  const history=c.history.map((h,index)=>{
+    const round=rounds[index],counts=h?.counts;
+    if(h?.episode!==index+1||h.kind!==round.kind||!same(h.options,round.options)||
+        !Array.isArray(counts)||counts.length!==2||![counts[0],counts[1],counts[0]+counts[1]].every(v=>Number.isSafeInteger(v)&&v>=0)||
+        counts[0]===counts[1]||h.winner!==round.options[Number(counts[0]<counts[1])])throw invalid();
+    return {winner:h.winner,options:[...round.options],counts:[...counts]};
+  });
+  const setup=build(history);
+  if(!Object.keys(setup).every(k=>setup[k]===c.setup?.[k]))throw invalid();
+  const key=['map','car','mode'][n-1];
+  return {episode:n,coast:{history,setup,options:[...r.options],kind:r.kind,question:r.question},
+    setups:r.codes.map(code=>({...setup,[key]:code}))};
 }
 export function gateFor(s,account){
   const p=s.growth?.find(g=>g.account===account);
@@ -92,8 +130,32 @@ function verifyWork(s,wb,p,view,workId){
     throw reject('该作品或稿件已关联到其他记录，请核对后再绑定。');
   }
 }
-function matchesTitle(title,view){
-  return typeof title==='string'&&title.includes('落日海岸')&&view.options.every(option=>title.includes(option));
+export function reversedBallot(copy,options){
+  if(options?.length!==2)return false;
+  const plain=String(copy).normalize('NFKC').toUpperCase().replace(/[\s\p{P}\p{S}\p{Cf}]+/gu,'');
+  const [a,b]=options;
+  return ['','选','是','投','代表'].some(word=>plain.includes('A'+word+b)||plain.includes('B'+word+a));
+}
+export function matchesTitle(title,view){
+  return typeof title==='string'&&!/番[\s\p{Cf}]*外/u.test(title.normalize('NFKC'))&&!reversedBallot(title,view.options)&&
+    title.includes('落日海岸')&&view.options.every(option=>title.includes(option));
+}
+
+// The first vote bind must respect an already-linked review account too.
+// Never return these local owner fingerprints in candidate lists or errors.
+async function pollingOwner(service,p,account) {
+  const reviewOwner=await service.advisor?.boundOwner?.(account);
+  const owners=new Set([p.coast?.owner,p.owner,reviewOwner].filter(Boolean));
+  if(owners.size>1)throw reject('复盘与连载绑定的抖音账号不一致，请先核对账号。');
+  return [...owners][0]||'';
+}
+
+function predatesEdition(value,run){
+  const created=typeof value==='string' && /^\d{10}(?:\d{3})?$/.test(value)
+    ? Number(value)*(value.length===10?1000:1) : Date.parse(value);
+  const finished=Date.parse(run?.finishedAt || run?.startedAt);
+  // CLI timestamps may have second precision. Do not reject the same second.
+  return Number.isFinite(created)&&Number.isFinite(finished)&&Math.floor(created/1000)<Math.floor(finished/1000);
 }
 export async function listCoastCandidates(service,input,revision){
   if(!input||typeof input.runId!=='string'||!input.runId.trim()||Object.keys(input).length!==1)throw reject('请仅指定本集稿件。',400);
@@ -105,18 +167,20 @@ export async function listCoastCandidates(service,input,revision){
   if(!wb.account?.trim()||!coastSelected(profile)||profile.coast.poll)throw reject('仅可为当前账号已收稿、未绑定的赛车连载查找作品。');
   const view=coastView(s,profile);
   guard('coast-bind',view,input);
-  const result=await recentCoastVideos(service.douyinOpen,profile.coast.owner||profile.owner,
-    row=>matchesTitle(row.title,view)&&!conflictingWork(s,wb,profile,view,row.id));
+  const run=s.runs.find(r=>r.id===view.runId);
+  const owner=await pollingOwner(service,profile,wb.account);
+  const result=await recentCoastVideos(service.douyinOpen,owner,
+    row=>matchesTitle(row.title,view)&&!predatesEdition(row.createdAt,run)&&!conflictingWork(s,wb,profile,view,row.id));
   const [latest,workspace]=await read();
-  if(latest.revision!==current||workspace.revision!==workspaceVersion||workspace.value.account!==wb.account){
+  if(latest.revision!==current||workspace.revision!==workspaceVersion||workspace.value.account!==wb.account||
+    owner!==await pollingOwner(service,profile,wb.account)){
     throw reject('查找期间工作区已变化，请刷新后重新查找。');
   }
   return result;
 }
 function verifyTally(votes,view){
   if(!matchesTitle(votes?.title,view))throw reject('作品标题须含“落日海岸”和本轮两个选项，请核对作品。');
-  const n=votes.counts;
-  if(!Array.isArray(n)||n.length!==2||!n.every(v=>Number.isSafeInteger(v)&&v>=0)||votes.total!==n[0]+n[1]||!votes.owner)throw reject('计票结果异常，请重试。');
+  if(!validCounts(votes)||typeof votes.complete!=='boolean'||!votes.owner)throw reject('计票结果异常，请重试。');
 }
 export async function changeCoast(service,input,revision,account,getProfile,{daily=false}={}){
   const {action,runId}=input;
@@ -125,22 +189,27 @@ export async function changeCoast(service,input,revision,account,getProfile,{dai
   const p=getProfile(s,account),v=coastView(s,p);
   guard(action,v,input);
   const workId=action==='coast-bind'?input.workId:v.workId;
-  const expectedOwner=p.coast?.owner||p.owner;
   let result,error;
   if(!['coast-start','coast-unbind'].includes(action)){
     const wb=(await service.workspace.read()).value;
     if(wb.account!==account)throw reject('账号已变化。');
     verifyWork(s,wb,p,v,workId);
     try{
+      const expectedOwner=await pollingOwner(service,p,account);
       result=await service.readVotes(service.douyinOpen,{workId,options:v.options,expectedOwner});
-      if(expectedOwner&&expectedOwner!==result.owner)throw reject('授权账号已切换，请核对账号。');
+      if(expectedOwner&&expectedOwner!==result.owner||expectedOwner!==await pollingOwner(service,p,account))
+        throw reject('授权账号已切换，请核对账号。');
+      if(predatesEdition(result.createdAt,s.runs.find(r=>r.id===v.runId)))
+        throw reject('这条作品早于本集成片，请选择本集实际发布的作品。');
       verifyTally(result,v);
     }catch(e){
       if(action==='coast-bind')throw e;
       error='评论读取失败，保留上次统计，请检查授权账号、作品和登录状态。';
     }
   }
-  if((await service.workspace.read()).value.account!==account)throw reject('账号已变化。');
+  const latestWorkspace=(await service.workspace.read()).value;
+  if(latestWorkspace.account!==account)throw reject('账号已变化。');
+  if(result&&!error)verifyWork(s,latestWorkspace,p,v,workId);
   const now=service.now();
   let changed=false;
   await service.change(revision,state=>{

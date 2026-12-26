@@ -103,6 +103,23 @@ test('AI声明只认明确选项，重复或隐藏控件不构成可提交凭据
   assert.equal(inspect([radio('内容由AI生成', true, true)]).declaration.ai, null);
 });
 
+test('原生声明对话框只使用自身的确认按钮，其他弹窗或重复选项阻止继续', () => {
+  const confirm = () => element('button', { text: '确定' });
+  const modal = (...children) => element('div', { attrs: { role: 'dialog' } }, children);
+  const ai = () => radio('内容由 AI 生成', true);
+  const ready = inspect([confirm(), modal(ai(), confirm())]);
+  assert.equal(ready.unexpectedDialogs, 0);
+  assert.equal(ready.ambiguous, false);
+  assert.ok(ready.declaration.ai.checked);
+  assert.match(ready.declaration.confirm, /div:nth-of-type\(1\) > button/);
+  assert.equal(inspect([confirm(), modal(ai())]).declaration.confirm, null);
+  assert.equal(inspect([modal(ai(), confirm()), modal(confirm())]).unexpectedDialogs, 1);
+  assert.equal(inspect([modal(ai(), confirm()), modal(ai(), confirm())]).ambiguous, true);
+  assert.equal(inspect([modal(ai(), ai(), confirm())]).ambiguous, true);
+  assert.equal(inspect([modal(ai(), confirm(), confirm())]).declaration.confirm, null);
+  assert.equal(inspect([element('dialog', {}, [confirm()])]).unexpectedDialogs, 1);
+});
+
 test('AI萌宠在提交前选择并重新核对AI声明，无法识别时停止', async () => {
   const make = available => {
     const settings = { covers: { vertical: { saved: true }, horizontal: { saved: true } }, noCrosspost: true,
@@ -173,6 +190,20 @@ test('预提交准备保存横竖封面及站外声明，整个流程从不点�
     assert.deepEqual(f.calls, ['#vertical', '#next-horizontal', ...(prompt ? ['#confirm-horizontal'] : []), '#complete', '#declaration', '#repost', '#external', '#confirm']);
     assert.ok(guards > f.calls.length);
     assert.doesNotThrow(() => validatePublicationSettings(f.page, { contentDeclaration: 'external-source' }, prepared));
+  }
+});
+
+test('已有横封面引导时不重复打开竖封面，保存前不允许身份混淆', async () => {
+  const f = fixture({ prompt: true });
+  f.page.settings.coverPrompt = { horizontal: '#confirm-horizontal' };
+  await preparePublicationSettings(f.publisher, 'owned', {});
+  assert.deepEqual(f.calls, ['#confirm-horizontal', '#complete']);
+  for (const change of [{ accountIds: ['account', 'another'] }, { success: '提交成功' },
+    { validationError: '封面失效' }, { url: 'https://example.com/creator-micro/content/post/video' }]) {
+    const unsafe = fixture();
+    Object.assign(unsafe.page, change);
+    await assert.rejects(preparePublicationSettings(unsafe.publisher, 'owned', { accountId: 'account' }));
+    assert.deepEqual(unsafe.calls, []);
   }
 });
 

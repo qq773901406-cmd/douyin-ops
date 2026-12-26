@@ -18,16 +18,42 @@ function shotList(){
     [8.55,bridgeTime+1.7,3,.7],[10.25,driftTime-1.35,0,.76],[12.75,race.time-1.96,0,.99]
   ];
 }
+export function soundtrack(){
+  const sound=new OfflineAudioContext(2,44100*15,44100);
+  let second=0,lastEvent='';
+  const audio=buildMixer(sound,()=>second);
+  audio.mute(false);
+  function update(time,race,events,cue){
+    second=time;
+    if(cue)audio.event(cue);
+    for(const event of events)if(lastEvent!==event+race.passed){
+      audio.event(event);lastEvent=event+race.passed;
+    }
+    audio.update(race,true);
+  }
+  async function pcm(){
+    second=14.91;audio.mute(true);
+    const samples=await sound.startRendering(),left=samples.getChannelData(0),right=samples.getChannelData(1);
+    const out=new Int16Array(left.length*2);
+    for(let i=0;i<left.length;i++){
+      out[2*i]=Math.min(1,Math.max(-1,left[i]))*32767;
+      out[2*i+1]=Math.min(1,Math.max(-1,right[i]))*32767;
+    }
+    const bytes=new Uint8Array(out.buffer);
+    let binary='';
+    for(let j=0;j<bytes.length;j+=8192)binary+=String.fromCharCode(...bytes.subarray(j,j+8192));
+    return btoa(binary);
+  }
+  return {update,pcm};
+}
+
 export function reel({episode,coast}){
   const drive=mount(true);
   const cuts=shotList();
   const surface=document.createElement('canvas');
   surface.width=720;surface.height=1280;
   const g=surface.getContext('2d');
-  const sound=new OfflineAudioContext(2,44100*15,44100);
-  let second=0,lastEvent='';
-  const audio=buildMixer(sound,()=>second);
-  audio.mute(false);
+  const {update,pcm}=soundtrack();
   const hi='#eaff46',previous=coast.history.at(-1);
   function label(text,x,y,font,color='#fff',align='left',max=620){
     g.save();g.shadowColor='#10132bd6';g.shadowBlur=9;g.font=font;g.textAlign=align;
@@ -36,14 +62,10 @@ export function reel({episode,coast}){
   const gradient=g.createLinearGradient(0,0,0,1280);
   for(const [f,color] of [[0,'#0c132892'],[.32,'#120c2000'],[.67,'#120c2000'],[1,'#060819ee']])gradient.addColorStop(f,color);
   function frame(i){
-    second=i/24;
+    const second=i/24;
     const [from,at,camera,rate]=cuts.findLast(row=>row[0]<=second);
     const {canvas,race,events,sector,challenge}=drive(at+(second-from)*rate,camera);
-    if(!i)audio.event('go');
-    for(const event of events)if(lastEvent!==event+race.passed){
-      audio.event(event);lastEvent=event+race.passed;
-    }
-    audio.update(race,true);
+    update(second,race,events,i===0?'go':'');
     g.drawImage(canvas,0,0,720,1280);
     g.fillStyle=gradient;g.fillRect(0,0,720,1280);
     label('DF   /   MOTOR CLUB     •     EP. 0'+episode,44,85,'italic 900 24px Arial',hi);
@@ -86,19 +108,6 @@ export function reel({episode,coast}){
     }
     return {frame:surface.toDataURL('image/jpeg',.955).split(',')[1],
       poster:i===36?surface.toDataURL('image/png').split(',')[1]:null};
-  }
-  async function pcm(){
-    second=14.91;audio.mute(true);
-    const samples=await sound.startRendering(),left=samples.getChannelData(0),right=samples.getChannelData(1);
-    const out=new Int16Array(left.length*2);
-    for(let i=0;i<left.length;i++){
-      out[2*i]=Math.min(1,Math.max(-1,left[i]))*32767;
-      out[2*i+1]=Math.min(1,Math.max(-1,right[i]))*32767;
-    }
-    const bytes=new Uint8Array(out.buffer);
-    let binary='';
-    for(let j=0;j<bytes.length;j+=8192)binary+=String.fromCharCode(...bytes.subarray(j,j+8192));
-    return btoa(binary);
   }
   return {frame,pcm};
 }

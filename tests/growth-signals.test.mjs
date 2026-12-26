@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { growthSignals, updateWindows } from '../server/growth-signals.mjs';
+import { buildChoices, makeDecision } from '../server/growth-decisions.mjs';
 
 const HOUR = 3600000, epoch = Date.parse('2026-12-01T08:30:00+08:00');
 const ms = hours => epoch + hours * HOUR;
@@ -167,6 +168,63 @@ const assess = (input, day = 10) => {
   return growthSignals(works, ms(day * 24));
 };
 const controls = [entry(0), entry(1), entry(2)];
+
+test('a plays-only 72 h record preserves a paired early lead, without mixing windows or cherry-picking',()=>{
+  const early=[entry(0,24),entry(1,24),entry(2,24)];
+  const strong=entry(3,24,{plays:1000,followers:10});
+  const late=entry(3,72,{plays:5800,followers:null});
+  const data=[...controls,...early,strong,late];
+  const {recommendations,breakouts}=assess(data);
+  assert.equal(recommendations.length,1);
+  const [lead]=recommendations;
+  assert.equal(lead.window,24);
+  assert.equal(lead.earlyOnly,true);
+  assert.equal(lead.plays,1000);
+  assert.equal(lead.perK,10);
+  assert.equal(lead.baseline,4);
+  assert.equal(lead.samples,3);
+  assert.match(lead.reason,/72 小时缺单篇吸粉/);
+  assert.equal(breakouts[0].window,72);
+  assert.equal(breakouts[0].followers,null);
+  assert.equal(breakouts[0].conversionGap,undefined);
+  assert.deepEqual(assess([...controls,strong,late]).recommendations,[]);
+  const filled=assess([...data,{...late,followers:10}]);
+  assert.deepEqual(filled.recommendations,[]);
+  assert.deepEqual(filled.breakouts[0].conversionGap,{baseline:4,samples:3});
+  assert.deepEqual(filled.cooldowns,[]);
+  const both=assess([...data,{...late,followers:42}]);
+  assert.deepEqual(both.recommendations.map(r=>r.window),[72]);
+  assert(!both.breakouts[0].conversionGap);
+});
+
+test('deduplicate angles from one work, address a measured conversion gap with a single ending test',async()=>{
+  const now=ms(10*24),growth={enabled:false};
+  const choicesFor=followers=>{
+    const signals=assess([...controls,entry(3,72,{plays:3000,followers})]);
+    const work=signals.reviews[0];
+    return buildChoices({growth,signals,now,profile:{works:[work]}});
+  };
+  assert.deepEqual(choicesFor(24).map(r=>r.source),['吸粉表现']);
+  const missing=choicesFor(null);
+  assert.deepEqual(missing.map(r=>r.source),['播放突增']);
+  assert.equal(missing[0].focus,undefined);
+  const choices=choicesFor(0);
+  assert.equal(choices.length,1);
+  assert.equal(choices[0].focus,'ending');
+  assert.match(choices[0].reason,/每千播放吸粉 0 人/);
+  assert.match(choices[0].reason,/此前 3 条同期吸粉中位数/);
+  const decision=await makeDecision({choices,growth,config:{mode:'auto'},now,
+    brain:async()=>({index:0,hook:'试三个新开场',test:'改开场，24 小时比较吸粉'})});
+  assert.match(decision.hook,/只改结尾/);
+  assert.match(decision.test,/只改片尾/);
+  for(const controls72 of [
+    [entry(0),entry(1),entry(2,72,{followers:null})],
+    [entry(0,72,{followers:2}),entry(1,72,{followers:2}),entry(2,72,{followers:2})]
+  ]){
+    const result=assess([...controls72,entry(3,72,{plays:3000,followers:0})]);
+    assert(!result.breakouts[0].conversionGap);
+  }
+});
 
 test('recommendations and breakouts use distinct older works measured at the same age', () => {
   const strong = entry(3, 72, {plays: 2000, followers: 10, series: '弯道'});

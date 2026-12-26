@@ -138,12 +138,14 @@ export function step(p,input,dt){
   return events;
 }
 // A deterministic driver powers the attract reel. Demo runs never enter the leaderboard.
-export function driver(p){
+export function driver(p,mode='race'){
   const c=p.cars.find(c=>c.s>p.s-12&&c.s-p.s<42&&Math.abs(c.x)<2.8);
   const goal=p.s<33?0:p.s<175?-4.3:c?(c.x>0?-3.4:3.4):0;
   const bend=road(p.s+p.v*.17).curve;
   const steer=clamp((goal-p.x)*.19-p.lateral*.019+bend*p.v*p.v*.019,-1,1);
-  return {steer,drift:Math.abs(bend)>.0068&&Math.abs(steer)>.35,boost:p.fuel>1&&Math.abs(bend)<.002&&(p.s<155||p.s>964&&p.s<1230||p.s>2060)};
+  const drift=mode==='drift'?Math.abs(bend)>.0044&&Math.abs(steer)>.26:
+    mode!=='sprint'&&Math.abs(bend)>.0068&&Math.abs(steer)>.35;
+  return {steer,drift,boost:p.fuel>1&&Math.abs(bend)<.002&&(p.s<155||p.s>964&&p.s<1230||p.s>2060)};
 }
 export function snapshot(p){
   return {...p,cars:p.cars.map(c=>({...c}))};

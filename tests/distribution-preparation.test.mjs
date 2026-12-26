@@ -4,6 +4,8 @@ import { mkdir, mkdtemp, writeFile, readFile, rm, unlink, truncate } from 'node:
 import { join, resolve, relative, isAbsolute } from 'node:path';
 import { createHash } from 'node:crypto';
 import { distributionHandler } from '../server/distribution-preparation.mjs';
+import { coverSizes } from '../shared/video-covers.mjs';
+import { samplePng } from './cover.fixture.mjs';
 
 async function fixture(t) {
   const scratch = resolve('.codex_tmp'); await mkdir(scratch, { recursive: true });
@@ -12,6 +14,105 @@ async function fixture(t) {
   const workspace = { read: async () => ({ value: { drafts: [draft] } }) }, handler = distributionHandler(join(root, 'runtime'), workspace);
   t.after(() => { const path = relative(scratch, resolve(root)); assert.ok(path && !path.startsWith('..') && !isAbsolute(path)); return rm(root, { recursive: true, force: true }); }); return { handler, draft, bytes, root };
 }
+
+const digest = bytes => createHash('sha256').update(bytes).digest('hex');
+async function covered(t) {
+  const f=await fixture(t), {draft,root,bytes}=f;
+  const dir=join(root,'runtime','uploads');
+  await mkdir(dir,{recursive:true});
+  draft.localVideo={path:draft.asset,fileName:'原片.mp4',size:bytes.length,sha256:digest(bytes)};
+  const images=[];
+  for(const spec of coverSizes) {
+    const png=samplePng(spec.ratio), sha256=digest(png);
+    const path=join(dir,'cover-'+sha256+'.png');
+    await writeFile(path,png);
+    images.push({...spec,sha256,path,size:png.length});
+  }
+  draft.localCovers={version:1,atMs:1685,videoSha256:digest(bytes),durationMs:2805,images};
+  return {...f,input:{draftId:draft.id,platforms:['bilibili','douyin']},images};
+}
+
+test('本机发布包按平台选择封面，取帧位置、来源声明进入幂等标识，复用核对所有副本',async t=>{
+  const {handler,draft,images,input}=await covered(t);
+  draft.aiGenerated=true; draft.hashtags=undefined; draft.topics=['家有小猫','花猫'];
+  const {output}=await handler.execute(input);
+  const [bili,dy]=output.packages;
+  assert.equal(bili.coverFrameSeconds,1.685);
+  assert.equal(dy.cover43Path,bili.cover43Path);
+  assert.equal(bili.cover34Path,undefined);
+  assert.equal(dy.cover169Path,undefined);
+  assert.deepEqual(dy.coverFiles.map(r=>r.ratio),['3:4','4:3']);
+  assert.deepEqual(bili.coverFiles.map(r=>r.ratio),['4:3','16:9']);
+  for(const item of output.packages) {
+    assert.equal(item.tags,'#家有小猫 #花猫'); assert.equal(item.status,'awaiting_approval');
+    assert.equal(item.aiGenerated,true); assert.equal(item.contentDeclaration,'ai-generated');
+    assert.equal(item.images,undefined);
+    for(const file of item.coverFiles) {
+      const original=images.find(i=>i.ratio===file.ratio);
+      assert.equal(file.bytes,original.size);
+      assert.notEqual(file.path,original.path);
+      assert.equal(digest(await readFile(file.path)),original.sha256);
+    }
+  }
+  const again=()=>handler.execute(input).then(r=>r.output);
+  assert.equal((await again()).reused,true);
+  draft.localCovers.atMs++;
+  assert.notEqual((await again()).id,output.id);
+  draft.localCovers.atMs--;
+  draft.aiGenerated=false;
+  assert.notEqual((await again()).id,output.id);
+  draft.aiGenerated=true;
+  const file=output.artifacts[0], raw=await readFile(file,'utf8');
+  for(const change of [m=>m.packages[0].cover34Path='other',m=>m.packages[0].aiGenerated=false,
+    m=>m.artifacts[0]='changed',m=>m.packages[1].coverFiles.reverse(),m=>m.status='published']) {
+    const record=JSON.parse(raw); change(record); await writeFile(file,JSON.stringify(record));
+    await assert.rejects(again(),/清单与来源不一致/);
+  }
+  await writeFile(file,raw);
+  await writeFile(bili.cover169Path,'changed');
+  await assert.rejects(again(),/素材校验失败/);
+});
+
+test('封面与视频不符、素材被替换、越出工作区或同哈希但非有效 PNG 均不能建立新包',async t=>{
+  const {handler,draft,input,images,root}=await covered(t);
+  const run=()=>handler.execute(input);
+  draft.format='图文'; draft.images=[images[0].path]; await assert.rejects(run(),/封面/);
+  draft.format='视频'; draft.localCovers.atMs=5000; await assert.rejects(run(),/封面/);
+  draft.localCovers.atMs=1;
+  const image=images[0], original={...image}, png=await readFile(image.path);
+  image.path=join(root,'cover-'+original.sha256+'.png');
+  await writeFile(image.path,png); await assert.rejects(run(),/封面/);
+  image.path=original.path;
+  await writeFile(image.path,Buffer.alloc(png.length)); await assert.rejects(run(),/封面/);
+  image.sha256=digest(Buffer.alloc(png.length));
+  image.path=join(root,'runtime','uploads','cover-'+image.sha256+'.png');
+  await writeFile(image.path,Buffer.alloc(png.length));
+  await assert.rejects(run(),/封面/);
+  await writeFile(draft.asset,'altered');
+  await assert.rejects(run(),/视频与导入/);
+  await assert.rejects(readFile(join(root,'runtime','distribution')),{code:'ENOENT'});
+});
+
+test('发布包按视频摘要继承声明，保留清空的标签，禁止跨账号或复制中移交其他草稿',async t=>{
+  const {draft,bytes,root}=await fixture(t), sha256=digest(bytes);
+  draft.hashtags='';draft.topics=['旧标签'];
+  const wb={account:'一个账号',drafts:[draft],videos:[{asset:draft.asset,localVideo:{sha256},aiGenerated:true}]};
+  const workspace={read:async()=>({value:wb})};
+  const handler=distributionHandler(join(root,'runtime'),workspace);
+  const run=ctx=>handler.execute({draftId:draft.id,platforms:['bilibili']},ctx);
+  const [pack]=(await run()).output.packages;
+  assert.equal(pack.tags,'');assert.equal(pack.contentDeclaration,'ai-generated');
+  draft.contentDeclaration='external-source';
+  await assert.rejects(run(),/声明存在冲突/); delete draft.contentDeclaration;
+  draft.account='其他工作区';await assert.rejects(run(),/工作区/); delete draft.account;
+  await assert.rejects(run({expectedSource:{draft,account:wb.account,sha256:'b'.repeat(64)}}),/交付视频/);
+  wb.drafts.push({...draft}); await assert.rejects(run(),/工作区/);wb.drafts.pop();
+  for(const change of [()=>draft.caption+='改动',()=>wb.videos.pop(),()=>wb.account='已切换']) {
+    let reads=0;
+    workspace.read=async()=>{ if(++reads===2) change(); return {value:wb}; };
+    await assert.rejects(run(),/已变化/);
+  }
+});
 
 async function imageFixture(t) {
   const result = await fixture(t);

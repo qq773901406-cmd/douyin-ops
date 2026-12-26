@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { createDailyProduction } from '../public/daily-production.js';
+import { kittenDuetPrompts } from '../workbuddy/connector/lib/video-projects.mjs';
 
 test('AI萌宠页面正确呈现有声流程和授权，历史图卡不改名且打开页面不生成', async t => {
   const globals = { document: globalThis.document, fetch: globalThis.fetch, setInterval: globalThis.setInterval };
@@ -15,6 +16,10 @@ test('AI萌宠页面正确呈现有声流程和授权，历史图卡不改名且
     revision: 'v1', scheduleState: 'paused', busy: false, eligible: 1, readiness: { checks: [], canEnable: false }, sourceMessage: '采集萌宠参考。', metricsMessage: '每天集中回采。' };
   globalThis.fetch = async (path, options) => {
     calls.push({ path, options });
+    if (path.endsWith('/jimeng-status')) return { ok: true, json: async () => ({
+      available: true, readOnly: true, generationObservationFresh: false, sourceCount: 2, pausedAsRecorded: true,
+      shots: [{ shot: 3, status: 'uncertain' }, { shot: 4, status: 'not-dispatched' }], publication: 'no-receipt',
+    }) };
     if (path.endsWith('/production-settings')) { Object.assign(snapshot.config, JSON.parse(options.body)); snapshot.revision = 'v' + calls.length; }
     return { ok: true, json: async () => structuredClone(snapshot) };
   };
@@ -31,11 +36,21 @@ test('AI萌宠页面正确呈现有声流程和授权，历史图卡不改名且
   assert.match(markup, /id="daily-pet-visual-brief" type="text" maxlength="1500" value=""/, 'legacy settings without a brief render an empty optional single-line field');
   assert.equal(calls.length, 1);
   assert.equal(calls[0].options.method, 'GET');
+  assert.match(markup, /核对镜头/);
 
   const brief = '两只现有小猫在室内地板上，保留首帧中的外观和背景，不新增道具。';
   listeners.input({ target: { id: 'daily-pet-visual-brief', value: brief } });
   listeners.input({ target: { id: 'daily-pet-model', value: 'another-local' } });
   assert.equal(calls.length, 1, 'editing a model must not save, generate or publish');
+  const checkStatus = () => listeners.click({ target: { closest: selector => selector === '[data-daily]' ? { dataset: { daily: 'jimeng-status' } } : null } });
+  await Promise.all([checkStatus(), checkStatus()]);
+  assert.equal(calls.length, 2);
+  assert.equal(calls[1].path, '/api/daily-production/jimeng-status');
+  assert.equal(calls[1].options.method, 'GET');
+  assert.equal(calls[1].options.body, undefined);
+  assert.match(ui.render(), /原片已核对 2 \/ 4/);
+  assert.match(ui.render(), /上次记录为暂停跟进/);
+  assert.ok(ui.render().includes(brief), 'read-only inspection preserves unsaved settings');
   const button = { dataset: { daily: 'production-settings' }, disabled: false };
   await listeners.click({ target: { closest: selector => selector === '[data-daily]' ? button : null } });
   const saved = calls.find(call => call.path.endsWith('/production-settings'));
@@ -51,7 +66,122 @@ test('AI萌宠页面正确呈现有声流程和授权，历史图卡不改名且
   listeners.input({ target: { id: 'daily-pet-visual-brief', value: '' } });
   await listeners.click({ target: { closest: selector => selector === '[data-daily]' ? button : null } });
   assert.equal(JSON.parse(calls.at(-1).options.body).petSettings.visualBrief, '', 'the optional brief can be explicitly cleared');
+  assert.equal((ui.render().match(/id="daily-pet-shot-\d"/g) || []).length, 4);
+  assert.equal((ui.render().match(/首帧 1（复用）/g) || []).length, 3);
+  listeners.input({ target: { id: 'daily-pet-frames', value: 'a.png\nb.png\nb.png' } });
+  listeners.input({ target: { id: 'daily-pet-shot-2', value: '向前伸爪"><script>no</script>' } });
+  assert.equal((ui.render().match(/首帧 2（复用）/g) || []).length, 1);
+  assert.doesNotMatch(ui.render(), /<script>no/);
+  assert.match(ui.render(), /向前伸爪/);
+  await listeners.click({ target: { closest: selector => selector === '[data-daily]' ? button : null } });
+  assert.deepEqual(JSON.parse(calls.at(-1).options.body).petSettings.shotBriefs, ['', '', '向前伸爪"><script>no</script>', '']);
+  listeners.input({ target: { id: 'daily-pet-shot-2', value: '' } });
+  await listeners.click({ target: { closest: selector => selector === '[data-daily]' ? button : null } });
+  assert.ok(!Object.hasOwn(JSON.parse(calls.at(-1).options.body).petSettings, 'shotBriefs'));
   assert.equal(calls.some(call => /\/preview|\/toggle/.test(call.path)), false);
+});
+
+test('带入脚本只改草稿四格，可取消覆盖，来源被移除后不会换用默认模板', async t => {
+  const globals = { document: globalThis.document, fetch: globalThis.fetch, setInterval: globalThis.setInterval, confirm: globalThis.confirm };
+  t.after(() => Object.assign(globalThis, globals));
+  const listeners = {}, calls = [], notices = [];
+  globalThis.document = { addEventListener: (key, fn) => { listeners[key] = fn; }, querySelector: () => null, querySelectorAll: () => [] };
+  globalThis.setInterval = () => 1;
+  const petSettings = { firstFrames: ['C:/input-one.png'], visualBrief: '保持花纹', model: 'model', referenceUrls: [] };
+  const snapshot = { config: { productionMode: 'ai-pet', petSettings, enabled: false }, runs: [],
+    scheduleState: 'paused', busy: false, readiness: { checks: [], canEnable: false }, revision: 'v1' };
+  globalThis.fetch = async (path, opts) => {
+    calls.push({ path, opts });
+    return { ok: true, json: async () => structuredClone(snapshot) };
+  };
+  const project = { id: 'origin', title: '已保存的四镜', notes: '不可带入', shots: Array.from({ length: 4 }, (_, i) =>
+    ({ seconds: 5, action: '抬爪 ' + i, camera: '不导出构图', asset: '/private.mp4', reviewNotes: '原始备注' })) };
+  const projects = [project], baseline = structuredClone(project);
+  const ui = createDailyProduction({ notify: msg => notices.push(msg), refreshWorkspace: async () => {}, getVideos: () => projects });
+  await ui.mount();
+  const click = daily => listeners.click({ target: { closest: selector => selector === '[data-daily]' ? { dataset: { daily } } : null } });
+  assert.match(ui.render(), /已保存的四镜/);
+  await click('pet-apply-briefs');
+  assert.match(ui.render(), /镜头下沿/);
+  assert.match(ui.render(), /外侧前爪/);
+  assert.equal(calls.length, 1);
+  listeners.change({ target: { id: 'daily-pet-brief-source', value: 'video:origin', matches: () => false } });
+  globalThis.confirm = () => false;
+  await click('pet-apply-briefs');
+  assert.match(ui.render(), /镜头下沿/);
+  globalThis.confirm = () => true;
+  await click('pet-apply-briefs');
+  assert.match(ui.render(), /抬爪 3/);
+  assert.doesNotMatch(ui.render(), /不可带入|原始备注|private\.mp4|不导出构图/);
+  assert.deepEqual(project, baseline);
+  projects.pop();
+  await click('pet-apply-briefs');
+  assert.match(notices.at(-1), /重新选择/);
+  assert.equal(calls.length, 1);
+  await click('production-settings');
+  assert.equal(calls.length, 2);
+  assert.equal(calls[1].path, '/api/daily-production/production-settings');
+  const saved = JSON.parse(calls[1].opts.body).petSettings;
+  assert.deepEqual(saved.shotBriefs, baseline.shots.map(s => s.action));
+  assert.deepEqual(saved.firstFrames, petSettings.firstFrames);
+  assert.equal(saved.visualBrief, petSettings.visualBrief);
+});
+
+test('固定动作草稿显示实际英文，未填写、重复、取消或切换不会隐式提交，保存照用原首帧', async t => {
+  const globals = { document: globalThis.document, fetch: globalThis.fetch, setInterval: globalThis.setInterval, confirm: globalThis.confirm };
+  t.after(() => Object.assign(globalThis, globals));
+  const listeners = {}, calls = [], notices = [];
+  globalThis.document = { addEventListener: (name, handler) => { listeners[name] = handler; }, querySelector: () => null, querySelectorAll: () => [] };
+  globalThis.setInterval = () => 1;
+  const firstFrames = ['C:/input-one.png', 'C:/input-two.png'];
+  const snapshot = { config: { productionMode: 'ai-pet', petSettings: { firstFrames, visualBrief: '左橘右黑白', model: 'local', referenceUrls: [] }, enabled: false },
+    runs: [], scheduleState: 'paused', busy: false, readiness: { checks: [], canEnable: false }, revision: 'v1' };
+  globalThis.fetch = async (path, opts) => {
+    calls.push({ path, opts });
+    if (opts.method === 'POST') {
+      assert.equal(path, '/api/daily-production/production-settings');
+      snapshot.config.petSettings = JSON.parse(opts.body).petSettings;
+    }
+    return { ok: true, json: async () => structuredClone(snapshot) };
+  };
+  const ui = createDailyProduction({ notify: msg => notices.push(msg), refreshWorkspace: async () => {} });
+  await ui.mount();
+  const click = daily => listeners.click({ target: { closest: selector => selector === '[data-daily]' ? { dataset: { daily } } : null } });
+  const type = (i, value) => listeners.input({ target: { id: 'daily-pet-prompt-' + i, value } });
+  await click('pet-fixed-custom');
+  await click('production-settings');
+  assert.match(notices.at(-1), /镜头 1/);
+  await click('pet-unlock');
+  await click('pet-fixed-duet');
+  const prompts = kittenDuetPrompts();
+  assert.match(ui.render(), /双猫脚本已固定/);
+  assert.equal((ui.render().match(/实际使用的英文/g) || []).length, 4);
+  assert.ok(prompts.every(prompt => ui.render().includes(prompt)));
+  type(2, '</textarea><script>unsafe</script>');
+  assert.doesNotMatch(ui.render(), /<script>unsafe/);
+  assert.match(ui.render(), /自定义固定动作/);
+  await click('production-settings');
+  assert.match(notices.at(-1), /镜头 3/);
+  type(2, prompts[1]);
+  await click('production-settings');
+  assert.match(notices.at(-1), /与镜头 2 重复/);
+  type(2, prompts[2]);
+  globalThis.confirm = () => false;
+  await click('pet-unlock');
+  assert.match(ui.render(), /双猫脚本已固定/);
+  assert.equal(calls.length, 1);
+  await click('production-settings');
+  assert.equal(calls.length, 2);
+  assert.deepEqual(snapshot.config.petSettings.firstFrames, firstFrames);
+  assert.deepEqual(snapshot.config.petSettings.shotPrompts, prompts);
+  assert.match(ui.render(), /双猫脚本已固定/);
+  globalThis.confirm = () => true;
+  await click('pet-unlock');
+  assert.doesNotMatch(ui.render(), /实际使用的英文/);
+  await click('production-settings');
+  assert.equal(calls.length, 3);
+  assert.ok(!Object.hasOwn(snapshot.config.petSettings, 'shotPrompts'));
+  assert.match(snapshot.config.petSettings.shotBriefs[2], /外侧前爪/);
 });
 
 test('预览生成处置须单独确认，关闭或未勾选不提交，保存只追加处置而不制作发布', async t => {

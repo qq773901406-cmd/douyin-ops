@@ -5,6 +5,7 @@ import { mkdir, writeFile } from 'node:fs/promises';
 import { join, resolve } from 'node:path';
 import { collectNews, validateNewsSettings } from './news-source.mjs';
 import { DouyinPublisher } from './douyin-publisher.mjs';
+import { captureTarget } from '../workbuddy/connector/lib/capture-target.mjs';
 import { parseDouyinMetrics, readDouyinManageDOM } from './douyin-inspector.mjs';
 import { validateProduct, reportNames } from '../workbuddy/connector/lib/shop-products.mjs';
 import { shanghaiDay } from '../shared/automation-model.mjs';
@@ -42,12 +43,10 @@ export function validateContentUrl(value, purpose = 'research') {
   if (purpose === 'comments' && (!['www.douyin.com', 'douyin.com'].includes(url.hostname) || !/^\/video\/\d{1,32}\/?$/.test(url.pathname))) {
     throw issue('评论采集需要一个明确的抖音作品链接。', 'INVALID_WORK_URL');
   }
-  if (purpose === 'comments' && url.searchParams.has('modal_id') && url.searchParams.get('modal_id') !== url.pathname.split('/')[2]) {
-    throw issue('页面播放器与指定作品编号不同。', 'WORK_MISMATCH');
-  }
+  if (purpose === 'comments') captureTarget(url.href, 'currentVideo');
   if (purpose === 'productResearch') {
     const detail = hostIn(url.hostname, ['1688.com']) && /^\/offer\/\d+\.html\/?$/.test(url.pathname)
-      || hostIn(url.hostname, ['taobao.com', 'tmall.com']) && /^\/item\.htm\/?$/.test(url.pathname) && /^\d+$/.test(url.searchParams.get('id') || '')
+      || hostIn(url.hostname, ['taobao.com', 'tmall.com']) && /^\/item\.htm\/?$/.test(url.pathname) && url.searchParams.getAll('id').length === 1 && /^\d+$/.test(url.searchParams.get('id') || '')
       || hostIn(url.hostname, ['jd.com']) && /^\/\d+\.html\/?$/.test(url.pathname);
     if (!detail) throw issue('请提供具体商品详情链接，不能用商城首页或搜索页代替商品。', 'INVALID_PRODUCT_URL');
   }
@@ -210,7 +209,7 @@ export function commentReply(text, type = classifyComment(text)) {
 }
 
 export class ContentAutomation {
-  constructor(runtimeDir, { workspace, publisher = new DouyinPublisher(), tracking, collectNews: collect = collectNews,
+  constructor(runtimeDir, { workspace, publisher = new DouyinPublisher({ runtimeDir }), tracking, collectNews: collect = collectNews,
     now = () => Date.now(), readPage, lookup = dnsLookup, downloadImage = downloadPublicImage, pause = delay } = {}) {
     if (!workspace?.read || !workspace?.update) throw new Error('内容自动化需要工作区存储。');
     this.root = resolve(runtimeDir, 'content-automation'); this.workspace = workspace; this.publisher = publisher;
@@ -243,12 +242,7 @@ export class ContentAutomation {
     for (const field of ['researchIds', 'productIds']) if (out[field] !== undefined && (!Array.isArray(out[field]) || out[field].length > 20 || out[field].some(value => typeof value !== 'string'))) throw issue(`${field} 必须是记录编号列表。`, 'INVALID_INPUT');
     if (['comments', 'capture'].includes(kind) && out.urls?.length !== 1) throw issue('此任务需要一个明确页面链接。', 'SOURCE_REQUIRED');
     if (kind === 'capture' && !['currentVideo', 'creatorMetrics', 'account'].includes(out.extractor || 'currentVideo')) throw issue('不支持此回采类型。', 'INVALID_INPUT');
-    if (kind === 'capture') {
-      const url = new URL(out.urls[0]);
-      if (!hostIn(url.hostname, ['douyin.com'])) throw issue('回采仅支持抖音页面。', 'INVALID_URL');
-      if ((out.extractor || 'currentVideo') === 'currentVideo') validateContentUrl(url.href, 'comments');
-      if (out.extractor === 'creatorMetrics' && url.hostname !== 'creator.douyin.com') throw issue('后台数据回采需要创作者中心地址。', 'INVALID_URL');
-    }
+    if (kind === 'capture') captureTarget(out.urls[0], out.extractor || 'currentVideo');
     if (kind === 'productDiscover') {
       productSearchUrl(out.keywords);
       if (out.urls?.length || out.feedUrl || out.productIds?.length || out.researchIds?.length) throw issue('商品发现只使用明确关键词，不接受替代来源地址或记录集合。', 'INVALID_INPUT');
@@ -270,50 +264,81 @@ export class ContentAutomation {
   }
   stamp() { return new Date(this.now()).toISOString(); }
   async page(url, kind, input, context = {}) {
+    return this.withPageBatch(url, kind, input, context, page => page);
+  }
+  async checkedUrl(url, kind, context) {
     checkSignal(context.signal);
     url = validateContentUrl(url, kind);
     await assertPublicContentHost(url, this.lookup);
     checkSignal(context.signal);
-    let result;
-    if (this.pageReader) result = await this.pageReader(url, { kind, browserId: input.browserId, accountId: input.accountId, signal: context.signal });
-    else {
-      const browsers = await this.publisher.browsers();
-      const available = browsers.filter(browser => !input.browserId || browser.id === input.browserId);
-      if (available.length !== 1) throw issue(available.length ? '连接了多个浏览器，请选择本次任务的浏览器。' : '所选浏览器未连接，请检查 BrowserSkill 扩展。', 'BROWSER_REQUIRED');
+    return url;
+  }
+  // The session and navigation history live only for the browser portion of
+  // this job. No shared page state, even when two callers run concurrently.
+  async withPageBatch(firstUrl, kind, input, context, collect) {
+    const first = await this.checkedUrl(firstUrl, kind, context);
+    const visit = async session => {
+      let previousUrl;
+      const observe = async (url, purpose) => {
+        checkSignal(context.signal);
+        const result = this.pageReader
+          ? await this.pageReader(url, { kind: purpose, browserId: input.browserId, accountId: input.accountId, signal: context.signal })
+          : await this.observePage(session, url, purpose, previousUrl, input, context);
+        const page = await this.verifyPage(result, url, purpose, context);
+        if (previousUrl && page.url !== url && page.url === validateContentUrl(previousUrl))
+          throw issue('页面仍停留在上一个来源，已停止读取。', 'SOURCE_UNCHANGED');
+        previousUrl = result.url; // Preserve the exact observed location, including fragments.
+        return page;
+      };
+      const next = async (url, purpose = kind) => observe(await this.checkedUrl(url, purpose, context), purpose);
+      return collect(await observe(first, kind), next);
+    };
+    if (this.pageReader) return visit();
+    const browsers = await this.publisher.browsers();
+    const available = browsers.filter(browser => !input.browserId || browser.id === input.browserId);
+    if (available.length !== 1) throw issue(available.length ? '连接了多个浏览器，请选择本次任务的浏览器。' : '所选浏览器未连接，请检查 BrowserSkill 扩展。', 'BROWSER_REQUIRED');
+    checkSignal(context.signal);
+    return this.publisher.session(available[0].id, async session => {
       checkSignal(context.signal);
-      result = await this.publisher.session(available[0].id, async session => {
-        if (input.accountId) {
-          const account = await this.publisher.accountInSession(session);
-          if (account.accountId !== input.accountId) throw issue('当前账号与任务绑定账号不同。', 'ACCOUNT_MISMATCH');
-        }
-        checkSignal(context.signal);
-        await this.publisher.command(['navigate', url, '--session', session, '--timeout', '25s'], 30000);
-        checkSignal(context.signal);
-        const deadline = Date.now() + 12000;
-        let value;
-        for (let attempt = 0; attempt < 6; attempt++) {
-          checkSignal(context.signal);
-          const remaining = Math.max(1, deadline - Date.now());
-          value = (await this.publisher.command(['evaluate', `(${readContentDOM.toString()})(${JSON.stringify(kind)})`, '--session', session, '--timeout', `${Math.min(10000, remaining)}ms`], Math.min(15000, remaining + 1000))).value;
-          if (!value?.loading || value.needsHuman || Date.now() >= deadline) break;
-          await this.pause(Math.min(1000, deadline - Date.now()), undefined, { signal: context.signal });
-        }
-        if (kind === 'capture' && input.extractor === 'creatorMetrics' && !value?.needsHuman) {
-          checkSignal(context.signal);
-          value.manage = (await this.publisher.command(['evaluate', `(${readDouyinManageDOM.toString()})()`, '--session', session, '--timeout', '10s'], 15000)).value;
-        }
-        return value;
-      });
+      if (input.accountId) {
+        const account = await this.publisher.accountInSession(session);
+        if (account.accountId !== input.accountId) throw issue('当前账号与任务绑定账号不同。', 'ACCOUNT_MISMATCH');
+      }
+      return visit(session);
+    }, context.windowReservation);
+  }
+  async observePage(session, url, kind, previousUrl, input, context) {
+    await this.publisher.command(['navigate', url, '--session', session, '--timeout', '25s'], 30000,
+      previousUrl ? { previousContentUrl: previousUrl } : undefined);
+    const inspect = (this.publisher.inspectDOM || this.publisher.command).bind(this.publisher);
+    const deadline = Date.now() + 12000;
+    let value;
+    for (let attempt = 0; attempt < 6; attempt++) {
+      checkSignal(context.signal);
+      const remaining = Math.max(1, deadline - Date.now());
+      value = (await inspect(['evaluate', `(${readContentDOM.toString()})(${JSON.stringify(kind)})`, '--session', session, '--timeout', `${Math.min(10000, remaining)}ms`], Math.min(15000, remaining + 1000))).value;
+      if (!value?.loading || value.needsHuman || Date.now() >= deadline || attempt === 5) break;
+      await this.pause(Math.min(1000, deadline - Date.now()), undefined, { signal: context.signal });
     }
+    if (kind === 'capture' && input.extractor === 'creatorMetrics' && value && !value.needsHuman && !value.loading) {
+      checkSignal(context.signal);
+      value.manage = (await inspect(['evaluate', `(${readDouyinManageDOM.toString()})()`, '--session', session, '--timeout', '10s'], 15000)).value;
+    }
+    return value;
+  }
+  async verifyPage(result, url, kind, context) {
     checkSignal(context.signal);
     if (!object(result) || typeof result.url !== 'string') throw issue('页面未提供可核实的读取结果。', 'SOURCE_UNAVAILABLE');
     if (result.needsHuman) throw issue('来源需要登录、验证码或额外验证，请在浏览器中处理后再执行。', 'LOGIN_REQUIRED');
     if (result.loading) throw issue('页面在限定等待时间内仍显示加载中；未把未加载数据当作零。', 'PAGE_NOT_READY');
-    const finalUrl = validateContentUrl(result.url, kind);
-    await assertPublicContentHost(finalUrl, this.lookup);
-    if (new URL(finalUrl).hostname !== new URL(url).hostname) throw issue('来源跳转到其他站点，请核对最终链接后重新创建任务。', 'SOURCE_REDIRECTED');
-    if (kind === 'productDiscover' && new URL(finalUrl).searchParams.get('keywords') !== new URL(url).searchParams.get('keywords')) throw issue('搜索页面关键词与任务不一致，已停止读取。', 'SEARCH_MISMATCH');
-    if (kind === 'comments' && new URL(finalUrl).pathname.replace(/\/$/, '') !== new URL(url).pathname.replace(/\/$/, '')) throw issue('评论页面已离开指定作品。', 'WORK_MISMATCH');
+    const finalUrl = await this.checkedUrl(result.url, kind, context);
+    const actual = new URL(finalUrl), expected = new URL(url);
+    if (actual.hostname !== expected.hostname) throw issue('来源跳转到其他站点，请核对最终链接后重新创建任务。', 'SOURCE_REDIRECTED');
+    const samePath = actual.pathname.replace(/\/$/, '') === expected.pathname.replace(/\/$/, '');
+    if (kind === 'productResearch' && (!samePath || (hostIn(actual.hostname, ['taobao.com', 'tmall.com']) && actual.searchParams.get('id') !== expected.searchParams.get('id'))))
+      throw issue('商品页面与指定商品编号不同，已停止读取。', 'PRODUCT_MISMATCH');
+    if (kind === 'productDiscover' && actual.searchParams.get('keywords') !== expected.searchParams.get('keywords')) throw issue('搜索页面关键词与任务不一致，已停止读取。', 'SEARCH_MISMATCH');
+    if (kind === 'comments' && !samePath) throw issue('评论页面已离开指定作品。', 'WORK_MISMATCH');
     return { ...result, url: finalUrl, observedAt: this.stamp() };
   }
   evidence(source) {
@@ -350,11 +375,17 @@ export class ContentAutomation {
     // Explicit pages take precedence over the form's default RSS feed. Keep the
     // full observed page when RSS later contains the same URL, and use RSS only
     // to fill the remaining source budget.
-    for (const url of (input.urls || []).slice(0, input.limit)) {
-      await context.reportProgress?.({ message: `正在读取来源 ${sources.length + 1}。` });
-      const page = await this.page(url, 'research', input, context);
-      if (!page.title || !(page.paragraphs?.length || page.text?.trim())) throw issue('来源页面没有足够的可见文字，未生成研究结论。', 'SOURCE_UNAVAILABLE');
-      add({ ...page, sourceName: new URL(page.url).hostname });
+    const urls = (input.urls || []).slice(0, input.limit);
+    if (urls.length) {
+      await context.reportProgress?.({ message: '正在读取来源 1。' });
+      await this.withPageBatch(urls[0], 'research', input, context, async (first, next) => {
+        for (const [index, url] of urls.entries()) {
+          if (index) await context.reportProgress?.({ message: `正在读取来源 ${index + 1}。` });
+          const page = index ? await next(url) : first;
+          if (!page.title || !(page.paragraphs?.length || page.text?.trim())) throw issue('来源页面没有足够的可见文字，未生成研究结论。', 'SOURCE_UNAVAILABLE');
+          add({ ...page, sourceName: new URL(page.url).hostname });
+        }
+      });
     }
     if (input.feedUrl && sources.length < input.limit) {
       checkSignal(context.signal);
@@ -478,19 +509,44 @@ export class ContentAutomation {
   }
   async capture(input, context) {
     const page = await this.page(input.urls[0], 'capture', input, context), extractor = input.extractor || 'currentVideo';
-    const metrics = parseDouyinMetrics(page.publicMetrics || {});
+    const expected = captureTarget(input.urls[0], extractor);
+    const actual = captureTarget(page.url, extractor);
+    const samePath = actual.pathname.replace(/\/$/, '') === expected.pathname.replace(/\/$/, '');
+    const account = (ids, required) => {
+      if (!Array.isArray(ids) || ids.length !== 1 || typeof ids[0] !== 'string' || !/^[A-Za-z0-9_.-]+$/.test(ids[0]))
+        throw issue('页面未显示唯一可核实的抖音号，请确认账号后重试。', 'ACCOUNT_REQUIRED');
+      if (required && ids[0] !== required) throw issue('页面账号与本次回采绑定不一致。', 'ACCOUNT_MISMATCH');
+      return ids[0];
+    };
     let details;
     if (extractor === 'creatorMetrics') {
-      if (!page.manage || page.manage.needsHuman || !page.manage.cards?.length) throw issue('当前后台页面没有可核实的作品数据卡片；请提供内容管理页并保持登录。', 'METRICS_REQUIRED');
-      if (input.accountId && (page.manage.accountIds?.length !== 1 || page.manage.accountIds[0] !== input.accountId)) throw issue('后台页面账号与任务不一致。', 'ACCOUNT_MISMATCH');
-      details = page.manage.cards.slice(0, 30).map(card => ({ title: clean(card.title, 300), time: clean(card.time, 80), status: clean(card.status, 80), metrics: parseDouyinMetrics(card.metrics) }));
+      const manage = page.manage;
+      if (manage?.needsHuman) throw issue('作品管理页需要登录或验证，请在浏览器中处理。', 'LOGIN_REQUIRED');
+      if (!Array.isArray(manage?.cards) || !manage.cards.length || manage.loading)
+        throw issue('当前后台页面没有可核实的作品数据卡片，请检查内容管理页。', 'METRICS_REQUIRED');
+      const id = account(manage.accountIds, input.accountId);
+      if (page.accountIds?.length) account(page.accountIds, id);
+      // Two independent DOM reads. A user switching pages or filters between
+      // them must never attribute the second page's data to the first URL.
+      const second = captureTarget(manage.url, extractor);
+      if (!samePath || second.href.split('#')[0] !== page.url)
+        throw issue('两次读取的作品管理页不一致，请核对原页面。', 'SOURCE_CHANGED');
+      details = manage.cards.slice(0, 30).filter(card => object(card) && clean(card.title, 300))
+        .map(card => ({ title: clean(card.title, 300), time: clean(card.time, 80), status: clean(card.status, 80), metrics: parseDouyinMetrics(card.metrics) }));
+      if (!details.some(card => Object.keys(card.metrics).length))
+        throw issue('作品卡片没有可核实的精确指标，未写入空数据。', 'METRICS_REQUIRED');
     } else if (extractor === 'account') {
-      if (!page.accountIds?.length) throw issue('页面未显示可核实的抖音号，请打开账号主页后重试。', 'ACCOUNT_REQUIRED');
-      details = { accountIds: page.accountIds, title: clean(page.title, 200), text: clean(page.text, 4000) };
+      // A public profile can be a research target other than the signed-in
+      // account. Only "self" and the creator home imply the bound account.
+      const own = expected.hostname === 'creator.douyin.com' || /^\/user\/self\/?$/.test(expected.pathname);
+      const id = account(page.accountIds, own && input.accountId);
+      if (!samePath && !(own && input.accountId && id === input.accountId))
+        throw issue('账号主页已切换，未记录其他账号的数据。', 'ACCOUNT_MISMATCH');
+      details = { accountIds: [id], title: clean(page.title, 200), text: clean(page.text, 4000) };
     } else {
-      validateContentUrl(page.url, 'comments');
-      if (new URL(page.url).pathname.replace(/\/$/, '') !== new URL(input.urls[0]).pathname.replace(/\/$/, '')) throw issue('页面已离开指定作品。', 'WORK_MISMATCH');
-      if (!Object.keys(metrics).length) throw issue('页面未显示可核实的数值指标；“万”等缩写不会当作精确数值。', 'METRICS_REQUIRED');
+      if (!samePath) throw issue('页面已离开指定作品。', 'WORK_MISMATCH');
+      const metrics = parseDouyinMetrics(page.publicMetrics);
+      if (!Object.keys(metrics).length) throw issue('页面未显示可核实的数值指标，“万”等缩写不会当作精确数值。', 'METRICS_REQUIRED');
       details = { title: clean(page.title, 200), metrics };
     }
     const row = { id: `capture-${hash([page.url, extractor, shanghaiDay(this.now()), details])}`, date: shanghaiDay(this.now()), type: '回采', category: '复盘',
@@ -499,15 +555,7 @@ export class ContentAutomation {
     const ids = await this.persist('records', [row], context);
     return { summary: '已保存真实页面回采记录；未改变发布回执或自动绑定归属。', ids, evidence: [this.evidence(page)], details };
   }
-  async productDiscover(input, context) {
-    const searchUrl = productSearchUrl(input.keywords), attemptedAt = this.stamp();
-    let page;
-    try { page = await this.page(searchUrl, 'productDiscover', input, context); }
-    catch (error) {
-      checkSignal(context.signal);
-      return { requiresAction: true, summary: error.message, code: error.code || 'SOURCE_UNAVAILABLE', ids: [],
-        evidence: [{ url: searchUrl, attemptedAt, scope: '尝试读取公开搜索页；未取得已验证搜索结果' }], selectedLinks: [] };
-    }
+  discoveryRecord(page, searchUrl, input) {
     const candidates = [], seen = new Set();
     for (const offer of (Array.isArray(page.offers) ? page.offers : []).slice(0, 50)) {
       try {
@@ -525,18 +573,35 @@ export class ContentAutomation {
     const record = { id: `product-discovery-${hash([searchUrl, candidates])}`, date: shanghaiDay(this.now()), type: '观察', category: '选品', title: `公开商品发现：${input.keywords}`,
       summary: candidates.length ? `${discovery.selectionPolicy}\n${candidates.map((row, index) => `${index + 1}. ${row.title}\n${row.url}\n页面价格片段：${row.priceTexts.join('；') || '未知'}`).join('\n')}` : '当前页面没有可识别的首屏商品详情链接，未虚构候选。',
       evidence: discovery, automationSource: 'content-automation' };
-    await this.persist('records', [record], context);
-    if (!candidates.length) return { requiresAction: true, summary: record.summary, code: 'PRODUCT_CANDIDATES_REQUIRED', ids: [], discoveryRecordId: record.id, evidence: [discovery], selectedLinks };
-    await context.reportProgress?.({ message: `已读取 ${candidates.length} 个可见商品候选，正在核实详情与生成日报。` });
-    let result;
+    return record;
+  }
+  async productDiscover(input, context) {
+    const searchUrl = productSearchUrl(input.keywords), attemptedAt = this.stamp();
+    let record, result, observed = false;
     try {
-      result = await this.productResearch({ urls: selectedLinks, limit: candidates.length, browserId: input.browserId,
-        accountId: input.accountId, audience: input.audience, downloadImages: input.downloadImages === true }, context);
+      const pages = await this.withPageBatch(searchUrl, 'productDiscover', input, context, async (page, next) => {
+        observed = true;
+        const candidateRecord = this.discoveryRecord(page, searchUrl, input);
+        await this.persist('records', [candidateRecord], context);
+        record = candidateRecord;
+        const links = record.evidence.selectedLinks;
+        if (!links.length) return [];
+        await context.reportProgress?.({ message: `已读取 ${links.length} 个可见商品候选，正在核实详情与生成日报。` });
+        return this.readProductPages(links, url => next(url, 'productResearch'));
+      });
+      checkSignal(context.signal);
+      if (!pages.length) return { requiresAction: true, summary: record.summary, code: 'PRODUCT_CANDIDATES_REQUIRED', ids: [], discoveryRecordId: record.id, evidence: [record.evidence], selectedLinks: [] };
+      const { value } = await this.workspace.read();
+      result = await this.saveProducts(pages, input, value, context);
     } catch (error) {
       checkSignal(context.signal);
+      if (!observed) return { requiresAction: true, summary: error.message, code: error.code || 'SOURCE_UNAVAILABLE', ids: [],
+        evidence: [{ url: searchUrl, attemptedAt, scope: '尝试读取公开搜索页；未取得已验证搜索结果' }], selectedLinks: [] };
+      if (!record) throw error;
       return { requiresAction: true, summary: `搜索候选已保存；详情研究尚未完成：${error.message}`, code: error.code || 'SOURCE_UNAVAILABLE',
-        ids: [], discoveryRecordId: record.id, evidence: [discovery], selectedLinks };
+        ids: [], discoveryRecordId: record.id, evidence: [record.evidence], selectedLinks: record.evidence.selectedLinks };
     }
+    const discovery = record.evidence, { selectedLinks } = discovery;
     checkSignal(context.signal);
     await this.workspace.update(state => {
       checkSignal(context.signal);
@@ -549,12 +614,22 @@ export class ContentAutomation {
     const { value } = await this.workspace.read();
     const urls = input.urls?.length ? input.urls : value.products.filter(row => input.productIds?.includes(row.id)).map(row => row.supplierUrl).filter(Boolean);
     if (!urls?.length) throw issue('请提供明确商品链接，或选择含货源链接的商品；不能凭空生成供应商与价格。');
+    const links = [...new Set(urls)].slice(0, input.limit);
+    const pages = await this.withPageBatch(links[0], 'productResearch', input, context, (first, next) =>
+      this.readProductPages(links, url => url === links[0] ? first : next(url)));
+    return this.saveProducts(pages, input, value, context);
+  }
+  async readProductPages(links, read) {
     const pages = [];
-    for (const url of [...new Set(urls)].slice(0, input.limit)) {
-      const page = await this.page(url, 'productResearch', input, context);
+    for (const url of links) {
+      const page = await read(url);
       if (!clean(page.title)) throw issue('商品页面没有可核实的标题。', 'SOURCE_UNAVAILABLE');
       pages.push(page);
     }
+    return pages;
+  }
+  async saveProducts(pages, input, value, context) {
+    checkSignal(context.signal);
     const at = this.stamp(), day = shanghaiDay(this.now()), rows = [], artifacts = [], warnings = [];
     for (const page of pages) {
       const id = `product-${hash(page.url)}`, price = parseObservedPrice(page.priceTexts);

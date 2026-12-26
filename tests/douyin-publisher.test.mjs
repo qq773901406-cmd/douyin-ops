@@ -10,7 +10,10 @@ function publisherWith(commands, fail = '') {
     if (args.includes(fail) && fail) throw new Error('simulated failure');
     if (args[1] === 'start') return { session_id: 'owned', browser_instance_id: 'selected' };
     if (args.includes('--claim')) return { state: 'active', session: { session_id: 'owned' } };
-    return { state: 'prepared' };
+    if (args[1] === 'stop') return { stopped: [args[2]] };
+    if (args.includes('--cancel')) return { state: 'cancelled' };
+    if (args.includes('--prepare')) return { state: 'prepared' };
+    assert.fail('unexpected command');
   };
   return publisher;
 }
@@ -41,6 +44,96 @@ test('failed start cancels its recoverable request', async () => {
   assert.equal(calls.at(-1)[1], 'request');
   assert.ok(calls.at(-1).includes('--cancel'));
   assert.equal(calls.at(-1)[2], calls[1][calls[1].indexOf('--request-id') + 1]);
+});
+
+test('an interrupted session stop preserves the result and blocks new starts until the old session disappears', async () => {
+  const calls = [], publisher = publisherWith(calls);
+  const dispatch = publisher.command;
+  let listed = [{ session_id: 'owned', browser_instance_id: 'selected' }];
+  publisher.command = async args => {
+    if (args[1] === 'list') { calls.push(args); return listed; }
+    if (args[1] === 'stop') { calls.push(args); throw new Error('lost reply'); }
+    return dispatch(args);
+  };
+  const result = { message: 'simulated receipt' };
+  assert.equal(await publisher.session('selected', async () => result), result);
+  assert.equal(publisher.windows.status().cleanupPending, true);
+  for (const entries of [listed, {}, [null], [{ session_id: 'owned', browser_instance_id: 'other' }]]) {
+    listed = entries;
+    await assert.rejects(publisher.session('selected', async () => assert.fail()), { code: 'BROWSER_CLEANUP_PENDING' });
+  }
+  assert.equal(calls.filter(args => args[1] === 'start').length, 1);
+  assert.equal(calls.filter(args => args[1] === 'stop').length, 1);
+  listed = [];
+  await publisher.session('selected', async () => 'next');
+  assert.equal(calls.filter(args => args[1] === 'start').length, 2);
+});
+
+test('unknown request cancellation is reconciled only by inspecting the same request', async () => {
+  const calls = [], publisher = publisherWith(calls);
+  const dispatch = publisher.command;
+  let ready = false;
+  publisher.command = async args => {
+    if (args[1] === 'start' && !ready) { calls.push(args); throw new Error('lost start'); }
+    if (args.includes('--cancel')) { calls.push(args); throw new Error('lost cancellation'); }
+    if (args[1] === 'request' && args.length === 3) {
+      calls.push(args);
+      return ready ? { state: 'expired' } : { state: 'active', session: { session_id: 'foreign' } };
+    }
+    return dispatch(args);
+  };
+  await assert.rejects(publisher.session('selected', async () => assert.fail()), /lost start/);
+  await assert.rejects(publisher.session('selected', async () => assert.fail()), { code: 'BROWSER_CLEANUP_PENDING' });
+  const token = calls.find(args => args.includes('--cancel'))[2];
+  assert.deepEqual(calls.at(-1), ['session', 'request', token]);
+  assert.equal(calls.filter(args => args.includes('--cancel')).length, 1);
+  assert.ok(!calls.some(args => args[1] === 'stop'));
+  ready = true;
+  await publisher.session('selected', async () => 'next');
+  assert.deepEqual(publisher.windows.status(), { busy: false, cleanupPending: false });
+});
+
+test('失去启动回执且原请求已被清理时，过期后可只读核对完整状态', async () => {
+  const { withBskSession } = await import('../lib/bsk-session.mjs');
+  const { BskWindowGuard } = await import('../lib/bsk-window-guard.mjs');
+  const windows = new BskWindowGuard(), calls = [];
+  let now = 100, current = { pid: 123, browsers: [{ instance_id: 'a' }], sessions: [] }, lookup;
+  const command = async args => {
+    calls.push(args);
+    if (args[0] === 'status') return current;
+    if (args.includes('--prepare')) return {};
+    if (args[1] === 'start') throw new Error('lost start');
+    if (lookup) return lookup;
+    throw new Error('expired or offline');
+  };
+  await assert.rejects(withBskSession({ windows, browserId: 'a', now: () => now, command }, () => assert.fail()), /lost start/);
+  const expiresAt = Number(calls.find(args => args.includes('--cancel'))[2].split(':')[0]);
+  for (now of [expiresAt - 1, expiresAt]) {
+    if (now === expiresAt) lookup = { state: 'active', session: { session_id: 'other' } };
+    await assert.rejects(windows.verifyClosed(), { code: 'BROWSER_CLEANUP_PENDING' });
+  }
+  assert.ok(!calls.some(args => args[0] === 'status'));
+  lookup = undefined;
+  current.complete = false;
+  await assert.rejects(windows.verifyClosed(), { code: 'BROWSER_CLEANUP_PENDING' });
+  current.complete = true;
+  await windows.verifyClosed();
+  assert.equal(calls.filter(args => args[0] === 'status').length, 2);
+  assert.equal(calls.filter(args => args[1] === 'start').length, 1);
+  assert.equal(calls.filter(args => args.includes('--cancel')).length, 1);
+});
+
+test('parallel attempts cannot claim a second window during preparation or cleanup', async () => {
+  const calls = [], publisher = publisherWith(calls);
+  const dispatch = publisher.command;
+  const blocked = async () => assert.rejects(publisher.session('selected', async () => assert.fail()), { code: 'BROWSER_WINDOW_BUSY' });
+  publisher.command = async args => {
+    if (args.includes('--prepare') || args[1] === 'stop') await blocked();
+    return dispatch(args);
+  };
+  await publisher.session('selected', async () => { await blocked(); });
+  assert.equal(calls.filter(args => args[1] === 'start').length, 1);
+  assert.equal(calls.filter(args => args[1] === 'stop').length, 1);
 });
 
 test('导航超时同时传给 BrowserSkill CLI，外层超时留出收尾时间', async () => {

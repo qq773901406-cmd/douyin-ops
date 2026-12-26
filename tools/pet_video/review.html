@@ -1,0 +1,447 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; img-src data:; media-src data:; style-src 'unsafe-inline'; script-src 'unsafe-inline'; base-uri 'none'; form-action 'none'">
+  <title>四镜审片 · 豆蜂</title>
+  <style>
+    :root {color-scheme:dark; --bg:#101314; --panel:#1b2021; --line:#333b3c; --ink:#f1f4ef;
+      --quiet:#adbbb9; --lime:#d6f58e; --orange:#ffcb93; --radius:18px; font:15px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+    * {box-sizing:border-box}
+    body,h1,h2,h3,p,figure {margin:0}
+    body {background:var(--bg);color:var(--ink)}
+    main {max-width:1200px;margin:auto;padding:26px clamp(15px,4vw,52px) 60px}
+    header,.bar,.nav,.tools,.badge,.timing,.row {display:flex;align-items:center;gap:12px;flex-wrap:wrap}
+    .bar,header {justify-content:space-between}
+    header {padding-bottom:20px;border-bottom:1px solid var(--line);margin-bottom:25px}
+    .brand {display:flex;gap:10px;align-items:center;font-size:16px;font-weight:650}
+    .brand svg {background:var(--lime);border-radius:10px;padding:5px;width:32px;height:32px}
+    h1 {font-size:clamp(24px,3.5vw,36px);line-height:1.25;letter-spacing:-.025em}
+    h2 {font-size:19px;line-height:1.4}
+    h3 {font-size:15px}
+    .eyebrow,small,.caption,time,.muted {font-size:13px;color:var(--quiet)}
+    .eyebrow {font-weight:600;letter-spacing:.09em;color:var(--lime)}
+    .mono, time {font-family:ui-monospace,Consolas,monospace;font-variant-numeric:tabular-nums}
+    .count {font:600 25px ui-monospace,Consolas,monospace;color:var(--lime)}
+    .lead {margin-top:8px;color:var(--quiet)}
+    .nav {display:grid;grid-template-columns:repeat(4,minmax(0,1fr));margin:22px 0 16px;gap:9px}
+    button,textarea {color:inherit;font:inherit;border-radius:10px;border:1px solid var(--line);background:#272d2e}
+    button {padding:8px 13px;cursor:pointer;font-size:14px}
+    button:hover {border-color:var(--quiet)}
+    button:focus-visible,summary:focus-visible,textarea:focus-visible {outline:3px solid var(--lime);outline-offset:3px}
+    button:disabled {color:var(--quiet);opacity:.6;cursor:default}
+    .slot {display:flex;gap:12px;align-items:center;text-align:left;padding:9px;background:var(--panel);min-width:0}
+    .slot img {height:65px;max-width:42px;object-fit:contain;border-radius:5px}
+    .slot span {display:block;overflow-wrap:anywhere}
+    .slot strong {display:block;font-size:15px;margin-bottom:2px}
+    button[aria-pressed=true] {color:var(--lime);border-color:var(--lime);background:#253027}
+    .panel {background:var(--panel);border:1px solid var(--line);border-radius:var(--radius);padding:clamp(16px,2.2vw,26px);min-width:0}
+    .layout {display:grid;grid-template-columns:minmax(230px,.82fr) minmax(0,1.85fr);gap:16px}
+    .preview {display:flex;flex-direction:column;gap:13px;align-items:center;justify-content:center;background:#080a0a;padding:14px}
+    .preview video,.preview img {display:block;width:100%;max-height:515px;object-fit:contain}
+    .preview .tools {justify-content:center;gap:6px}
+    .tools button {font-size:13px;padding:6px 11px}
+    #detail {display:grid;align-content:start;gap:16px}
+    .badge {width:max-content;max-width:100%;font-size:12px;padding:4px 9px;gap:6px;border-radius:999px;color:var(--lime);background:#283527}
+    .warn {color:var(--orange);background:#382e25}
+    .rule {height:1px;background:var(--line)}
+    .strip {display:grid;grid-template-columns:repeat(6,minmax(0,1fr));gap:7px}
+    .strip button {padding:0;background:none;border:none;border-radius:5px}
+    .strip img {border-radius:5px;display:block;max-width:100%;margin-bottom:5px}
+    .strip button:hover img {outline:2px solid var(--lime)}
+    .strip time {font-size:12px}
+    .meter {display:grid;grid-template-columns:repeat(5,1fr);gap:6px;margin-top:6px}
+    .meter span {background:#303a37;border-radius:3px;height:7px;overflow:hidden}
+    .meter i {display:block;height:100%;background:var(--lime);opacity:.86}
+    details p {font-size:14px;overflow-wrap:anywhere;margin-top:9px;white-space:pre-wrap;color:#c9d2d1}
+    summary {cursor:pointer;color:var(--quiet);font-size:14px}
+    .bottom {margin-top:16px;display:grid;gap:16px;grid-template-columns:1.3fr 1fr}
+    .bottom .panel {display:flex;flex-direction:column;gap:12px}
+    .pair {display:grid;gap:10px;grid-template-columns:repeat(2,minmax(0,1fr))}
+    .pair img {display:block;object-fit:contain;width:100%;height:clamp(200px,26vw,324px);background:#111415;border-radius:9px}
+    figcaption {text-align:center;padding-top:6px;font-size:13px;color:var(--quiet)}
+    .primary {background:var(--lime);border-color:var(--lime);color:#142316;font-weight:650}
+    textarea {resize:vertical;width:100%;flex-grow:1;padding:13px;min-height:138px;background:#131718;font-size:14px}
+    .error {color:var(--orange);font-size:14px}
+    #alert:empty {display:none}
+    footer {margin-top:22px;display:grid;gap:5px;color:var(--quiet);font-size:13px}
+    .list {padding-left:18px;margin:0;color:#c5d1cb;font-size:14px}
+    .list li {margin:4px 0}
+    .list li::marker {color:var(--lime)}
+    .note {display:grid;gap:8px;background:#212a26;border-left:3px solid #afe076;border-radius:4px 10px 10px 4px;padding:12px 14px}
+    .note p {font-size:14px;white-space:pre-wrap;overflow-wrap:anywhere}
+    .note button {background:transparent;border-color:#536352;font-size:13px;overflow-wrap:anywhere;max-width:100%}
+    .note p:empty {display:none}
+    .comparisons {display:grid;gap:10px;padding:14px;border:1px solid #414f46;border-radius:12px;background:#181e1b}
+    .comparisons p {font-size:14px;overflow-wrap:anywhere}
+    .comparisons strong {color:var(--lime);margin-right:10px}
+    .comparisons .tools button {max-width:100%;overflow-wrap:anywhere}
+    .comparisons .pair img {background:#101411}
+    .scrub {display:grid;grid-template-columns:auto 1fr auto;gap:8px;align-items:center}
+    .scrub input {min-width:0;width:100%;height:24px;accent-color:var(--lime);cursor:pointer}
+    .scrub button {font-size:13px;padding:5px 10px}
+    .scrub input:focus-visible {outline:2px solid var(--lime);outline-offset:3px}
+    .scrub:empty {display:none}
+    .comparisons .suggestion {border-top:1px solid var(--line);padding-top:9px}
+    #detail .pair {margin-top:10px}
+    #detail .pair img {height:clamp(190px,24vw,295px)}
+    #detail>*,.bottom>* {min-width:0}
+    .readout {display:flex;flex-wrap:wrap;justify-content:center;gap:8px;font-size:13px;color:var(--quiet)}
+    .readout output {color:var(--lime)}
+    #saveStatus {min-height:1.4em}
+    @media(min-width:621px){
+      .layout {align-items:start}
+      .preview {position:sticky;top:16px;align-self:start}
+      .preview video,.preview img {max-height:min(515px,calc(100vh - 190px))}
+    }
+    @media(min-width:621px) and (max-height:520px){
+      .preview {position:static}
+      .preview video,.preview img {max-height:340px}
+    }
+    @media(max-width:800px){
+      .slot img {display:none}.layout {grid-template-columns:minmax(210px,.9fr) minmax(0,1.3fr)}
+      .strip {grid-template-columns:repeat(3,minmax(0,1fr))}.bottom {grid-template-columns:1fr}
+    }
+    @media(max-width:620px){
+      .layout {grid-template-columns:1fr}.nav {grid-template-columns:1fr 1fr;gap:7px}
+      .slot img {display:block;height:51px}.slot {gap:9px}.preview video,.preview img {max-height:50vh}
+      header {gap:8px;margin-bottom:19px}.strip {grid-template-columns:repeat(6,minmax(0,1fr));gap:4px}
+      .strip time {font-size:10px}.count {font-size:19px}.panel {padding:14px}.tools {gap:5px}
+    }
+    @media(max-width:420px){
+      .strip {grid-template-columns:repeat(3,minmax(0,1fr));gap:6px}
+      .slot img {display:none}
+    }
+    @media(prefers-reduced-motion:no-preference){button {transition:background .18s,border-color .18s}}
+  </style>
+</head>
+<body>
+<main>
+  <header>
+    <div class="brand"><svg viewBox="0 0 24 24" aria-hidden="true" fill="none" stroke="#15291b" stroke-width="2">
+      <rect x="2" y="4" width="20" height="16" rx="3"/><path d="M7 4v16M17 4v16M2 10h5M17 10h5M2 15h5M17 15h5"/>
+    </svg>豆蜂 · 审片室</div>
+    <time id="date"></time>
+  </header>
+  <section class="bar">
+    <div><h1 id="title"></h1><p id="context" class="lead"></p></div>
+    <div class="row"><span class="count" id="count"></span><span class="muted">本地片段</span></div>
+  </section>
+  <p id="alert" class="error"></p>
+  <nav id="slots" class="nav" aria-label="选择镜头"></nav>
+  <section class="layout">
+    <div class="panel preview" id="preview"></div>
+    <div class="panel" id="detail" aria-live="polite"></div>
+  </section>
+  <section class="bottom">
+    <div class="panel">
+      <div class="bar"><h2>切镜对照</h2><div id="cuts" class="tools" aria-label="选择切点"></div></div>
+      <div class="pair" id="pair"></div>
+      <p id="cutHint" class="caption"></p>
+    </div>
+    <div class="panel">
+      <div class="bar"><h2><label for="notes" id="noteLabel">审片笔记</label></h2><small id="noteCount"></small></div>
+      <ul class="list">
+        <li>对照开头和结尾，检查猫的位置、体型、脸纹和视线。</li>
+        <li>放慢抬爪和落地动作，检查爪数、遮挡和后脚接地。</li>
+        <li>核对机位、背景、光线与水印，再判断是否需要重剪。</li>
+      </ul>
+      <div class="tools"><button id="record" type="button">插入当前时间</button><button id="restore" type="button">导入笔记</button>
+        <input type="file" accept=".json,application/json" id="import" hidden>
+      </div>
+      <textarea id="notes" placeholder="记下时间、看到的动作和要修改的地方" maxlength="2500"></textarea>
+      <div class="bar"><button id="export" type="button" class="primary">导出全片笔记</button><small id="saveStatus" role="status"></small></div>
+      <p class="caption">笔记只保留在当前页面，关闭前请导出。不会修改验收、生成或发布记录。</p>
+    </div>
+  </section>
+  <footer><p id="asOf"></p><p>这份离线快照只显示本机文件。技术检查无法判断角色是否自然、表演是否符合预期，也不能代替试听。</p></footer>
+</main>
+<script id="data" type="application/json">__REVIEW_DATA__</script>
+<script>
+'use strict';
+const report = JSON.parse(document.getElementById('data').textContent);
+const $ = id => document.getElementById(id);
+const fmtDate = time => new Date(time).toLocaleString('zh-CN', {timeZone:'Asia/Shanghai',hour12:false});
+const fmt = n => String(n).padStart(2,'0');
+const slots = report.shots;
+const labels = {uncertain:'受理待核实',submitted:'已提交',submitting:'提交待核实',queued:'排队中',running:'生成中',
+  'failed-concurrency-limit':'上次并发受限','failed':'上次生成异常',completed:'记录为已完成','generation-failed':'上次生成失败','not-dispatched':'上次未发出',original:'已有原片'};
+const reasonText = {'long-freeze':'连续定格','insufficient-local-motion':'局部动作不足','repeated-loop':'疑似循环'};
+const notes = slots.map(row => row.notes || '');
+let current = 0;
+let changed = false;
+const shortTime = n => (n / 16).toFixed(2)+'s';
+function el(tag, text, className) {
+  const node = document.createElement(tag);
+  if (text !== undefined) node.textContent = text;
+  if (className) node.className = className;
+  return node;
+}
+function button(label, action, active) {
+  const node = el('button',label);
+  node.type = 'button';
+  if (active !== undefined) node.setAttribute('aria-pressed',String(active));
+  node.addEventListener('click',action);
+  return node;
+}
+function img(src,alt) {
+  const node = el('img'); node.src = src; node.alt = alt; return node;
+}
+function badge(text, warn) {return el('span',text,warn ? 'badge warn' : 'badge')}
+function status(row) {
+  if (row.motion) return row.motion.passed ? '可审片' : '运动异常';
+  if (row.availability === 'invalid') return '素材异常';
+  if (row.availability === 'unverified') return '来源待核实';
+  if (row.status==='original') return '原片缺失';
+  return Object.hasOwn(labels,row.status) ? labels[row.status] : '暂无片段';
+}
+function photo(src,caption) {
+  const figure=el('figure');
+  figure.append(img(src,caption),el('figcaption',caption));
+  return figure;
+}
+function compareCut(index) {
+  const left = slots[index], right = slots[index+1];
+  const f = (data, role) => {
+    const end = role === '尾帧';
+    const caption = '镜头 ' + fmt(data.shot) + ' · ' + (data.stills ? role : '计划首帧');
+    return photo(data.stills ? data.stills.at(end ? -1 : 0) : data.firstFrame,caption);
+  };
+  $('pair').replaceChildren(f(left,'尾帧'), f(right,'首帧'));
+  $('cutHint').textContent = left.stills && right.stills ? '对比剪辑实际使用的第 80 帧和下一镜第 1 帧。'
+    : '缺片位置用计划首帧作对照，实际衔接仍待检查。';
+  Array.from($('cuts').children).forEach((b,i) => b.setAttribute('aria-pressed',String(index===i)));
+}
+function compareReference(row, seek) {
+  const block=el('section',undefined,'comparisons');
+  const tabs=el('div',undefined,'tools'),pair=el('div',undefined,'pair');
+  const observation=el('p'),idea=el('p',undefined,'suggestion'),controls=el('div',undefined,'tools');
+  const scrub=el('div',undefined,'scrub');
+  function show(i) {
+    const c=row.comparisons[i], hasShot=c.localFrame!==null;
+    Array.from(tabs.children).forEach((b,k)=>b.setAttribute('aria-pressed',String(k===i)));
+    observation.textContent=c.observation;
+    idea.replaceChildren(el('strong',hasShot?'下次拍法':'验收重点'),document.createTextNode(c.nextTake));
+    scrub.replaceChildren();
+    const moments=[c,...(c.context||[])].sort((a,b)=>a.localFrame-b.localFrame);
+    const anchor=moments.indexOf(c);
+    const slider=el('input');
+    slider.type='range';slider.min=0;slider.max=moments.length-1;slider.step=1;
+    slider.setAttribute('aria-label','对照动作前后画面');
+    const prev=button('往前看',()=>move(Number(slider.value)-1));
+    const next=button('往后看',()=>move(Number(slider.value)+1));
+    const reset=button('回到标记',()=>move(anchor));
+    function move(index) {
+      const moment=moments[index];
+      if(!moment)return;
+      const refLabel='参考录屏 '+moment.refSeconds.toFixed(2)+'s';
+      const localLabel=hasShot?'本镜 '+shortTime(moment.localFrame):'仅计划首帧';
+      pair.replaceChildren(photo(moment.refPhoto,refLabel),photo(moment.localPhoto||row.firstFrame,localLabel));
+      slider.value=String(index);
+      slider.setAttribute('aria-valuetext',refLabel+'，'+localLabel);
+      prev.disabled=index===0;next.disabled=index===moments.length-1;reset.disabled=index===anchor;
+      controls.replaceChildren();
+      if(moments.length>1)controls.append(reset);
+      if(hasShot && seek)controls.append(button('回看本镜 '+shortTime(moment.localFrame),()=>{
+        seek(moment.localFrame);$('preview').scrollIntoView({block:'nearest'});
+      }));
+    }
+    slider.addEventListener('input',()=>move(Number(slider.value)));
+    if(moments.length>1)scrub.append(prev,slider,next);
+    move(anchor);
+  }
+  row.comparisons.forEach((c,i)=>tabs.append(button(c.label,()=>show(i),i===0)));
+  block.append(el('h3','和参考录屏对照'),tabs,pair,scrub,controls,observation,idea,
+    el('small','观察记录针对标记处。两边按动作对齐，时间分别从录屏和本镜开头算起。'));
+  show(0);
+  return block;
+}
+function preview(row) {
+  const host = $('preview');
+  host.querySelector('video')?.pause();
+  host.replaceChildren();
+  $('record').disabled = !row.clip;
+  if (!row.clip) {
+    host.append(img(row.stills?.[0]||row.firstFrame,row.stills?'原片第一帧':'计划首帧'),
+      badge(row.stills ? '仅显示原片抽帧 · 视频较大' : '仅计划首帧 · 无视频',true));
+    return;
+  }
+  const video = el('video');
+  video.controls = true; video.playsInline = true; video.preload = 'metadata';
+  video.poster = row.stills[0]; video.src = row.clip;
+  video.setAttribute('aria-label','镜头 '+row.shot+(row.conversion?' 降帧副本':' 原片'));
+  video.addEventListener('error',()=>{
+    if(!host.contains(video))return;
+    $('record').disabled=true;
+    host.append(el('p','浏览器无法播放此编码，可查看已解码的抽帧。','error'));
+  });
+  const tools = el('div',undefined,'tools');
+  const speed = [0.25,0.5,1].map(value => button(value+'×',()=>{
+    video.playbackRate = value;
+    speed.forEach((b,i)=>b.setAttribute('aria-pressed',String([0.25,0.5,1][i]===value)));
+  },value===1));
+  const reading=el('div',undefined,'readout mono');
+  const out=el('output');
+  out.setAttribute('aria-live','off');
+  const origin=el('span','剪辑取前 80 帧');
+  reading.append(out,origin);
+  function clock() {
+    const frame = Math.min(row.video.frames-1,Math.floor(video.currentTime*16+.0001));
+    out.textContent = '第 '+(frame+1)+' 帧 · '+shortTime(frame)+(frame>=80?' · 剪辑范围外':'');
+    if (row.conversion) {
+      const index = row.conversion.sourceFrameIndices[frame];
+      const seconds = row.conversion.sourceFrameSeconds[frame];
+      origin.textContent = '原片第 '+(index+1)+' 帧 · '+seconds.toFixed(3)+' 秒';
+    }
+  }
+  for (const name of ['timeupdate','pause','seeked','ended']) video.addEventListener(name,clock);
+  clock();
+  const seek = frame => {
+    video.pause();
+    video.currentTime = Math.min(79,Math.max(0,frame))/16;
+    clock();
+  };
+  const step = n => seek(Math.floor(video.currentTime*16+.0001)+n);
+  tools.append(button('上帧',()=>step(-1)),...speed,button('下帧',()=>step(1)));
+  host.append(video,tools,reading);
+  return seek;
+}
+function select(index) {
+  current = index;
+  const row = slots[index], panel = $('detail'), seek = preview(row);
+  Array.from($('slots').children).forEach((b,i)=>b.setAttribute('aria-pressed',String(index===i)));
+  const heading = el('div',undefined,'bar');
+  heading.append(el('h2','镜头 '+fmt(row.shot)+'　'+index*5+'–'+(index+1)*5+' 秒'),badge(status(row),!row.motion?.passed));
+  panel.replaceChildren(heading,el('div',row.model,'eyebrow'));
+  if (row.comparisons?.length) panel.append(compareReference(row,seek));
+  if (row.notes || row.markers?.length) {
+    const box = el('section',undefined,'note');
+    box.append(el('h3',row.stills?'抽帧观察':'首帧与衔接提示'),el('p',row.notes||''));
+    const markers=el('div',undefined,'tools');
+    if(seek) for(const m of row.markers||[]) markers.append(button(shortTime(m.frame)+'　'+m.label,()=>seek(m.frame)));
+    if(markers.children.length) box.append(markers);
+    panel.append(box);
+  }
+  if (row.motion) {
+    const v = row.video, m = row.motion;
+    panel.append(el('p',v.width+' × '+v.height+'　'+v.fps+' fps　'+v.frames+' 帧　'+v.seconds+' 秒','mono muted'));
+    if (row.conversion) {
+      const rate = Number(row.conversion.sourceFps.toFixed(3));
+      panel.append(el('p','原片 '+rate+' fps，降至 16 fps。已逐帧核对 '+row.conversion.comparedFrames+' 帧，尺寸保持不变。','caption'));
+    }
+    const comparison = el('details'), pair=el('div',undefined,'pair');
+    comparison.open = row.frameMatch.nearest!==row.shot;
+    pair.append(photo(row.firstFrame,'计划首帧'),photo(row.stills[0],'实际第 1 帧'));
+    comparison.append(el('summary','对比计划首帧与实际开场'),pair,
+      el('p','核对脸纹、左右位置及光线。低分辨率像素比较只能帮助定位错片。','caption'));
+    panel.append(comparison);
+    const strip = el('div',undefined,'strip');
+    row.stills.forEach((src,i)=>{
+      const n = row.frameNumbers[i], label = (n/16).toFixed(2)+'s';
+      const pic = seek ? button('',()=>seek(n)) : el('div');
+      pic.append(img(src,'第 '+(n+1)+' 帧'),el('time',label));strip.append(pic);
+    });
+    panel.append(strip);
+    const chart = el('div'), meter = el('div',undefined,'meter');
+    chart.append(el('h3','每秒画面变化'),meter);
+    m.motionBySecond.forEach((value,i)=>{
+      const bar = el('span'), fill=el('i');
+      bar.title = i+'–'+(i+1)+' 秒　'+value;
+      fill.style.width = (value/Math.max(.001,...m.motionBySecond)*100)+'%';
+      bar.append(fill);meter.append(bar);
+    });
+    const seconds = (m.peakChangeFrame/16).toFixed(2);
+    chart.append(el('small','本镜最大变化在 '+seconds+' 秒。图中各段仅在本镜内比较。'));
+    if(v.timing?.passed)chart.append(el('p','已检查 '+v.timing.checkedFrames+' 帧的时间戳，最大偏差 '+v.timing.maxDriftMs+' 毫秒。','caption'));
+    panel.append(chart);
+    if (seek) panel.append(button('定位变化最大的一帧',()=>seek(m.peakChangeFrame)));
+    if (!m.passed) panel.append(el('p',m.reasons.map(r=>reasonText[r]||r).join('、'),'error'));
+    if (row.frameMatch.nearest!==row.shot) panel.append(el('p','起始画面与镜头 '+row.frameMatch.nearest+' 的参考图更相近，请核对素材。','error'));
+  } else {
+    const explanation = {invalid:'本地素材未通过文件校验、尺寸、帧时间或解码检查，请核对原文件。',unverified:'本地已有文件，但文件校验值或取回记录不完整，未将它计入可用片段。',missing:'本机还没有这段视频。'};
+    panel.append(el('p',explanation[row.availability]));
+    if(row.status==='original') panel.append(el('p','请从已有存档核对原片及其校验值。','error'));
+    else if(row.queryOnly) panel.append(el('p','此镜只核对原任务、对应作品和扣分记录，请勿重复提交。','error'));
+    else if(report.pausedInRecord) panel.append(el('p','最近的本机记录显示续做已暂停。此页只供审片。','muted'));
+    else panel.append(el('p','续做前需核对原任务、赠送积分明细和网页实时报价。','muted'));
+    if (row.lastObservedAt) panel.append(el('small','记录时间　'+fmtDate(row.lastObservedAt)));
+  }
+  const prompt = el('details');prompt.open=!row.motion;
+  prompt.append(el('summary','本镜原提示词'),el('p',row.prompt));
+  panel.append(el('div',undefined,'rule'),prompt);
+  $('noteLabel').textContent = '镜头 '+fmt(row.shot)+' · 审片笔记';
+  $('notes').value = notes[index];
+  updateNoteCount();
+  compareCut(Math.min(index,slots.length-2));
+}
+$('title').textContent = document.title = report.title;
+$('date').textContent = '生成审片快照于 '+fmtDate(report.checkedAt);
+$('context').textContent = '竖屏 9∶16　/　计划 4 镜 × 5 秒　/　'+ (report.technicalReady ? '素材技术检查通过，仍需审片' : '尚未满足合成条件');
+$('asOf').textContent = '进度记录截至北京时间 '+fmtDate(report.stateUpdatedAt)+(report.pausedInRecord?'。记录显示续做已暂停':'')+'。没有查询平台实时状态。';
+$('count').textContent = report.available+' / '+slots.length;
+$('alert').textContent = report.nearDuplicatePairs.map(p=>'镜头 '+p.join(' 和 ')+' 的画面高度相似，请核对是否重复。').join(' ');
+slots.forEach((row,i)=>{
+  const item=button('',()=>select(i),false);item.className='slot';
+  const label=el('span');
+  label.append(el('strong','镜头 '+fmt(row.shot)),el('small',status(row)));
+  item.append(img(row.stills?.[0]||row.firstFrame,''),label);$('slots').append(item);
+  if (i<slots.length-1) $('cuts').append(button((i+1)+' → '+(i+2),()=>compareCut(i),false));
+});
+function updateNoteCount(){
+  $('noteCount').textContent=notes.filter(n=>n.trim()).length+' 镜有笔记';
+  $('saveStatus').textContent=changed?'尚未导出':'';
+}
+$('notes').addEventListener('input',()=>{
+  notes[current]=$('notes').value;
+  changed=true;
+  updateNoteCount();
+});
+$('record').addEventListener('click',()=>{
+  const v = $('preview').querySelector('video');
+  if (!v) return;
+  const frame = Math.floor(v.currentTime*16+.0001);
+  if(frame>79){$('saveStatus').textContent='剪辑只取前 80 帧，请选取范围内的时间点';return;}
+  const box = $('notes'), stamp='['+(frame/16).toFixed(2)+' 秒 · 第 '+(frame+1)+' 帧] ';
+  if(box.value.length+stamp.length>box.maxLength) { $('saveStatus').textContent='笔记已达字数上限';return; }
+  box.setRangeText(stamp,box.selectionStart,box.selectionStart,'end');
+  box.dispatchEvent(new Event('input'));box.focus();
+});
+$('restore').addEventListener('click',()=>$('import').click());
+function validateNotes(input){
+  if(input?.kind!=='review-notes'||input.runId!==report.runId||!Array.isArray(input.entries)
+    ||input.entries.length!==slots.length)throw Error();
+  return input.entries.map((entry,i)=>{
+    if(entry?.shot!==slots[i].shot||entry.firstFrameSha256!==slots[i].frameHash
+      ||entry.clipSha256!==(slots[i].sha256||null)||typeof entry.notes!=='string'||entry.notes.length>2500)throw Error();
+    const points=entry.markers===undefined?[]:entry.markers;
+    if(!Array.isArray(points)||points.length>20||!points.every(m=>slots[i].stills&&Number.isInteger(m?.frame)
+      &&m.frame>=0&&m.frame<80&&typeof m.label==='string'&&m.label.trim()&&m.label.length<=80))throw Error();
+    return {notes:entry.notes,markers:points.map(({frame,label})=>({frame,label}))};
+  });
+}
+$('import').addEventListener('change',async e=>{
+  const file=e.target.files[0];e.target.value='';
+  if(!file)return;
+  try{
+    if(file.size>256*1024) throw Error();
+    const entries=validateNotes(JSON.parse(await file.text()));
+    if(changed&&!confirm('导入会替换当前未导出的笔记，继续吗？'))return;
+    entries.forEach((entry,i)=>{notes[i]=entry.notes;slots[i].notes=entry.notes;slots[i].markers=entry.markers});
+    changed=false;select(current);
+    $('saveStatus').textContent='已载入同批次笔记';
+  }catch{$('saveStatus').textContent='文件无效或素材不匹配，原笔记保留';}
+});
+$('export').addEventListener('click',()=>{
+  const entries=slots.map((s,i)=>({shot:s.shot,firstFrameSha256:s.frameHash,clipSha256:s.sha256||null,notes:notes[i],markers:s.markers||[]}));
+  const file={kind:'review-notes',runId:report.runId,snapshotAt:report.checkedAt,entries};
+  const anchor=el('a'); anchor.download='shot-notes.json';
+  anchor.href=URL.createObjectURL(new Blob([JSON.stringify(file,null,2)],{type:'application/json'}));
+  anchor.click();setTimeout(()=>URL.revokeObjectURL(anchor.href),2000);
+  changed=false;$('saveStatus').textContent='已请求浏览器保存';
+});
+window.addEventListener('beforeunload',event=>{if(changed){event.preventDefault();event.returnValue=''}});
+select(0);
+</script>
+</body>
+</html>

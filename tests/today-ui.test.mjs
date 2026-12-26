@@ -13,6 +13,19 @@ function input(){
   const today={...ap,stage:'review',daily:true,time:'09:00',day:'2026-12-15',review:true,choices,queueRevision:'q1'};
   return {choices,ap,today};
 }
+test('counts only same-window paired data as usable for follower performance, even after a partial refresh',()=>{
+  const {ap,today}=input();
+  const render=()=>todayPanel(ap,today,'','自动发布已关闭');
+  today.summary={at24:4,at72:2,paired24:1,paired72:0};
+  assert.match(render(),/24 小时有 1 \/ 4 条、72 小时有 0 \/ 2 条记录可计算吸粉效率/);
+  today.summary.paired24=0;
+  assert.match(render(),/暂时只参考播放和互动/);
+  today.summary={at24:2,at72:1};
+  assert.match(render(),/已采到 2 条 24 小时记录/);
+  today.summary.at24='<img src=bad>';
+  assert.doesNotMatch(render(),/<img src=bad>/);
+});
+
 test('home shows one selected decision, switches media and keeps historic tasks folded but actionable',()=>{
   const {ap,today,choices}=input();
   const html=dashboard({autopilot:ap,today,pulse:{attention:[{kind:'uncertain',severity:'critical'}]}});

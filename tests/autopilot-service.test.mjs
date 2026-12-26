@@ -60,6 +60,38 @@ async function fixture(t) {
   };
 }
 
+test('a fixed workspace review period survives restart without erasing history or suppressing uncertain jobs', async t => {
+  const f = await fixture(t);
+  const account = '测试账号', since = '2026-12-15';
+  await f.automation.store.update(({config}) => Object.assign(config, { reviewSince: since, reviewWorkspace: account }));
+  await f.workspace.update(w => {
+    w.ideas = [{date:'2026/12/14'}, {date:'2026/12/15'}];
+    w.metrics = [{collectedAt:'2026-12-14T15:59:59Z'}, {collectedAt:'2026-12-14T16:00:00Z'}];
+  });
+  await f.service.store.update(s => {
+    Object.assign(s.config, {account, enabled:true});
+    for (let n = 0; n < 3; n++) s.runs.push({id:randomUUID(),account,day:'2026-12-14',status:'review',startedAt:'2026-12-14T12:00:00Z'});
+  });
+  const ap = f.restart();
+  assert.equal(await ap.reviewSince('其他账号'), '');
+  const initial=await ap.home();
+  assert.equal(initial.reviewSince, since);
+  assert.equal(initial.queueRevision,(await f.automation.store.read()).revision);
+  assert.equal(initial.workspaceRevision,(await f.workspace.read()).revision);
+  const view = await ap.snapshot();
+  assert.equal(view.reviewSince, since);
+  assert.equal(view.counts.review, 0);
+  assert.equal(view.scheduler.due, true);
+  assert.deepEqual(f.calls.plan.at(-1).state.ideas, [{date:'2026/12/15'}]);
+  assert.deepEqual(f.calls.plan.at(-1).state.metrics, [{collectedAt:'2026-12-14T16:00:00Z'}]);
+  assert.equal((await f.workspace.read()).value.metrics.length, 2);
+  assert.equal((await ap.store.read()).value.runs.length, 3);
+  await ap.store.update(s => { s.runs[0].status = 'uncertain'; });
+  const blocked = await ap.snapshot();
+  assert.equal(blocked.scheduler.due, false);
+  assert.equal(blocked.runs[0].status, 'uncertain');
+});
+
 test('configuration validates allowed fields, local model names, dates, public feeds and normalized topics', () => {
   const defaults = validatePlan({}); assert.equal(defaults.enabled, false); assert.equal(defaults.format, 'both'); assert.equal(defaults.time, '09:00');
   const plan = validatePlan({ brief: ' 猫咪 ', topics: ['睡觉', '', '睡觉', ' 散步 '], time: '23:59', format: 'post', mode: 'model', model: 'qwen3:8b', audience: '养猫人群' });
@@ -90,6 +122,13 @@ test('daily agenda uses Beijing boundaries, account binding, review backlog and 
   const base = { config: { enabled: true, time: '09:00', account: 'account' }, lastScheduledDay: '', runs: [] };
   assert.equal(agenda(base, NOW - 1, 'account').due, false); assert.equal(agenda(base, NOW, 'account').due, true);
   assert.equal(agenda(base, NOW, 'other').due, false);
+  assert.equal(agenda(base, NOW, 'other').nextAt, '');
+  assert.equal(agenda(base, NOW, 'other').hold, 'account');
+  assert.equal(agenda(base, NOW - 1, 'account').hold,'clock');
+  assert.equal(agenda(base, NOW, 'account').hold,'');
+  assert.equal(agenda({ ...base, runs: Array(3).fill({status:'review',account:'other'}) }, NOW, 'account').due, true);
+  assert.equal(agenda({ ...base, runs: [{status:'uncertain',account:'other'}] }, NOW, 'account').hold, 'uncertain');
+  assert.equal(agenda({ ...base, runs: Array(3).fill({status:'review'}) }, NOW, 'account').nextAt, '');
   for (const status of ['running', 'delivering', 'uncertain']) assert.equal(agenda({ ...base, runs: [{ status }] }, NOW, 'account').due, false);
   assert.equal(agenda({ ...base, runs: Array(3).fill({ status: 'review' }) }, NOW, 'account').due, false);
   assert.equal(agenda({ ...base, lastScheduledDay: '2026-12-15' }, NOW, 'account').nextAt, '2026-12-16T09:00:00+08:00');

@@ -1,6 +1,7 @@
 import { setTimeout as delay } from 'node:timers/promises';
 import { DouyinPublisher } from './douyin-publisher.mjs';
-import { BSK_TIMEOUTS } from '../lib/bsk-client.mjs';
+import { BSK_TIMEOUTS, isBskId } from '../lib/bsk-client.mjs';
+import { InspectionTabs, managePageURL, selfProfileURL, stopInspection } from './douyin-inspection-tabs.mjs';
 
 const manageUrl = 'https://creator.douyin.com/creator-micro/content/manage';
 const compact = value => String(value || '').replace(/\s+/g, '');
@@ -63,11 +64,15 @@ export function readDouyinProfileDOM() {
     const titles = [...new Set([...anchor.querySelectorAll('p')].filter(visible).map(text).filter(Boolean))];
     return titles.length === 1 ? { title: titles[0], url: anchor.href } : null;
   }).filter(Boolean);
-  return { url: location.href, accountIds, items };
+  const needsHuman = /\/login(?:[/?#]|$)/.test(location.href) ||
+    [...document.querySelectorAll('input[type="password"],[role="dialog"],dialog,[class*="captcha"],[id*="captcha"]')]
+      .some(node => visible(node) && (node.type === 'password' || /验证|扫码|登录|滑块|安全|授权/.test(text(node))));
+  return { url: location.href, accountIds, items, needsHuman };
 }
 
 export function parseDouyinMetrics(raw = {}) {
   const result = {};
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return result;
   for (const [label, name] of Object.entries(metricNames)) {
     const text = typeof raw[label] === 'string' ? raw[label].trim() : '';
     if (name === 'completion') {
@@ -130,15 +135,8 @@ function reviewState(text) {
   return 'unknown';
 }
 
-function agentTabs(result) {
-  if (!Array.isArray(result?.tabs)) throw new Error('无法确认检查会话内的标签页。');
-  return result.tabs.filter(tab => tab.scope === 'agent' && Number.isSafeInteger(tab.tab_id));
-}
-
 export function selectDouyinProfileWork(page, title, accountId) {
-  let location;
-  try { location = new URL(page?.url); } catch {}
-  if (!location || location.protocol !== 'https:' || location.port || location.username || location.password || !['www.douyin.com', 'douyin.com'].includes(location.hostname) || !/^\/user\/self\/?$/.test(location.pathname)) return null;
+  if (!selfProfileURL(page?.url) || page.needsHuman) return null;
   if (!Array.isArray(page.accountIds) || page.accountIds.length !== 1 || page.accountIds[0] !== accountId || !Array.isArray(page.items)) return null;
   const matches = page.items.filter(item => {
     let url;
@@ -169,10 +167,8 @@ export class DouyinInspector {
     const timeout = Math.max(1, Math.min(10000, Math.ceil(remainingMs)));
     const result = await this.publisher.inspectDOM(['evaluate', `(${readDouyinManageDOM.toString()})()`, '--session', session, '--timeout', `${timeout}ms`], Math.max(1, Math.min(BSK_TIMEOUTS.EVALUATE_MS, Math.ceil(remainingMs))));
     const page = result.value;
-    let url;
-    try { url = new URL(page?.url); } catch {}
-    if (!url || url.origin !== 'https://creator.douyin.com' || url.pathname !== '/creator-micro/content/manage') throw new Error('页面未停留在抖音作品管理页。');
-    if (page.needsHuman) throw new Error('抖音需要登录或人工验证，请完成后再检查作品。');
+    if (page?.needsHuman) throw stopInspection('抖音需要登录或人工验证，请完成后再检查作品。');
+    if (!managePageURL(page?.url)) throw stopInspection('页面未停留在抖音作品管理页。');
     if (!Array.isArray(page.cards) || !Array.isArray(page.accountIds)) throw new Error('作品管理页结构无法确认。');
     return page;
   }
@@ -187,9 +183,9 @@ export class DouyinInspector {
       if (remaining <= 0) throw timedOut();
       let page;
       try { page = await this.managePage(session, remaining); }
-      catch (error) { if (this.now() >= deadline) throw timedOut(); throw error; }
+      catch (error) { if (!error.stopBatch && !error.requiresReconcile && this.now() >= deadline) throw timedOut(); throw error; }
       if (this.now() >= deadline) throw timedOut();
-      if (page.accountIds.length && (page.accountIds.length !== 1 || page.accountIds[0] !== target.accountId)) throw new Error('作品管理页显示的抖音账号与绑定不一致。');
+      if (page.accountIds.length && (page.accountIds.length !== 1 || page.accountIds[0] !== target.accountId)) throw stopInspection('作品管理页显示的抖音账号与绑定不一致。');
       return page;
     };
     const pause = async () => {
@@ -232,6 +228,9 @@ export class DouyinInspector {
     let consecutive = 0;
     for (let attempt = 0; attempt < this.pageAttempts + this.stableSamples; attempt++) {
       const page = await this.previewReader(session, this.publisher);
+      if (page?.needsHuman) throw stopInspection('抖音预览需要登录或人工验证，本轮已停止。');
+      if (Array.isArray(page?.accountIds) && page.accountIds.length &&
+          (page.accountIds.length !== 1 || page.accountIds[0] !== accountId)) throw stopInspection('抖音预览账号与绑定不一致。');
       const sample = selectDouyinProfileWork(page, card.title, accountId);
       if (sample) {
         const key = `${sample.workId}\n${sample.url}\n${compact(sample.title)}`;
@@ -251,43 +250,43 @@ export class DouyinInspector {
     return this.publisher.session(target.browserId, session => this.collectInSession(target, discovery, session));
   }
   canCollect(target, discovery) {
-    if (!target?.browserId || !target.accountId) throw new Error('检查作品需要已确认的浏览器和抖音账号。');
+    if (!isBskId(target?.browserId) || typeof target.accountId !== 'string' || !target.accountId || /[\s\x00-\x1f\x7f]/.test(target.accountId))
+      throw new Error('检查作品需要已确认的浏览器和抖音账号。');
     if (!discovery && !workIdPattern.test(String(target.boundWorkId || ''))) return false;
     if (!discovery && target.boundUrl && douyinWorkIdFromUrl(target.boundUrl) !== target.boundWorkId) return false;
     if (!target.title || !Number.isFinite(Date.parse(target.submitStartedAt))) return false;
     return typeof this.previewReader === 'function';
   }
-  async collectInSession(target, discovery, session) {
+  async collectInSession(target, discovery, session, tabs = new InspectionTabs(this.publisher, session)) {
     if (!this.canCollect(target, discovery)) return null;
-    const account = await this.publisher.accountInSession(session);
-    if (account.accountId !== target.accountId) throw new Error('当前登录抖音账号与目标作品绑定不一致。');
+    let account;
+    try { account = await this.publisher.accountInSession(session); }
+    catch (error) { throw stopInspection(error.message || '无法核对当前登录抖音账号。'); }
+    if (account?.accountId !== target.accountId) throw stopInspection('当前登录抖音账号与目标作品绑定不一致。');
     await this.publisher.command(['navigate', manageUrl, '--session', session, '--timeout', '60s'], BSK_TIMEOUTS.NAVIGATE_PUBLISHER_MS);
     const card = await this.findManageCard(session, target);
     if (!card?.cover) return null;
-    const before = agentTabs(await this.publisher.command(['tab', 'list', '--session', session, '--scope', 'agent']));
-    const previousIds = new Set(before.map(tab => tab.tab_id));
-    const manageTabs = before.filter(tab => {
-      try { const url = new URL(tab.url); return url.origin === 'https://creator.douyin.com' && url.pathname === '/creator-micro/content/manage' && tab.active; } catch { return false; }
-    });
-    if (manageTabs.length !== 1) return null;
+    if (!await tabs.beforeClick()) throw stopInspection('点击前无法确认作品管理页，本轮已停止。');
     await this.publisher.command(['click', '--selector', card.cover, '--session', session], BSK_TIMEOUTS.CLICK_MS);
     let opened;
     for (let attempt = 0; attempt < this.pageAttempts; attempt++) {
-      const tabs = agentTabs(await this.publisher.command(['tab', 'list', '--session', session, '--scope', 'agent']));
-      const additions = tabs.filter(tab => !previousIds.has(tab.tab_id));
-      if (additions.length > 1) return null;
-      if (additions.length === 1) { opened = additions[0]; break; }
+      opened = await tabs.previewAfterClick();
+      if (opened === false) break;
+      if (opened) break;
       if (attempt + 1 < this.pageAttempts) await this.pause(this.sampleDelayMs);
     }
+    // A delayed tab from this click must never be reused by the next work.
+    if (!opened && tabs.home) throw stopInspection('无法确认本次点击打开的预览标签，本轮已停止。');
     if (!opened) return null;
     await this.publisher.command(['tab', 'select', String(opened.tab_id), '--session', session]);
     const preview = await this.stablePreview(session, card, target.accountId);
     if (!preview || !discovery && preview.workId !== target.boundWorkId) return null;
     // Re-read the card after resolving its actual work ID. Never mix metrics
     // from an earlier card render with a different or newly reordered item.
-    await this.publisher.command(['tab', 'select', String(manageTabs[0].tab_id), '--session', session]);
+    await this.publisher.command(['tab', 'select', String(tabs.manage.tab_id), '--session', session]);
     const freshPage = await this.managePage(session);
-    if (freshPage.accountIds.length && (freshPage.accountIds.length !== 1 || freshPage.accountIds[0] !== target.accountId)) return null;
+    if (freshPage.accountIds.length && (freshPage.accountIds.length !== 1 || freshPage.accountIds[0] !== target.accountId))
+      throw stopInspection('返回作品管理页时账号已变化，本轮已停止。');
     const fresh = selectDouyinCard(freshPage.cards, target, this.matchWindowMs);
     if (!fresh || compact(fresh.title) !== compact(card.title) || fresh.time !== card.time) return null;
     const observedAt = new Date().toISOString();
@@ -323,60 +322,59 @@ export class DouyinInspector {
       bindingProof,
     } : observation;
   }
-  async collectBatch(targets) {
+  async collectBatch(targets, windowReservation) {
     if (!Array.isArray(targets)) throw new Error('集中回采需要作品列表。');
     if (!targets.length) return [];
-    const first = targets[0];
+    const first = targets[0], refs = new Set();
     // Validate the complete batch before creating any browser window. A batch
     // cannot silently switch to another browser or another signed-in account.
     const eligible = targets.map(target => {
       const valid = this.canCollect(target, !target?.boundWorkId);
+      if (typeof target.ref !== 'string' || !target.ref || target.ref.trim() !== target.ref ||
+          /[\x00-\x1f\x7f]/.test(target.ref) || refs.has(target.ref)) throw new Error('集中回采作品编号无效或重复。');
+      refs.add(target.ref);
       if (target.browserId !== first.browserId || target.accountId !== first.accountId) throw new Error('一次集中回采只能检查同一浏览器和抖音账号。');
       return valid;
     });
     const results = targets.map(target => ({ ref: target.ref, [target.boundWorkId ? 'observation' : 'proposal']: null }));
     if (!eligible.some(Boolean)) return results;
     return this.publisher.session(first.browserId, async session => {
+      const stopRemaining = (from, reason) => {
+        for (let i = from; i < targets.length; i++) {
+          if (eligible[i]) results[i] = { ref: targets[i].ref, error: reason + '，剩余作品本轮未检查。' };
+        }
+      };
+      let priorTab;
       for (let index = 0; index < targets.length; index++) {
         if (!eligible[index]) continue;
         const target = targets[index];
-        let before;
+        const tabs = new InspectionTabs(this.publisher, session);
+        try { await tabs.start(priorTab); }
+        catch { stopRemaining(index, '无法确认集中回采会话'); break; }
         try {
-          before = agentTabs(await this.publisher.command(['tab', 'list', '--session', session, '--scope', 'agent']));
-        } catch {
-          for (let remaining = index; remaining < targets.length; remaining++) {
-            if (eligible[remaining]) results[remaining] = { ref: targets[remaining].ref, error: '无法确认集中回采会话，剩余作品本轮未检查。' };
-          }
-          break;
-        }
-        const previousIds = new Set(before.map(tab => tab.tab_id));
-        const returnTab = before.find(tab => tab.active);
-        try {
-          const value = await this.collectInSession(target, !target.boundWorkId, session);
+          const value = await this.collectInSession(target, !target.boundWorkId, session, tabs);
           results[index] = { ref: target.ref, [target.boundWorkId ? 'observation' : 'proposal']: value };
         } catch (error) {
           results[index] = { ref: target.ref, error: error?.message || '作品回采失败。' };
+          if (error?.stopBatch || error?.requiresReconcile || error?.code === 'cancelled') {
+            stopRemaining(index + 1, '集中回采环境已变化');
+            break;
+          }
         }
         try {
-          // Only close tabs first observed after this target's preview click,
-          // inside this session's Agent Window. Never select or close user tabs.
-          const after = agentTabs(await this.publisher.command(['tab', 'list', '--session', session, '--scope', 'agent']));
-          for (const tab of after.filter(tab => !previousIds.has(tab.tab_id))) {
-            await this.publisher.command(['tab', 'close', String(tab.tab_id), '--session', session]);
-          }
-          if (returnTab) await this.publisher.command(['tab', 'select', String(returnTab.tab_id), '--session', session]);
+          priorTab = await tabs.clearPreview();
         } catch {
-          // A disconnected session must not prompt replacement windows. Its
-          // owner still stops the session when this callback returns.
-          for (let remaining = index + 1; remaining < targets.length; remaining++) {
-            if (eligible[remaining]) results[remaining] = { ref: targets[remaining].ref, error: '集中回采会话清理失败，剩余作品本轮未检查。' };
-          }
-          results[index].error ||= '集中回采标签页清理失败。';
+          // The session owner handles final cleanup. Never target an extra
+          // tab or start a replacement session to finish the rest of a batch.
+          stopRemaining(index + 1, '集中回采会话清理失败');
+          const row = results[index];
+          row.error ||= '集中回采标签页清理失败。';
+          if (row.observation || row.proposal) row.cleanupError = row.error;
           break;
         }
       }
       return results;
-    });
+    }, windowReservation);
   }
   async inspect(target) { return this.collect(target, false); }
   async discover(target) { return this.collect(target, true); }

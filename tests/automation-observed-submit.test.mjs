@@ -261,6 +261,16 @@ test('finish rejects changed account or approval binding without overwriting the
   });
 });
 
+test('保持在线的轮询不改写等待人工补交回执的原意图', async t => {
+  const f = await fixture(t), started = await begin(f);
+  const previous = await raw(f.service);
+  await AutomationService.prototype.tick.call(f.service);
+  assert.equal(await raw(f.service), previous);
+  const finished = await finish(f, f.resultInput(started.observedSubmission.intentId, 'submitted'));
+  assert.equal(finished.status, 'submitted');
+  assert.deepEqual(f.calls, { publish:0, tick:0 });
+});
+
 test('restart turns an interrupted observed intent uncertain while preserving its evidence and allowing only finish', async t => {
   const f = await fixture(t), started = await begin(f), restarted = f.restart();
   await restarted.start();

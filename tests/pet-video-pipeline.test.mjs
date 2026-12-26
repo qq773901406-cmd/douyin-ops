@@ -1,15 +1,23 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { mkdtemp, mkdir, readFile, writeFile, copyFile, rm } from 'node:fs/promises';
-import { join, resolve, sep, extname } from 'node:path';
+import { join, resolve, sep, extname, dirname } from 'node:path';
 import { tmpdir } from 'node:os';
 import { createHash } from 'node:crypto';
-import { PetVideoPipeline, validatePetSettings, validatePetPlan, petSourceHash } from '../server/pet-video-pipeline.mjs';
+import { PetVideoPipeline, validatePetSettings, validatePetPlan, petSourceHash, petShotSequence } from '../server/pet-video-pipeline.mjs';
+import { petStudioFields } from '../server/pet-video-project.mjs';
+import { normalizeState } from '../workbuddy/connector/lib/workspace-model.mjs';
+import { videoQuality, shotPrompt, kittenDuetPrompts, kittenDuetTitles, kittenDuetCaptions, kittenDuetStory } from '../workbuddy/connector/lib/video-projects.mjs';
 import { JsonStore } from '../workbuddy/connector/lib/json-store.mjs';
 
 const hash = bytes => createHash('sha256').update(bytes).digest('hex');
 const source = { title: '小猫的日常', url: 'https://www.douyin.com/video/12345678', observedAt: '2026-10-26T01:00:00Z', paragraphs: ['两只小猫在家中互动，这是只读采集到的参考文字。'] };
-const plan = { title: '两只猫的击掌约定', caption: '橘猫想和伙伴击掌，结果两只小爪错开了节拍。', story: '家里两只小猫想学会击掌。橘猫先伸出爪子，黑白猫却忙着看自己的尾巴。两次错过之后，它们终于同时抬起小爪，开心地坐在一起。', sourceUrls: [source.url], shots: ['First', 'Second', 'Third', 'Fourth'].map(position => ({ seconds: 5, prompt: `${position} shot: The same two kittens perform a playful tiny paw movement together inside the bright home room. Preserve exact fur markings and four attached limbs, fixed camera, no text.` })) };
+const plan = { title: '两只猫的击掌约定', caption: '橘猫想和伙伴击掌，结果两只小爪错开了节拍。', story: '家里两只小猫想学会击掌。橘猫先伸出爪子，黑白猫却忙着看自己的尾巴。两次错过之后，它们终于同时抬起小爪，开心地坐在一起。', sourceUrls: [source.url], shots: [
+  'The first kitten raises one paw towards the second kitten, then pauses with its eyes on the gap between them. The camera stays still.',
+  'The second kitten looks away and turns to inspect its tail. The first kitten lowers its paw while keeping both hind feet grounded.',
+  'The first kitten gently tilts its head and the second kitten copies the tilt a moment later. Both remain side by side looking at each other.',
+  'Both kittens calmly raise the closest forepaw at the same time and sit back down together, looking directly at the camera.'
+].map(prompt => ({ seconds: 5, prompt })) };
 
 async function fixture(t, overrides = {}) {
   const root = await mkdtemp(join(tmpdir(), 'pet-pipeline-'));
@@ -28,7 +36,22 @@ async function fixture(t, overrides = {}) {
       if (!args[0].endsWith('assemble.py')) return { stdout: '{}', stderr: '', code: 0 };
       const input = JSON.parse(await readFile(args[args.indexOf('--config') + 1], 'utf8'));
       calls.push({ stage: 'assemble', input }); await writeFile(input.output, Buffer.from('fake-completed-new-video:' + input.clips.join('|')));
-      return { stdout: JSON.stringify({ status: 'completed', asset: input.output, seconds: 20, audioVerification: { decoded: true, nonSilent: true, rmsDb: -20 }, motionVerification: { checked: true, passed: true, shots: [1, 2, 3, 4] } }) };
+      const video = frames => ({ decoded: true, fps: 16, frames, width: 468, height: 832, seconds: frames / 16,
+        timing: { passed: true, checkedFrames: frames, firstSeconds: 0, maxDriftMs: 0 } });
+      const motion = { checked: true, passed: true, sampleCount: 80, reasons: [], longestStillSeconds: 0, loopPeriodFrames: null };
+      const report = { status: 'completed', asset: input.output, sha256: hash(await readFile(input.output)), seconds: 20,
+        sourceHashes: await Promise.all(input.clips.map(async clip => hash(await readFile(clip)))),
+        fit: input.fit, video: video(320), sourceVideos: input.clips.map(() => video(80)),
+        audioVerification: { decoded: true, nonSilent: true, passed: true, rmsDb: -20, peakDb: -5, seconds: 20,
+          rmsDbBySecond: Array(20).fill(-20), silentSeconds: [], clippedFraction: 0 },
+        motionVerification: { checked: true, passed: true, distinctSourceCount: 4, nearDuplicatePairs: [], shots: input.clips.map(() => ({ ...motion })) },
+        editVerification: { checked: true, passed: true, comparedFrames: 320, shots: input.clips.map((_, i) => ({
+          shot: i + 1, startFrame: i * 80, nearestSourceShot: i + 1, matchesSource: true, meanError: .2, maxError: .5, motion: { ...motion }
+        })) } };
+      const reportPath = join(dirname(input.output), 'assembly-verification.json');
+      await overrides.alterReport?.(report, input);
+      if (!overrides.omitReport) await writeFile(reportPath, JSON.stringify(report, null, 2));
+      return { stdout: JSON.stringify(report) };
     },
     execute: async (kind, input, context) => {
       calls.push({ kind, input, context });
@@ -44,6 +67,61 @@ async function fixture(t, overrides = {}) {
   return { root, frame, settings, pipeline, content, media, text, calls, textCalls, contentCalls,
     render: (options = {}) => pipeline.render([source], join(root, 'outputs'), { runId: 'day-1', settings, ...options }) };
 }
+
+test('制作台保留每镜真实提示词、冻结首帧与原片，不代替人工验收', async t => {
+  const f = await fixture(t), settings = structuredClone(f.settings);
+  for (const i of [2, 3, 4]) {
+    const file = join(f.root, '图 ' + i + '.JPG');
+    await writeFile(file, 'test frame ' + i); settings.firstFrames.push(file);
+  }
+  const result = await f.render({ settings });
+  const receipt = result.generationReceipt, baseline = await readFile(receipt.path, 'utf8');
+  const fields = await petStudioFields(result);
+  const [project] = normalizeState({ videos: [{ ...fields, id: 'test', title: result.title, asset: result.asset, status: 'completed' }] }).videos;
+  assert.deepEqual(project.shots.map(s => s.seconds), [5, 5, 5, 5]);
+  assert.deepEqual(project.shots.map(s => s.action), plan.shots.map(s => s.prompt));
+  assert.deepEqual(project.shots.map(s => s.asset), receipt.shots.map(s => s.asset));
+  assert.deepEqual(project.shots.map(s => s.referenceImage), f.calls.filter(c => c.kind === 'wan').map(c => c.input.imagePath));
+  assert.ok(project.shots.every(s => s.reviewStatus === 'pending' && !s.reviewNotes && !s.startState && !s.endState));
+  assert.equal(project.characterReference, fields.shots[0].referenceImage);
+  assert.equal(videoQuality(project).approvedCount, 0);
+  assert.equal(videoQuality(project).readyForAssembly, false);
+  assert.ok(shotPrompt(project, 1).includes(plan.shots[1].prompt));
+  assert.ok(!shotPrompt(project, 1).includes(f.root));
+  await writeFile(f.frame, 'changed original image after render');
+  assert.deepEqual(await petStudioFields(result), fields);
+  await writeFile(fields.shots[2].referenceImage, 'changed frozen image');
+  const changed = await petStudioFields(result);
+  assert.equal(changed.characterReference, '');
+  assert.equal(changed.shots[2].referenceImage, '');
+  assert.equal(changed.shots[2].asset, fields.shots[2].asset);
+  assert.match(changed.shots[2].reviewNotes, /校验不符/);
+  assert.equal(await readFile(receipt.path, 'utf8'), baseline);
+  const bad = JSON.parse(baseline);
+  bad.plan.shots.reverse();
+  await writeFile(receipt.path, JSON.stringify(bad));
+  await assert.rejects(petStudioFields(result), /逐镜制作记录/);
+});
+
+test('每日生产复核合成记录和四段原片，已完成任务复用时也检查磁盘证据', async t => {
+  const { DailyProduction } = await import('../server/daily-production.mjs');
+  const f = await fixture(t), daily = new DailyProduction(f.root, {}, {});
+  const root = join(daily.directory, 'videos'), runId = 'evidence-check', settings = f.settings;
+  const target = { id: runId, binding: { petSettings: settings } };
+  const rendered = await f.pipeline.render([source], root, { runId, settings });
+  const { assemblyReport, assetSha256, shots } = rendered.generationReceipt;
+  assert.equal(await daily.verifyPetRendered(rendered, target), assetSha256);
+  const reused = await f.pipeline.resume([source], root, { runId, settings });
+  assert.equal(await daily.verifyPetRendered(reused, target), assetSha256);
+  const raw = await readFile(assemblyReport.path, 'utf8'), report = JSON.parse(raw);
+  report.editVerification.shots[1].matchesSource = false;
+  await writeFile(assemblyReport.path, JSON.stringify(report));
+  await assert.rejects(daily.verifyPetRendered(reused, target), /逐帧衔接/);
+  await writeFile(assemblyReport.path, raw);
+  await writeFile(shots[1].asset, 'changed original');
+  await assert.rejects(daily.verifyPetRendered(reused, target), /镜头 2/);
+  assert.equal(f.calls.filter(call => call.kind === 'wan').length, 4);
+});
 
 async function installUnsubmittedFixture(f, { failAt = 1, jobPatch = {}, receiptPatch = {}, missingReceipt = false, corruptSnapshot = false, errorCode = 'requires_action' } = {}) {
   f.media.directory = join(f.root, 'media-automation');
@@ -105,6 +183,66 @@ async function interruptedResumeFixture(t, { outcome = 'quota' } = {}) {
     inspect: () => f.pipeline.inspectResume([source], join(f.root, 'outputs'), { runId: 'day-1', settings: f.settings }) };
 }
 
+test('界面确认的镜头续作方式与原终态绑定，证据变化不能重放旧确认', async t => {
+  const f = await interruptedResumeFixture(t, { outcome: 'completed' });
+  const plan = await f.inspect(), before = await f.pipeline.store.read();
+  assert.equal(plan.operation, 'recover');
+  assert.match(plan.checkpoint, /^[a-f0-9]{64}$/);
+  const checkpoint = plan.checkpoint, calls = f.calls.length;
+  const execute = () => f.pipeline.resume([source], join(f.root, 'outputs'), {
+    runId: 'day-1', settings: f.settings, expectedCheckpoint: checkpoint
+  });
+  const original = f.media.inspectWanOutcome;
+  f.media.inspectWanOutcome = async () => {
+    const data = await original();
+    return { ...data, eventEvidence: { ...data.eventEvidence, sha256: 'a'.repeat(64) } };
+  };
+  await assert.rejects(execute(), /重新检查断点/);
+  assert.equal((await f.pipeline.store.read()).revision, before.revision);
+  f.media.inspectWanOutcome = async () => {
+    const data = await original();
+    return { ...data, eventEvidence: { ...data.eventEvidence, originalReceiptSha256: 'a'.repeat(64) } };
+  };
+  await assert.rejects(execute(), /终态证据不一致/);
+  assert.equal((await f.pipeline.store.read()).revision, before.revision);
+  f.media.inspectWanOutcome = async () => ({ ...(await original()), status: 'failed', terminalFailure: true,
+    remoteFailure: { quotaExceeded: true, retryNotBefore: '2026-10-24T01:00:00Z' } });
+  await assert.rejects(execute(), /重新检查断点/);
+  assert.equal((await f.pipeline.store.read()).revision, before.revision);
+  assert.equal(f.calls.length, calls);
+  f.media.inspectWanOutcome = original;
+  const output = await execute();
+  assert.equal(output.generationReceipt.shots.length, 4);
+  assert.equal(f.calls.filter(row => row.kind === 'recover').length, 1);
+  await assert.rejects(execute(), /重新检查断点/);
+  assert.equal(f.calls.filter(row => row.kind === 'recover').length, 1);
+});
+
+for (const outcome of ['completed', 'quota']) {
+  test(`续作意图落盘后原事件证据变化，停止调用媒体执行器（${outcome}）`, async t => {
+    const f = await interruptedResumeFixture(t, { outcome });
+    f.advance('2026-10-27T01:00:01Z');
+    const original = f.media.inspectWanOutcome, calls = f.calls.length;
+    let changed = false;
+    f.media.inspectWanOutcome = async (...args) => {
+      const data = await original(...args);
+      return changed ? { ...data, eventEvidence: { ...data.eventEvidence, sha256: 'f'.repeat(64) } } : data;
+    };
+    const plan = await f.inspect();
+    assert.equal(plan.canResume, true);
+    await assert.rejects(f.pipeline.resume([source], join(f.root, 'outputs'), {
+      runId: 'day-1', settings: f.settings, expectedCheckpoint: plan.checkpoint,
+      onProgress: async () => { changed = true; }
+    }), /终态在续作前发生变化/);
+    assert.equal(f.calls.length, calls);
+    assert.equal(await readFile(f.originalReceiptPath, 'utf8'), f.originalReceiptRaw);
+    const current = (await f.pipeline.store.read()).value.jobs[0];
+    assert.equal(current.status, 'uncertain');
+    assert.deepEqual(current.shots, f.original.shots);
+    assert.deepEqual(JSON.parse(await readFile(current.resumptions[0].originalSnapshot, 'utf8')), f.original);
+  });
+}
+
 test('免费续作在服务证据允许时间前只读等待，到期只新建失败镜头唯一retry和未开始镜头', async t => {
   const f = await interruptedResumeFixture(t), originalShots = structuredClone(f.original.shots), callsBefore = f.calls.length;
   const waiting = await f.inspect(); assert.equal(waiting.status, 'quota_wait'); assert.equal(waiting.canResume, false); assert.equal(waiting.completedShots, 2);
@@ -112,6 +250,9 @@ test('免费续作在服务证据允许时间前只读等待，到期只新建�
   assert.deepEqual((await f.pipeline.store.read()).value.jobs[0], f.original);
   f.advance('2026-10-27T01:00:01Z'); assert.equal((await f.inspect()).canResume, true);
   const result = await f.resume(); assert.equal(result.generationReceipt.shots.length, 4);
+  const studio = await petStudioFields(result);
+  assert.deepEqual(studio.shots.map(row => row.asset), result.generationReceipt.shots.map(shot => shot.asset));
+  assert.ok(studio.shots.every(row => row.reviewStatus === 'pending' && row.referenceImage));
   assert.deepEqual(result.generationReceipt.shots.slice(0, 2), originalShots); assert.equal(f.textCalls.length, 1);
   assert.deepEqual(f.calls.filter(call => call.kind === 'wan').map(call => call.context.task.id), ['pet-day-1-shot-1', 'pet-day-1-shot-2', 'pet-day-1-shot-3', 'pet-day-1-shot-3-retry-1', 'pet-day-1-shot-4']);
   assert.equal(await readFile(f.originalReceiptPath, 'utf8'), f.originalReceiptRaw);
@@ -144,6 +285,102 @@ test('首帧说明兼容旧设置、限定单段长度并拒绝控制字符', ()
   assert.equal(validatePetSettings({ visualBrief: '  两只小猫位于同一房间。  ' }).visualBrief, '两只小猫位于同一房间。');
   assert.equal(validatePetSettings({ visualBrief: '猫'.repeat(1500) }).visualBrief.length, 1500);
   for (const visualBrief of [null, 42, '猫'.repeat(1501), '猫\0猫', '猫\u001b猫', '猫\n猫', '猫\u007f猫']) assert.throws(() => validatePetSettings({ visualBrief }), /首帧画面说明/);
+});
+
+test('逐镜说明保留镜头位置，去重后首帧顺序与真实送入模型的图片相同', async t => {
+  const f = await fixture(t);
+  assert.deepEqual(validatePetSettings({ shotBriefs: ['', ' ', '', ''] }), validatePetSettings());
+  for (const bad of [null, 4, '四镜', [], Array(4), ['a', 'b', 'c', null], ['', '', 'x'.repeat(181), ''],
+    ['x\nt', '', '', ''], ['a', 'b', 'c', 'd', 'e']]) assert.throws(() => validatePetSettings({ shotBriefs: bad }), /四段动作说明/);
+  const shotBriefs = ['  朝镜头伸爪，收回胸前。  ', '', '同时举错爪。', ''];
+  const second = join(f.root, 'second.png');
+  await writeFile(second, 'another frame');
+  const settings = { ...f.settings, shotBriefs, firstFrames: [f.frame, second, f.frame] };
+  const validated = validatePetSettings(settings);
+  assert.deepEqual(petShotSequence(validated), [
+    { shot: 1, firstFrame: 1, nextFirstFrame: 2, movement: '朝镜头伸爪，收回胸前。' },
+    { shot: 2, firstFrame: 2, nextFirstFrame: 1 },
+    { shot: 3, firstFrame: 1, nextFirstFrame: 2, movement: '同时举错爪。' },
+    { shot: 4, firstFrame: 2, nextFirstFrame: null }
+  ]);
+  const result = await f.render({ settings });
+  const [system, payload] = f.textCalls[0].request.body.messages;
+  assert.deepEqual(JSON.parse(payload.content).shotSequence, petShotSequence(validated));
+  assert.doesNotMatch(system.content, /同时举错爪/);
+  assert.ok(!payload.content.includes('second.png'));
+  assert.deepEqual(result.generationReceipt.shots.map(row => row.firstFrameSha256),
+    ['fixture-only-image', 'another frame', 'fixture-only-image', 'another frame'].map(value => hash(value)));
+  await assert.rejects(f.render({ settings: { ...settings, shotBriefs: [...shotBriefs].reverse() } }), /输入已变化/);
+  assert.equal(f.calls.filter(call => call.kind === 'wan').length, 4);
+});
+
+test('固定双猫动作只让本地模型搭配文案，保留四段英文和全部故事，不能靠换标题重复提交', async t => {
+  const f = await fixture(t, { model: 'qwen3-pet:4b' });
+  const settings = { ...f.settings, shotPrompts: kittenDuetPrompts() };
+  const responses = [];
+  f.text.request = async (_, { body }) => {
+    assert.equal(body.think, false);
+    assert.deepEqual(body.format.required, ['title', 'caption', 'sourceUrls']);
+    const inputs = JSON.parse(body.messages[1].content);
+    assert.deepEqual(inputs.titles, body.format.properties.title.enum);
+    assert.deepEqual(inputs.captions, body.format.properties.caption.enum);
+    assert.equal(inputs.story, kittenDuetStory(settings.shotPrompts));
+    assert.match(inputs.story, /橘猫伸爪等着击掌，黑白猫却举起了外侧/);
+    assert.ok(!JSON.stringify(body).includes(f.frame));
+    const text = JSON.stringify({ title: inputs.titles[responses.length], caption: inputs.captions[0], sourceUrls: [source.url] });
+    responses.push(text);
+    return { done: true, model: settings.model, message: { role: 'assistant', content: text } };
+  };
+  const result = await f.render({ settings });
+  const record = JSON.parse(await readFile(result.generationReceipt.path, 'utf8'));
+  assert.equal(record.textResponse.content, responses[0]);
+  assert.equal(Object.hasOwn(JSON.parse(record.textResponse.content), 'shots'), false);
+  assert.equal(record.plan.story, kittenDuetStory(settings.shotPrompts));
+  assert.deepEqual(record.plan.shots.map(s => s.prompt), settings.shotPrompts);
+  assert.deepEqual(f.calls.filter(c => c.kind === 'wan').map(c => c.input.prompt), settings.shotPrompts);
+  assert.deepEqual(await f.render({ settings }), result);
+  assert.equal(responses.length, 1);
+  const changed = structuredClone(settings);
+  changed.shotPrompts[2] += ' The camera remains fixed.';
+  await assert.rejects(f.render({ settings: changed }), /输入已变化/);
+  await assert.rejects(f.render({ runId: 'day-2', settings }), /已有剧情/);
+  assert.notEqual(responses[0], responses[1]);
+  assert.equal(f.calls.filter(c => c.kind === 'wan').length, 4);
+  assert.deepEqual((await petStudioFields(result)).shots.map(s => s.action), settings.shotPrompts);
+});
+
+test('自定义固定提示词由用户决定，模型只能写文案，失败时无视频请求', async t => {
+  const f = await fixture(t);
+  const prompts = kittenDuetPrompts();
+  prompts[2] = plan.shots[2].prompt;
+  const settings = { ...f.settings, shotPrompts: prompts };
+  assert.equal(kittenDuetStory(prompts), '');
+  await assert.rejects(f.render({ settings }), /不得改写镜头/);
+  assert.equal(f.calls.filter(c => c.kind === 'wan').length, 0);
+  const body = f.textCalls[0].request.body;
+  assert.deepEqual(body.format.required, ['title', 'caption', 'story', 'sourceUrls']);
+  assert.deepEqual(JSON.parse(body.messages[1].content).shotSequence.map(s => s.fixedPrompt), prompts);
+  const { shots, ...withoutShots } = plan;
+  f.text.request = async () => ({ done: true, message: { content: JSON.stringify(withoutShots) } });
+  const result = await f.render({ settings, runId: 'custom' });
+  assert.equal(result.title, plan.title);
+  assert.deepEqual(f.calls.filter(c => c.kind === 'wan').map(c => c.input.prompt), prompts);
+});
+
+test('固定分镜的长度、语法、顺序、来源和模板文案均须满足约定', () => {
+  const valid = kittenDuetPrompts();
+  const choice = { title: kittenDuetTitles[0], caption: kittenDuetCaptions[1], sourceUrls: [source.url] };
+  assert.deepEqual(validatePetSettings({ shotPrompts: valid.map(p => ' '+p+'  ') }).shotPrompts, valid);
+  for (const bad of [null, 1, {}, [], valid.slice(1), Array(4), ...[null, {}, '', 'A'.repeat(92), '中文', valid[0]+'\n',
+    valid[0]+' "x"', valid[0]+' foo'.repeat(90), valid[1], 'First shot: '+valid[1]].map(s => [s, ...valid.slice(1)])]) {
+    assert.throws(() => validatePetSettings({ shotPrompts: bad }), /固定提示词|固定动作/);
+  }
+  assert.throws(() => validatePetPlan({ ...choice, story: plan.story }, [source], { shotPrompts: valid }), /改写原故事/);
+  assert.throws(() => validatePetPlan({ ...choice, caption: '橘猫举错了爪，击掌成功！' }, [source], { shotPrompts: valid }), /固定文案/);
+  assert.throws(() => validatePetPlan(choice, [{ ...source, title: choice.title }], { shotPrompts: valid }), /照抄/);
+  assert.throws(() => validatePetPlan({ ...choice, sourceUrls: ['https:\/\/example.test'] }, [source], { shotPrompts: valid }), /未采集/);
+  assert.equal(kittenDuetStory([...valid].reverse()), '');
+  assert.ok(kittenDuetPrompts()[2].includes('outer paw on screen right'));
 });
 
 test('环境检查不调用生成；模型或视频能力缺失时阻止就绪', async t => {
@@ -190,6 +427,10 @@ test('真实模型结构化结果驱动四个独立Wan任务及有声成片，�
   assert.equal(new Set(shots.map(call => call.context.task.id)).size, 4);
   assert.deepEqual(shots.map(call => call.input.prompt), plan.shots.map(shot => shot.prompt));
   assert.equal(f.calls.filter(call => call.stage === 'assemble').length, 1);
+  assert.equal(f.calls.find(call => call.stage === 'assemble').input.fit, 'contain');
+  assert.equal(result.editVerification.comparedFrames, 320);
+  assert.equal(result.generationReceipt.assemblyReport.sha256, hash(await readFile(result.generationReceipt.assemblyReport.path)));
+  assert.match(systemPrompt, /one visible gesture in the opening second/);
   const record = JSON.parse(await readFile(result.generationReceipt.path, 'utf8'));
   assert.equal(record.status, 'completed'); assert.equal(record.runId, 'day-1'); assert.equal(record.shots.length, 4);
   assert.equal(record.assetSha256, hash(await readFile(result.asset)));
@@ -270,6 +511,37 @@ test('同一完成运行只复用同一已核验文件，输入变更和文件�
   await writeFile(first.asset, 'corrupt'); await assert.rejects(f.render(), /哈希发生变化/);
 });
 
+test('完成后所有复用入口重新验证回执、镜头与逐帧报告，异常只阻止复用', async t => {
+  const f = await fixture(t), result = await f.render();
+  const { assemblyReport, shots, path } = result.generationReceipt;
+  const root = join(f.root, 'outputs'), opts = { runId: 'day-1', settings: f.settings };
+  const pipeline = new PetVideoPipeline(f.root, { content: f.content, media: f.media, text: f.text });
+  const inspect = () => pipeline.inspectResume([source], root, opts);
+  const resume = () => pipeline.resume([source], root, opts);
+  const baseline = await pipeline.store.read(), calls = f.calls.length;
+  assert.equal((await inspect()).operation, 'project-completed');
+  assert.deepEqual(await resume(), result);
+  for (const [file, alter] of [
+    [path, () => '{invalid'],
+    [path, data => JSON.stringify({ ...JSON.parse(data), activeShot: 1 })],
+    [assemblyReport.path, data => data + '\n'],
+    [assemblyReport.path, data => JSON.stringify({ ...JSON.parse(data), seconds: 19 })],
+    [shots[1].asset, () => 'changed video bytes']
+  ]) {
+    const original = await readFile(file);
+    await writeFile(file, alter(original));
+    assert.equal((await inspect()).canResume, false);
+    await assert.rejects(resume(), { code: 'requires_action' });
+    await assert.rejects(f.render(), { code: 'requires_action' });
+    await writeFile(file, original);
+  }
+  await assert.rejects(pipeline.render([source], join(f.root, 'elsewhere'), opts), /持久回执/);
+  assert.deepEqual(await pipeline.store.read(), baseline);
+  assert.deepEqual(await resume(), result);
+  assert.equal(f.calls.length, calls);
+  assert.equal(f.textCalls.length, 1);
+});
+
 test('生成未知保存原意图并终止后续镜头，同一运行和新实例都不能重提', async t => {
   const f = await fixture(t, { unknownAt: 2 });
   await assert.rejects(f.render(), error => error.code === 'uncertain');
@@ -326,6 +598,7 @@ test('重复剧情在调用Wan之前拒绝，相同来源仍可生成不同的�
 test('重复视频素材和无声结果不能冒充完整萌宠视频', async t => {
   const f = await fixture(t, { duplicate: true });
   await assert.rejects(f.render(), /镜头内容重复/);
+  assert.equal(f.calls.filter(call => call.kind === 'wan').length, 2);
   assert.equal(f.calls.filter(call => call.stage === 'assemble').length, 0);
   const g = await fixture(t); const command = g.media.command;
   g.media.command = async args => { const value = await command(args); if (args[0].endsWith('assemble.py')) { const out = JSON.parse(value.stdout); out.audioVerification.nonSilent = false; return { stdout: JSON.stringify(out) }; } return value; };
@@ -338,4 +611,62 @@ test('模型错误、伪造来源、重复分镜或配置变更guard阻止任何
   await assert.rejects(f.render(), /没有完成/); assert.equal(f.calls.length, 0);
   const g = await fixture(t); await assert.rejects(g.render({ guard: async () => { throw new Error('authorization changed'); } }), /authorization changed/); assert.equal(g.calls.length, 0);
   await assert.rejects(g.pipeline.render([source], resolve(g.root, '..'), { runId: 'outside', settings: g.settings }), /runtime 内/);
+});
+
+test('序号和标点不能把同一动作变成四镜，受保护的原计划仍可按原记录读取', async t => {
+  const duplicate = { ...plan, shots: ['First shot:', 'Shot Two -', 'Third.', 'Closing scene!'].map((label, i) => ({
+    seconds: 5, prompt: label + ' ' + (i % 2 ? plan.shots[0].prompt.toUpperCase() : plan.shots[0].prompt)
+  })) };
+  assert.throws(() => validatePetPlan(duplicate, [source]), /只改变了序号/);
+  assert.deepEqual(validatePetPlan(duplicate, [source], { savedPlan: true }), duplicate);
+  const f = await fixture(t);
+  f.text.request = async () => ({ done: true, message: { content: JSON.stringify(duplicate) } });
+  await assert.rejects(f.render(), /只改变了序号/);
+  assert.equal(f.calls.length, 0);
+  const { jobs } = (await f.pipeline.store.read()).value;
+  assert.equal(jobs[0].generationStarted, false);
+  assert.equal(jobs[0].textResponse.content, JSON.stringify(duplicate));
+});
+
+test('短片、字符串或缺失时长不能在核实前触发下一镜，重进不会重新生成', async t => {
+  for (const seconds of [4.9, '5', null, undefined, NaN, Infinity]) {
+    const f = await fixture(t), execute = f.media.execute;
+    f.media.execute = async (...args) => {
+      const value = await execute(...args); value.output.media.seconds = seconds; return value;
+    };
+    await assert.rejects(f.render(), error => error.code === 'uncertain' && /五秒/.test(error.message));
+    await assert.rejects(f.render(), /不会重新生成/);
+    assert.equal(f.calls.length, 1);
+    const job = (await f.pipeline.store.read()).value.jobs[0];
+    assert.equal(job.activeShot, 1);
+    assert.equal(job.status, 'uncertain');
+  }
+});
+
+test('成片必须绑定真实文件、每秒音量、时间戳、原片顺序及磁盘报告', async t => {
+  const cases = [
+    [{ omitReport: true }, /缺少本次/],
+    [{ alterReport: out => { out.fit = 'cover'; } }, /完整画幅/],
+    [{ alterReport: out => { out.sourceHashes.reverse(); } }, /源片顺序/],
+    [{ alterReport: out => { out.sha256 = hash('unrelated'); } }, /合成回执/],
+    [{ alterReport: out => { delete out.seconds; } }, /二十秒/],
+    [{ alterReport: out => { out.sourceVideos[1].timing.passed = false; } }, /逐帧/],
+    [{ alterReport: out => { out.video.timing.checkedFrames = 319; } }, /逐帧/],
+    [{ alterReport: out => { out.audioVerification.rmsDbBySecond[6] = -80; } }, /有声/],
+    [{ alterReport: out => { out.audioVerification.clippedFraction = .05; } }, /有声/],
+    [{ alterReport: out => { out.motionVerification.shots[3].sampleCount = 79; } }, /运动/],
+    [{ alterReport: out => { out.editVerification.shots[1].nearestSourceShot = 3; } }, /逐帧/],
+    [{ alterReport: out => { out.editVerification.shots[1].maxError = 8; } }, /逐帧/],
+    [{ alterReport: async (_, input) => writeFile(input.clips[2], 'changed') }, /镜头 3 的文件/]
+  ];
+  for (const [override, expected] of cases) {
+    const f = await fixture(t, override);
+    await assert.rejects(f.render(), expected);
+    const job = (await f.pipeline.store.read()).value.jobs[0];
+    assert.equal(job.status, 'failed');
+    assert.equal(job.result, undefined);
+    assert.equal(job.shots.length, 4);
+    await assert.rejects(f.render(), /不会重新生成/);
+    assert.equal(f.calls.filter(call => call.kind === 'wan').length, 4);
+  }
 });

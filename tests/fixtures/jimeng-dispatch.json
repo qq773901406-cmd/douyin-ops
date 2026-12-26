@@ -1,0 +1,140 @@
+{
+  "intent": {
+    "runId": "test-check-only",
+    "intentId": "intent-4",
+    "session": "private-session",
+    "tabId": 7,
+    "createdAt": "2026-10-29T12:01:00Z",
+    "purchase": false,
+    "freeGiftCreditsBefore": 35,
+    "rechargeCreditsBefore": 2,
+    "subscriptionCreditsBefore": 3,
+    "displayedCreditCost": 25
+  },
+  "receipt": {
+    "runId": "test-check-only",
+    "intentId": "intent-4",
+    "shot": 4,
+    "status": "not-dispatched",
+    "accepted": false,
+    "providerAccepted": false,
+    "submissionAttemptsThisCheck": 0,
+    "freeGiftCreditsCharged": 0,
+    "freeGiftCreditsBefore": 35,
+    "freeGiftCreditsAfter": 35,
+    "subscriptionCredits": 3,
+    "rechargeCredits": 2,
+    "closingTotalCredits": 40,
+    "freshCreditBreakdown": true,
+    "observedAt": "2026-10-29T12:04:00Z",
+    "locatorCommands": 2
+  },
+  "records": {
+    "firstLocator": {
+      "exit_code": 1,
+      "data": {
+        "tab_id": 7,
+        "effect_state": "none",
+        "reason": "element_not_visible"
+      }
+    },
+    "secondLocator": {
+      "exit_code": 1,
+      "data": {
+        "tab_id": 7,
+        "effect_state": "none",
+        "reason": "element_not_visible"
+      }
+    },
+    "sessionStop": {
+      "checkedAt": "2026-10-29T12:03:00Z",
+      "session_id": "private-session",
+      "closed": true,
+      "stopped": ["private-session"]
+    },
+    "userDecisionEvidence": {
+      "at": "2026-10-29T12:03:13Z",
+      "intentId": "intent-4",
+      "runId": "test-check-only",
+      "claimedSession": "private-session",
+      "userClicked": false,
+      "manualHandoffOccurred": false
+    },
+    "pageEvidence": {
+      "runId": "test-check-only",
+      "intentId": "intent-4",
+      "session": "private-session",
+      "tabId": 7,
+      "recordedAt": "2026-10-29T12:02:10Z",
+      "historyMatchesShot4": false,
+      "visibleQueueOrRunning": false,
+      "visibleBalance": 40
+    },
+    "creditEvidence": {
+      "at": "2026-10-29T12:02:11Z",
+      "gift": 35,
+      "recharge": 2,
+      "subscription": 3,
+      "detectedTotal": 40
+    }
+  },
+  "conflicts": [
+    ["receipt",{"locatorCommands":1}],
+    ["receipt",{"closingTotalCredits":35}],
+    ["receipt",{"freshCreditBreakdown":false}],
+    ["receipt",{"freeGiftCreditsAfter":null}],
+    ["receipt",{"accepted":true}],
+    ["receipt",{"subscriptionCredits":4}],
+    ["receipt",{"providerAccepted":true}],
+    ["receipt",{"submissionAttemptsThisCheck":1}],
+    ["receipt",{"rechargeCredits":0}],
+    ["receipt",{"freeGiftCreditsCharged":1}],
+    ["receipt",{"observedAt":"2026-10-29T12:01:05Z"}],
+    ["secondLocator",{"data":{"tab_id":9,"effect_state":"none"}}],
+    ["rawResult",{"exit":0}],
+    ["rawResult",{"output":"{\"exit_code\":1,\"data\":{\"tab_id\":7,\"effect_state\":\"unknown\"}}"}],
+    ["userDecisionEvidence",{"intentId":"another-intent"}],
+    ["userDecisionEvidence",{"runId":"another-run"}],
+    ["userDecisionEvidence",{"userClicked":true}],
+    ["userDecisionEvidence",{"manualHandoffOccurred":true}],
+    ["userDecisionEvidence",{"claimedSession":"foreign-session"}],
+    ["pageEvidence",{"recordedAt":"2026-10-29T12:00:00Z"}],
+    ["pageEvidence",{"tabId":8}],
+    ["pageEvidence",{"session":"another-session"}],
+    ["pageEvidence",{"historyMatchesShot4":true}],
+    ["pageEvidence",{"visibleQueueOrRunning":true}],
+    ["pageEvidence",{"visibleBalance":39}],
+    ["pageEvidence",{"originalRunId":"foreign"}],
+    ["creditEvidence",{"gift":10}],
+    ["creditEvidence",{"detectedTotal":45}],
+    ["creditEvidence",{"at":"2026-10-30T20:00:00Z"}],
+    ["creditEvidence",{"subscription":0,"recharge":5}],
+    ["intent",{"purchase":true}],
+    ["intent",{"freeGiftCreditsBefore":10}],
+    ["receipt",{"clickSource":"operator"}],
+    ["receipt",{"taskId":"actual-task"}],
+    ["receipt",{"creditsSpent":7}],
+    ["receipt",{"creditsSpent":false}],
+    ["receipt",{"observedAt":"2026-10-29T12:04:00"}],
+    ["receipt",{"observedAt":"2026-10-29T12:04:00+00:00:30"}],
+    ["secondLocator",{"exit_code":0}],
+    ["secondLocator",{"success":true}],
+    ["secondLocator",{"ok":true}],
+    ["secondLocator",{"complete":false}],
+    ["secondLocator",{"partial":true}],
+    ["secondLocator",{"truncated":true}],
+    ["secondLocator",{"data":{"tab_id":7,"effect_state":"none","clicked":true}}],
+    ["secondLocator",{"data":{"tab_id":7,"effect_state":"none","session_id":"foreign"}}],
+    ["secondLocator",{"data":{"tab_id":7,"effect_state":"none","has_more":true}}],
+    ["sessionStop",{"session_id":"another"}],
+    ["sessionStop",{"closed":false}],
+    ["sessionStop",{"stopped":["other"]}],
+    ["sessionStop",{"checkedAt":"2026-10-29T12:00:01Z"}],
+    ["pageEvidence",{"shot":3}],
+    ["userDecisionEvidence",{"shot":3}],
+    ["intent",{"displayedCreditCost":-1}],
+    ["intent",{"firstFrameOnly":false}],
+    ["intent",{"priorShot4ConfirmedUnaccepted":false}],
+    ["intent",{"priorSubmissionCount":7}]
+  ]
+}

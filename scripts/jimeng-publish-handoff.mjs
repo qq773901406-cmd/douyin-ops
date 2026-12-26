@@ -12,11 +12,20 @@ node scripts/jimeng-publish-handoff.mjs enqueue --manifest <完整路径.json>
 enqueue 不执行网页发布；真实提交仍由 AutomationService / DouyinPublisher 负责。`;
 
 try {
-  const { values, positionals } = parseArgs({ allowPositionals: true, options: { manifest: { type: 'string' }, 'base-url': { type: 'string' }, help: { type: 'boolean' } } });
+  const { values, positionals, tokens } = parseArgs({ allowPositionals: true, tokens:true, options: { manifest: { type: 'string' }, 'base-url': { type: 'string' }, help: { type: 'boolean' } } });
+  const options = tokens.filter(token => token.kind === 'option');
+  if (new Set(options.map(token=>token.name)).size !== options.length ||
+      options.some(token=>token.value!==undefined && !token.value.trim()))
+    throw new Error('参数不能重复或为空，请确认本次唯一的发布清单和工作台。');
   if (values.help) console.log(help);
   else {
-    if (!values.manifest || positionals.length > 1) throw new Error('需要 --manifest <完整路径.json>；使用 --help 查看说明。');
-    const result = await handoff(await readJson(values.manifest), { command: positionals[0] || 'inspect', ...(values['base-url'] ? { baseURL: values['base-url'] } : {}) });
+    if (!values.manifest || !/\.json$/i.test(values.manifest) || positionals.length > 1 ||
+        positionals.length && !['inspect','enqueue'].includes(positionals[0]))
+      throw new Error('请使用 inspect 或 enqueue 并指定 --manifest <完整路径.json>。');
+    const result = await handoff(await readJson(values.manifest), {
+      command:positionals[0] || 'inspect', manifestPath:values.manifest,
+      ...(values['base-url'] ? { baseURL:values['base-url'] } : {})
+    });
     console.log(JSON.stringify(result, null, 2));
   }
 } catch (problem) {

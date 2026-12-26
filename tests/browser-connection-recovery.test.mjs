@@ -1,9 +1,32 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { planBrowserConnectionRecovery, createBrowserConnectionRecovery } from '../lib/browser-connection-recovery.mjs';
+import { browserHealth } from '../lib/background-service-policy.mjs';
 
 const emptyStatus = () => ({ pid: 42, browsers: [], sessions: [], version_skew_browsers: [] });
 const disconnected = (extra = {}) => ({ health: { state: 'healthy', pid: 42 }, status: emptyStatus(), launchConfigured: true, now: 1_000_000, ...extra });
+
+test('后台与工作台一致拒绝错误、重复及不完整的连接状态，不能发起恢复', () => {
+  const browser = { instance_id: 'selected' }, session = { session_id: 'active' };
+  for (const extra of [
+    { ok: false }, { success: false }, { error: 'incomplete' }, { pid: 2147483648 },
+    { browsers: [browser, browser] }, { browsers: [{ instance_id: '--all' }] },
+    { browsers: [{ ...browser, unresponsive: 'false' }] }, { browsers: [null] },
+    { browsers: [browser], sessions: [session, session] },
+    { browsers: [browser], sessions: [{ ...session, browser_instance_id: ' ' }] },
+    { version_skew_browsers: {} }, { sessions: undefined },
+  ]) {
+    const status = { ...emptyStatus(), ...extra };
+    const health = browserHealth(status);
+    assert.equal(health.state, 'unknown');
+    assert.notEqual(health.recoverable, true);
+    const plan = planBrowserConnectionRecovery(disconnected({ previous: { disconnectedSince: 0 }, status }));
+    assert.equal(plan.action, null);
+    assert.deepEqual(plan.state.connectedBrowserIds, []);
+  }
+  const changed = planBrowserConnectionRecovery(disconnected({ previous: { disconnectedSince: 0 }, status: { ...emptyStatus(), pid: 43 } }));
+  assert.equal(changed.action, null);
+});
 
 test('断线等待后仅启动一次，持久记录在宿主重启后仍阻止重复开窗', () => {
   const first = planBrowserConnectionRecovery(disconnected());

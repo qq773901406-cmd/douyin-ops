@@ -80,15 +80,21 @@ function coastHero(c,run){
 }
 function coastActions(c,active){
   const open=(label,css='primary')=>button('open',label,css,c.runId);
+  const link=c.comparisonAction;
+  const compare=c.canCompare?button('gf-coast-compare',icon('plus',15)+'制作对比番外',''):
+    link?.runId?button('open',esc(link.label),'',link.runId):'';
+  const behind=c.makingAction;
+  const comparison=compare+(behind?.ready?button('gf-coast-making',icon('plus',15)+'制作幕后',''):
+    behind?.runId?button('open',esc(behind.label),'',behind.runId):'');
   switch(c.stage){
     case 'ready':return active?button('open','查看创作进度','primary',active.id)
       :button('gf-create',icon('plus',16)+'制作第 '+c.episode+' 集','primary');
     case 'review':return open('审阅本集'+icon('arrow',15));
     case 'shelved':return open('查看暂存稿');
     case 'uncertain':return open(active?.id===c.runId?'查看创作进度':'核对收稿记录');
-    case 'bind':return button('gf-coast-bind','绑定抖音作品','primary')+open('查看本集','');
+    case 'bind':return button('gf-coast-bind','绑定抖音作品','primary')+open('查看本集','')+comparison;
     case 'voting':return button('gf-coast-sync',icon('refresh',15)+'刷新评论',canClose(c)?'':'primary')
-      +(canClose(c)?button('gf-coast-close','确认结票','primary'):'');
+      +(canClose(c)?button('gf-coast-close','确认结票','primary'):comparison);
     case 'finished':return c.runId?open('查看收官稿'):'';
     default:return '';
   }
@@ -220,13 +226,28 @@ function candidateTime(value){
   if(/^\d{1,13}$/.test(value))value=Number(value)*(Number(value)<1e12?1000:1);
   return displayTime(value||null);
 }
+// Only the video ID leaves this page. Do not follow pasted links or forward
+// share parameters, short URLs, account URLs, or identifiers parsed as floats.
+export function coastWorkId(value){
+  if(typeof value!=='string'||value.length>2048)return '';
+  const raw=value.trim();
+  const id=/^[1-9]\d{5,18}$/.test(raw)?raw:
+    /^https:\/\/(?:www\.)?douyin\.com\/video\/([1-9]\d{5,18})\/?(?:[?#][^\s\\]*)?$/i.exec(raw)?.[1];
+  return id && BigInt(id)<=9223372036854775807n?id:'';
+}
+const workHelp='请填写作品数字 ID 或完整的抖音视频链接。短链接请改用上方查找。';
 function wireCandidateSearch(dlg,runId,revision){
   const search=dlg.querySelector('[data-find-works]'),list=dlg.querySelector('[data-work-list]');
   const hint=dlg.querySelector('[data-work-hint]'),work=dlg.querySelector('[name="workId"]');
   const controller=new AbortController();
   dlg.addEventListener('close',()=>controller.abort(),{once:true});
+  const parsed=dlg.querySelector('[data-episode-id]');
   const mark=()=>{
-    for(const choice of list.querySelectorAll('[data-work]'))choice.setAttribute('aria-pressed',String(choice.dataset.work===work.value.trim()));
+    const id=coastWorkId(work.value);
+    const invalid=work.value.trim()&&!id;
+    work.setCustomValidity?.(invalid?workHelp:'');
+    if(parsed)parsed.textContent=invalid?workHelp:id?'将核对作品 '+id+'，请确认已公开。':'仅提取编号，不访问粘贴的链接。';
+    for(const choice of list.querySelectorAll('[data-work]'))choice.setAttribute('aria-pressed',String(choice.dataset.work===id));
   };
   work.addEventListener('input',mark);
   list.onclick=event=>{
@@ -279,6 +300,12 @@ export function growthClick({action,value,s,formDialog,submit,dialog,notify}){
     }
     if(!c.selected||!c.runId)return;
     const runId=c.runId;
+    if(action==='gf-coast-making'&&c.makingAction?.ready){
+      void submit('run',{makingFor:runId},'已开始录制本集制作幕后，仅生成本地待审稿');return;
+    }
+    if(action==='gf-coast-compare'&&c.canCompare){
+      void submit('run',{comparisonFor:runId},'已开始制作本地番外，正片和计票保持不变');return;
+    }
     if(action==='gf-coast-bind'&&c.stage==='bind'){
       const dlg=formDialog('绑定第 '+c.episode+' 集的抖音作品',`<p>请在「${esc(s.account)}」实际发布后查找作品，或手动填写 ID。作品标题应同时包含「落日海岸」「${esc(c.options[0])}」「${esc(c.options[1])}」。</p>
         <section class="gf-find-works">
@@ -286,9 +313,19 @@ export function growthClick({action,value,s,formDialog,submit,dialog,notify}){
           <small data-work-hint role="status">只读查询最近 3 页作品，点选后仍需确认。</small>
           <div class="gf-work-list" data-work-list></div>
         </section>
-        <label>抖音作品数字 ID<input name="workId" type="text" autocomplete="off" inputmode="numeric" pattern="[1-9][0-9]{5,18}" maxlength="19" required title="请输入 6 至 19 位数字，不要粘贴链接"></label>
+        <label>抖音作品链接或数字 ID<input name="workId" type="text" autocomplete="off" spellcheck="false" maxlength="2048" required
+          aria-describedby="episode-id-hint" placeholder="https://www.douyin.com/video/… 或作品 ID"></label>
+        <small data-episode-id role="status" id="episode-id-hint">仅提取编号，不访问粘贴的链接。</small>
         <p>绑定后可读取这条作品的评论。不会投稿、回复评论或代替观众投票。</p>`,
-        '核对并绑定',(d,dlg)=>submit('growth',{action:'coast-bind',runId,workId:d.get('workId').trim()},'已绑定投票作品',dlg));
+        '核对并绑定',(d,dlg)=>{
+          const workId=coastWorkId(d.get('workId'));
+          if(!workId){
+            const error=dlg.querySelector('[data-ap-error]');
+            if(error)error.textContent=workHelp;
+            return;
+          }
+          return submit('growth',{action:'coast-bind',runId,workId},'已绑定投票作品',dlg);
+        });
       if(dlg)wireCandidateSearch(dlg,runId,s.revision);
       return;
     }

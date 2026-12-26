@@ -58,16 +58,29 @@ export function buildChoices({growth:g,strategy={},signals,profile,now}){
     const e=g.upcoming[0];
     add({kind:'series',source:'系列续作',title:e.title,hook:e.hook,series:g.series.name,reason:'沿用「'+g.series.name+'」第 '+e.episode+' 集，兑现上集预告。',episodeKey:episodeKey(g)});
   }
-  for(const r of signals.recommendations.slice(0,3))add({source:'吸粉表现',title:'换个场景再试 · '+clean(r.title,42),series:r.series,reason:r.reason});
+  // Keep one angle per measured work. A large reach spike can overlap a
+  // follower signal and the interaction sample from that very same video.
+  const featured=new Set();
+  for(const r of signals.recommendations.slice(0,3)){
+    if(r.workId)featured.add(r.workId);
+    add({source:'吸粉表现',title:'换个场景再试 · '+clean(r.title,42),series:r.series,reason:r.reason});
+  }
   if(Date.parse(profile.commentsAt)>now-7*DAY)for(const r of profile.demands.slice(0,4))add({source:'评论需求',title:'回应观众 · '+r.topic,reason:'近期本人作品中有 '+r.count+' 位观众提出这个需求。',hook:'有人问到“'+clean(r.topic,25)+'”，这次直接演示。'});
-  for(const r of signals.breakouts.slice(0,3))add({source:'播放突增',title:'拆解开场 · '+clean(r.title,45),series:r.series,reason:r.reason});
+  for(const r of signals.breakouts.filter(row=>!featured.has(row.workId)).slice(0,3)){
+    if(r.workId)featured.add(r.workId);
+    add({source:'播放突增',title:(r.conversionGap?'预告下一期':'拆解开场')+' · '+clean(r.title,45),series:r.series,reason:r.reason,
+      ...(r.conversionGap?{focus:'ending',hook:'沿用原作开场节奏，直接展示看点。只改结尾，用一句话预告下期要解决的具体问题，不许诺日期或结果。',
+        test:'只改片尾，明确下一期的内容和看点。发布后用同一时间窗口的每千播放吸粉对照原作，记录 24 和 72 小时的数据。'}:{})});
+  }
   if(g.coast?.selected&&g.coast.options?.length===2){
     const [a,b]=g.coast.options;
+    const compare=g.coast.comparisonAction||{label:'查看连载',detail:'正片收稿后，如果仍在等待投票，可以手动制作本集番外。'};
     add({source:'连载番外',title:a+'和'+b+'，差别在哪一秒？',series:g.series.name,
-      reason:'同一段操作对照两种选项，给第一次看到连载的人一个投票理由。番外不改变正片票数。',
-      hook:'同一段操作，换成'+a+'和'+b+'会怎样？'});
-    add({source:'制作幕后',title:'这条海岸公路，是怎么从草图变成赛道的？',series:g.series.name,
-      reason:'用本地赛道和制作过程讲清一个变化，片尾引导观众回到本集选择'+g.coast.kind+'。'});
+      reason:compare.detail,followup:compare,
+      hook:'跑到同一里程，看看'+a+'和'+b+'差在哪。'});
+    const making=g.coast.makingAction||{label:'查看连载',detail:'正片收稿后，可以用同一条赛道制作幕后短片。'};
+    add({source:'制作幕后',title:'一条线，怎么变成能开的赛道？',series:g.series.name,
+      reason:making.detail,followup:making,hook:'开头一半是线框，一半是游戏画面。'});
   }
   if(Date.parse(profile.trendsAt)>now-2*DAY)for(const r of profile.trends.slice(0,4)){
     const example=clean(r.topic,45);
@@ -75,7 +88,7 @@ export function buildChoices({growth:g,strategy={},signals,profile,now}){
     add({source:'公开搜索',title:clean(profile.keyword,20)+' · '+['先展示结果，再倒推过程','同一场景试两种做法','把最难的一步慢放','实测一个常见误区'][profile.trends.indexOf(r)%4],
       reason:'参考「'+example+'」的选题结构，使用自己的素材与实测。',exampleId:r.workId});
   }
-  const interactions=(profile.works||[]).filter(w=>w.title&&w.latest?.comments!=null&&w.latest?.shares!=null&&
+  const interactions=(profile.works||[]).filter(w=>!featured.has(w.workId)&&w.title&&w.latest?.comments!=null&&w.latest?.shares!=null&&
     w.latest.comments+w.latest.shares>0&&now-Date.parse(w.latest.observedAt)<7*DAY)
     .sort((a,b)=>b.latest.comments+b.latest.shares-a.latest.comments-a.latest.shares);
   if(interactions.length){
@@ -109,9 +122,9 @@ export async function makeDecision({choices,growth,config,brain,now,signal}){
       alternatives:alternatives.map(({title,reason,source})=>({title,reason,source})),week,config,signal});
   }catch{ /* show a labelled local fallback, never synthetic observations */ }
   const model=pick&&pool[pick.index], row=model||choices[0];
-  const hook=model&&!/审稿|发布计划|收稿|工作台|编辑|策划|预告片/.test(pick.hook)&&
+  const hook=row.focus!=='ending'&&model&&!/审稿|发布计划|收稿|工作台|编辑|策划|预告片/.test(pick.hook)&&
     (row.options||[]).every(x=>pick.hook.includes(x))?pick.hook:row.hook;
-  const test=model&&/吸粉|关注/.test(pick.test)&&/24|72/.test(pick.test)&&
+  const test=row.focus!=='ending'&&model&&/吸粉|关注/.test(pick.test)&&/24|72/.test(pick.test)&&
     (!row.options?.length||!/[「“‘《]|改为|换成/.test(pick.test)||row.options.every(x=>pick.test.includes(x)))?
     pick.test:row.test;
   const followup=model&&alternatives[pick.next];

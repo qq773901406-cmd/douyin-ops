@@ -259,7 +259,9 @@ test('个人作品 DOM 仅采集已观察列表里的可见段落和作品链接
     },
     getComputedStyle: () => ({ visibility: 'visible', display: 'block' }), location: { href: preview.url },
   });
-  assert.deepEqual(selectors, ['ul[data-e2e="scroll-list"] a[href]']);
+  assert.equal(selectors[0], 'ul[data-e2e="scroll-list"] a[href]');
+  assert.match(selectors[1], /captcha/);
+  assert.equal(selectors.length, 2);
   assert.equal(result.items.length, 1);
   assert.equal(result.items[0].title, card.title);
   assert.equal(result.accountIds[0], target.accountId);

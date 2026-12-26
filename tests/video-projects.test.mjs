@@ -1,6 +1,9 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { newVideo, newShot, copyVideo, validateVideo, videoPrompt, videoQuality } from '../workbuddy/connector/lib/video-projects.mjs';
+import { saveVideoEdit, studioDraft } from '../workbuddy/connector/lib/video-projects.mjs';
+import { normalizeState } from '../workbuddy/connector/lib/workspace-model.mjs';
+import { moveToTrash, restoreTrash } from '../workbuddy/connector/lib/workspace-actions.mjs';
+import { newVideo, newShot, copyVideo, validateVideo, videoPrompt, videoQuality, shotPrompt, shotBoundary, resetChangedCuts, petBriefsFromVideo } from '../workbuddy/connector/lib/video-projects.mjs';
 
 const legacyVideo = () => ({
   id: 'existing-video', title: '已经完成的小猫视频', subject: '橘白小猫', setting: '客厅',
@@ -46,6 +49,56 @@ test('legacy completed projects retain all existing fields and receive stable op
   assert.equal(videoQuality(normalized).readyForAssembly, false);
 });
 
+test('视频项目回读、回收站和修改标题保留制作凭据，换片或复制不转移原验收', () => {
+  const record = { ...legacyVideo(), aiGenerated:true, sourceProductionId:'run1',
+    generationReceipt:{ runId:'run1', shots:[{id:'shot-1'}] }, audioVerification:{ nonSilent:true },
+    motionVerification:{ checked:true }, editVerification:{ cuts:4 } };
+  const workspace = normalizeState({ videos:[record] });
+  const trash = moveToTrash(workspace,'videos',record.id);
+  const saved = normalizeState(structuredClone(workspace));
+  restoreTrash(saved,trash.id);
+  const [original] = saved.videos;
+  assert.equal(original.contentDeclaration,'ai-generated');
+  assert.equal(original.sourceProductionId,'run1');
+  assert.deepEqual(original.generationReceipt,record.generationReceipt);
+  const input = { ...original, title:'编辑后', aiGenerated:false, contentDeclaration:'', generationReceipt:{ shots:[] } };
+  const updated = saveVideoEdit(input,original);
+  assert.equal(updated.aiGenerated,true);
+  assert.equal(updated.contentDeclaration,'ai-generated');
+  assert.deepEqual(updated.generationReceipt,record.generationReceipt);
+  assert.notEqual(updated.generationReceipt,original.generationReceipt);
+  const edited = saveVideoEdit({ ...input, asset:'other.mp4' }, original);
+  for (const copy of [edited, copyVideo(original), saveVideoEdit({ ...original, id:'new-id' },original)]) {
+    for (const key of ['sourceProductionId','generationReceipt','audioVerification','motionVerification','editVerification'])
+      assert.equal(copy[key],undefined,key);
+    assert.equal(copy.aiGenerated,true);
+  }
+  assert.equal(saveVideoEdit({ ...record, generationReceipt:{ forged:true } }).generationReceipt,undefined);
+});
+
+test('成片转草稿带上声明，有历史稿件、回收站记录或每日生产归属时不能另建同源稿件', () => {
+  const original = { ...legacyVideo(), sourceMediaTaskId:'example-task', contentDeclaration:'ai-generated' };
+  const state = normalizeState({ videos:[original] });
+  const { draft, existing } = studioDraft(original,state);
+  assert.equal(existing,false);
+  assert.equal(draft.aiGenerated,true);
+  assert.equal(draft.contentDeclaration,'ai-generated');
+  assert.equal(draft.sourceMediaTaskId,'example-task');
+  assert.equal(draft.sourceVideoId,original.id);
+  state.drafts.push(draft);
+  const linked = studioDraft({ ...original, asset:'updated.mp4' },state);
+  assert.equal(linked.changed,true);
+  assert.equal(linked.draft,draft);
+  assert.equal(linked.draft.asset,original.asset);
+  assert.ok(studioDraft(original,state).existing);
+  const trash = moveToTrash(state,'drafts',draft.id);
+  assert.throws(() => studioDraft(original,state), /回收站/);
+  restoreTrash(state, trash.id);
+  state.drafts.push({ ...draft, id:'other' });
+  assert.throws(() => studioDraft(original,state), /多份/);
+  assert.throws(() => studioDraft({ ...original, sourceProductionId:'r' },{drafts:[]}),/每日生产/);
+});
+
 test('kitten template binds five separate actions to continuous explicit states', () => {
   const project = validateVideo(newVideo('kitten'));
   assert.equal(project.shots.length, 5);
@@ -67,6 +120,98 @@ test('legacy id migration avoids identifiers already used by a newer shot', () =
   assert.equal(normalized.shots[0].id, 'legacy-shot-2');
   assert.notEqual(normalized.shots[1].id, normalized.shots[0].id);
   assert.deepEqual(validateVideo(normalized), normalized);
+});
+
+test('two kittens have four independent five-second beats with matching handoffs, no simulated assets or approvals', () => {
+  const project = validateVideo(newVideo('kitten-duet'));
+  assert.equal(project.budget, 'free');
+  assert.equal(project.ratio, '9:16');
+  assert.deepEqual(project.shots.map(shot => shot.seconds), [5, 5, 5, 5]);
+  assert.equal(new Set(project.shots.map(shot => shot.action)).size, 4);
+  assert.equal(new Set(project.shots.map(shot => shot.id)).size, 4);
+  assert.equal(shotBoundary(project.shots, 0), null);
+  for (const [i, shot] of project.shots.entries()) {
+    assert.ok(!shot.asset && !shot.referenceImage && shot.reviewStatus === 'pending');
+    if (i) assert.equal(shotBoundary(project.shots, i).status, 'match');
+    for (const key of ['subject', 'setting', 'visualIdentity']) assert.ok(shotPrompt(project, i).includes(project[key]));
+  }
+  assert.equal(videoQuality(project).readyForAssembly, false);
+  project.shots[1].startState = ' ';
+  assert.equal(shotBoundary(project.shots, 1).status, 'missing');
+  project.shots[1].startState = '橘猫在右侧';
+  assert.equal(shotBoundary(project.shots, 1).status, 'check');
+});
+
+test('single-shot prompts only include the selected performance and visual constraints', () => {
+  const project = readyVideo(), shot = project.shots[2];
+  project.notes = 'private note';
+  project.provider = 'local vendor';
+  project.shots[0].action = '';
+  const original = structuredClone(project);
+  const text = shotPrompt(project, 2);
+  assert.match(text, /^4 秒，9:16，一镜到底/);
+  for (const key of ['action', 'camera', 'startState', 'endState']) assert.ok(text.includes(shot[key]));
+  for (const value of [shot.id, shot.reviewNotes, project.notes, project.provider, 'D:/', 'https:', project.shots[4].action]) assert.ok(!text.includes(value));
+  assert.deepEqual(project, original);
+  for (const i of [-1, 10, 0.5, '1']) assert.throws(() => shotPrompt(project, i), /已有分镜/);
+  assert.throws(() => shotPrompt(project, 0), /填写本镜动作/);
+  shot.seconds = '4.5';
+  assert.throws(() => shotPrompt(project, 2), /时长/);
+  shot.seconds = '5'; project.ratio = 'unspecified';
+  assert.throws(() => shotPrompt(project, 2), /画幅/);
+});
+
+test('daily pet action transfer keeps four separate beats and rejects paths and unsuitable scripts', () => {
+  const project = newVideo('kitten-duet');
+  assert.deepEqual(petBriefsFromVideo(project), project.shots.map(shot => shot.action));
+  assert.match(project.shots[2].endState, /外侧前爪/);
+  assert.match(project.shots[3].startState, /外侧前爪/);
+  assert.throws(() => petBriefsFromVideo(newVideo('kitten')), /四个镜头/);
+  for (const bad of ['', 'a'.repeat(181), 'a\0', '看 https://example.org/clip', '读 C:\\desk\\cat.png', 'file:///mnt/clip']) {
+    project.shots[1].action = bad;
+    assert.throws(() => petBriefsFromVideo(project), /镜头 2/);
+  }
+  project.shots[1].action = '  一只猫\n跳到同伴身旁  ';
+  assert.equal(petBriefsFromVideo(project)[1], '一只猫 跳到同伴身旁');
+});
+
+test('using a repeated path blocks assembly readiness while preserving case-sensitive URL paths', () => {
+  const project = readyVideo();
+  project.shots[2].asset = '  d:\\RENDERS\\SHoT-0.MP4 ';
+  project.shots[3].asset = 'https://example.org/cats/A.mp4';
+  project.shots[4].asset = 'https://example.org/cats/a.mp4';
+  const quality = videoQuality(project);
+  assert.equal(quality.readyForAssembly, false);
+  assert.equal(quality.issues.length, 1);
+  assert.equal(quality.issues[0].code, 'reused-asset');
+  assert.equal(quality.issues[0].shotIndex, 2);
+  assert.match(quality.issues[0].message, /分镜 1 /);
+  project.shots[2].asset = project.shots[3].asset;
+  assert.equal(videoQuality(project).issues[0].shotIndex, 3);
+});
+
+test('changes to cut order and end frame invalidate only affected approvals without erasing evidence', () => {
+  const original = readyVideo().shots;
+  const swapped = structuredClone(original);
+  [swapped[1], swapped[2]] = [swapped[2], swapped[1]];
+  assert.deepEqual(resetChangedCuts(original, swapped), [1, 2, 3]);
+  assert.deepEqual(swapped.map(s => s.reviewStatus), ['approved', 'pending', 'pending', 'pending', 'approved']);
+  for (const shot of swapped) {
+    const source = original.find(s => s.id === shot.id);
+    assert.equal(shot.reviewNotes, source.reviewNotes);
+    assert.equal(shot.asset, source.asset);
+  }
+  const removed = structuredClone(original).slice(1);
+  assert.deepEqual(resetChangedCuts(original, removed), [0]);
+  const edits = structuredClone(original);
+  edits[0].endState += '   ';
+  edits[1].asset = 'new.mp4';
+  edits[2].seconds = 6;
+  edits[3].reviewStatus = 'rejected';
+  edits[3].endState = '回头';
+  assert.deepEqual(resetChangedCuts(original, edits), [2, 4]);
+  assert.equal(edits[3].reviewStatus, 'rejected');
+  assert.deepEqual(resetChangedCuts(original, edits), []);
 });
 
 test('copying a project keeps references and planned states while resetting every generated result', () => {

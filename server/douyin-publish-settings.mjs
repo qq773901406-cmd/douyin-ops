@@ -26,7 +26,7 @@ export function inspectPublishSettingsDOM() {
     const image = background && one(nodes(background, 'img'));
     covers[name] = { entry: selector(surface), saved: !!background && ![...background.classList].some(name => name.startsWith('filter-')) && editLabels.length === 1 && !!image?.complete && image.naturalWidth > 0 };
   }
-  const dialogs = nodes(document, '[role="dialog"]');
+  const dialogs = [...nodes(document, '[role="dialog"]'), ...nodes(document, 'dialog').filter(el => el.getAttribute('role') !== 'dialog')];
   const coverEditors = dialogs.filter(el => nodes(el, 'div[class*="steps-"]').length === 1);
   const editor = one(coverEditors);
   const prompts = dialogs.filter(el => text(el).includes('设置横封面获更多流量'));
@@ -41,21 +41,32 @@ export function inspectPublishSettingsDOM() {
     horizontal: selector(button(editor, '设置横封面'))
   } : null;
   const declarationEntry = one(nodes(document, 'div[class*="selectText-"]'));
-  const repost = one(nodes(document, 'label').filter(el => text(el) === '内容为转载信息'));
-  const external = one(nodes(document, 'label').filter(el => text(el) === '取材站外'));
-  const ai = one(nodes(document, 'label').filter(el => ['内容由AI生成', '内容由 AI 生成', '包含AI生成内容', '包含 AI 生成内容'].includes(text(el))));
+  const aiLabels = ['内容由AI生成', '内容由 AI 生成', '包含AI生成内容', '包含 AI 生成内容'];
+  // The declaration can be an inline popover or an actual dialog. Scope
+  // labels and confirmation to the same surface, never an unrelated modal.
+  const declarations = dialogs.filter(el => nodes(el, 'label').some(label => text(label) === '内容为转载信息' || aiLabels.includes(text(label))));
+  const root = one(declarations) || document;
+  const labels = nodes(root, 'label');
+  const reposts = labels.filter(el => text(el) === '内容为转载信息');
+  const externalOptions = labels.filter(el => text(el) === '取材站外');
+  const aiOptions = labels.filter(el => aiLabels.includes(text(el)));
+  const repost = one(reposts), external = one(externalOptions), ai = one(aiOptions);
   const declarationOpen = !!repost || !!ai;
+  const classified = [...coverEditors, ...prompts, ...declarations];
+  const recognized = new Set(classified);
+  const ambiguous = [coverEditors, prompts, declarations, reposts, externalOptions, aiOptions].some(set => set.length > 1)
+    || classified.length !== recognized.size || (declarationOpen && !!(editor || prompt));
   const choiceLabels = nodes(document, 'label').filter(el => el.querySelector('input:checked') || checked(el)).map(text);
   return {
     covers, coverDialog, coverPrompt: prompt ? { horizontal: selector(button(prompt, '设置横封面')) } : null,
-    unexpectedDialogs: dialogs.length - coverEditors.length - prompts.length,
-    ambiguous: coverEditors.length > 1 || prompts.length > 1,
+    unexpectedDialogs: dialogs.length - recognized.size,
+    ambiguous,
     declaration: {
       entry: selector(declarationEntry), value: text(declarationEntry), open: declarationOpen,
       repost: repost ? { selector: selector(repost), checked: checked(repost) } : null,
       external: external ? { selector: selector(external), checked: checked(external) } : null,
       ai: ai ? { selector: selector(ai), checked: checked(ai), label: text(ai) } : null,
-      confirm: declarationOpen ? selector(button(document, '确定')) : null
+      confirm: declarationOpen && !ambiguous ? selector(button(root, '确定')) : null
     },
     noCrosspost: choiceLabels.some(value => value === '不同时发布') && !choiceLabels.some(value => value === '同时发布到')
   };
@@ -73,7 +84,9 @@ export function validatePublicationSettings(page, approval, prepared) {
 export async function preparePublicationSettings(publisher, session, approval, guard = async () => {}) {
   if (approval.contentDeclaration && !['external-source', 'ai-generated'].includes(approval.contentDeclaration)) throw new Error('尚不支持此自主声明策略，已停止。');
   const safe = page => {
-    if (!/\/creator-micro\/content\/(?:post\/video|publish)(?:[/?#]|$)/.test(page.url) || !page.settings || page.settings.ambiguous || page.settings.unexpectedDialogs) throw new Error('无法唯一识别当前发布设置，已停止。');
+    if (!/^https:\/\/creator\.douyin\.com\/creator-micro\/content\/(?:post\/video|publish)(?:[/?#]|$)/.test(page.url) || !page.settings || page.settings.ambiguous || page.settings.unexpectedDialogs) throw new Error('无法唯一识别当前发布设置，已停止。');
+    if (page.accountIds?.length && (page.accountIds.length !== 1 || page.accountIds[0] !== approval.accountId)) throw new Error('发布页面账号与审批记录不符。');
+    if (page.validationError || page.success) throw new Error('页面出现错误或已有提交提示，已停止设置。');
     return page;
   };
   const read = async () => { await guard(); return safe(await publisher.page(session)); };
@@ -87,14 +100,14 @@ export async function preparePublicationSettings(publisher, session, approval, g
   const existingCovers = !!page.settings.covers.vertical?.saved && !!page.settings.covers.horizontal?.saved;
   if (!page.settings.covers.vertical?.saved || !page.settings.covers.horizontal?.saved) {
     if (page.settings.declaration.open) throw new Error('请先关闭自主声明弹窗，已停止。');
-    if (!page.settings.coverDialog) {
+    if (!page.settings.coverDialog && !page.settings.coverPrompt) {
       await click(page.settings.covers.vertical?.entry);
       page = await wait(settings => !!settings.coverDialog?.frameReady);
     }
     if (page.settings.coverPrompt) {
       await click(page.settings.coverPrompt.horizontal);
       page = await wait(settings => !settings.coverPrompt && settings.coverDialog?.orientation === 'horizontal' && settings.coverDialog.frameReady);
-    } else if (page.settings.coverDialog.orientation === 'vertical') {
+    } else if (page.settings.coverDialog?.orientation === 'vertical') {
       if (!page.settings.coverDialog.frameReady) page = await wait(settings => settings.coverDialog?.orientation === 'vertical' && settings.coverDialog.frameReady);
       await click(page.settings.coverDialog.horizontal);
       page = await wait(settings => settings.coverDialog?.orientation === 'horizontal' && settings.coverDialog.frameReady || !!settings.coverPrompt);
@@ -124,7 +137,7 @@ export async function preparePublicationSettings(publisher, session, approval, g
       await click(page.settings.declaration.external?.selector);
       page = await wait(settings => settings.declaration.repost?.checked && settings.declaration.external?.checked);
     }
-    if (!page.settings.declaration.repost?.checked || !page.settings.declaration.external?.checked) throw new Error('无法确认取材站外已选中，已停止。');
+    if (!page.settings.declaration.repost?.checked || !page.settings.declaration.external?.checked || page.settings.declaration.ai?.checked) throw new Error('无法确认取材站外已选中，已停止。');
     await click(page.settings.declaration.confirm);
     page = await wait(settings => !settings.declaration.open && settings.declaration.value === '内容为转载信息');
     prepared.contentDeclaration = 'external-source';
@@ -139,7 +152,7 @@ export async function preparePublicationSettings(publisher, session, approval, g
       await click(page.settings.declaration.ai.selector);
       page = await wait(settings => settings.declaration.ai?.checked);
     }
-    if (!page.settings.declaration.ai.checked || page.settings.declaration.repost?.checked) throw new Error('无法确认仅选中了 AI 生成声明，已停止。');
+    if (!page.settings.declaration.ai.checked || page.settings.declaration.repost?.checked || page.settings.declaration.external?.checked) throw new Error('无法确认仅选中了 AI 生成声明，已停止。');
     const expected = page.settings.declaration.ai.label;
     if (!['内容由AI生成', '内容由 AI 生成', '包含AI生成内容', '包含 AI 生成内容'].includes(expected)) throw new Error('AI 声明文字未识别，已停止。');
     await click(page.settings.declaration.confirm);

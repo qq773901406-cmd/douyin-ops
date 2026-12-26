@@ -1,8 +1,10 @@
+import { metricPlatformOf, metricTimestamp } from '../workbuddy/connector/lib/metric-observation.mjs';
+
 // Follows attributed to a work and changes to the account's follower total
 // are different measurements. Never derive one from the other.
 const rows = input => Array.isArray(input) ? input.filter(row => row && typeof row === 'object') : [];
 const text = value => typeof value === 'string' ? value.trim() : '';
-const douyin = row => !row.platform || ['douyin', '抖音'].includes(row.platform);
+
 function count(value) {
   if (typeof value === 'string' && /^(0|[1-9]\d*)$/.test(value)) value = Number(value);
   return Number.isSafeInteger(value) && value >= 0 ? value : null;
@@ -13,7 +15,7 @@ function workKey(value) {
 }
 function instant(value) {
   const ms = typeof value === 'number' ? value : value instanceof Date ? value.getTime() :
-    typeof value === 'string' && /^\d{4}-\d\d-\d\dT\d\d:\d\d/.test(value) ? Date.parse(value) : NaN;
+    typeof value === 'string' && /^\d{4}-\d\d-\d\dT\d\d:\d\d/.test(value) ? metricTimestamp(value) : NaN;
   return Number.isFinite(ms) && ms >= 0 && ms <= 8.64e15 ? ms : null;
 }
 const rate = (plays, followers) => plays > 0 && followers !== null ? Math.round(followers * 100000 / plays) / 100 : null;
@@ -45,6 +47,11 @@ export function growthMetrics({ state = {}, posts = [], runs = [], now = Date.no
   const today = instant(now) ?? Date.now();
   const account = text(state.account);
   const binding = text(state.douyinAccountId) || text(state.accountId);
+  const platformOf = metricPlatformOf(rows(state.drafts));
+  const douyin = row => {
+    const platform = platformOf(row);
+    return !platform || platform === 'douyin';
+  };
   const metrics = rows(state.metrics).filter(douyin);
   const owners = new Set(metrics.map(row => text(row.accountId)).filter(Boolean));
   const ambiguous = !binding && owners.size > 1;
@@ -63,7 +70,7 @@ export function growthMetrics({ state = {}, posts = [], runs = [], now = Date.no
   // earlier complete pair, nor can it lend a value to a different observation.
   const worksById = new Map();
   const confidence = { manual: 1, post: 2, history: 3, tracking: 4 };
-  function record(workId, run, title, source, values, observedAt, key = workId) {
+  function record(workId, run, title, source, values, observedAt, key = workId, stream = source) {
     if (!key || (run && !active(run))) return;
     const times = values.metricObservedAt;
     const at = field => instant(times == null ? observedAt : times[field]);
@@ -76,9 +83,12 @@ export function growthMetrics({ state = {}, posts = [], runs = [], now = Date.no
     if (run) work.runs.set(run.id, run);
     for (const [time, key, value] of points) {
       if (time === null || time > today || value === null) continue;
-      const id = source + ':' + time;
-      const point = work.points.get(id) || { source, time, plays: null, followers: null };
-      point[key] = value;
+      const id = stream + ':' + time;
+      const point = work.points.get(id) || { source, time, plays: null, followers: null, conflicts: new Set() };
+      // A later array position is not evidence for resolving two conflicting
+      // values at the same time. Keep the other fields, and any older pair.
+      if (point[key] !== null && point[key] !== value) point.conflicts.add(key);
+      point[key] = point.conflicts.has(key) ? null : value;
       work.points.set(id, point);
     }
   }
@@ -93,7 +103,10 @@ export function growthMetrics({ state = {}, posts = [], runs = [], now = Date.no
     const run = byDraft.get(row.draftId) || byId.get(draft?.sourceEditionId);
     if (draft?.sourceEditionId && run?.id !== draft.sourceEditionId || run?.draftId && run.draftId !== row.draftId) continue;
     if (!run && !owner && (ambiguous || binding)) continue;
-    record(workId, run, row.mTitle, !run && !binding ? 'history' : 'tracking', row, row.collectedAt || row.createdAt);
+    const manual = row.source === 'manual' || row.source === 'workbuddy';
+    const source = manual ? 'manual' : !run && !binding ? 'history' : 'tracking';
+    record(workId, run, row.mTitle, source, row, row.collectedAt || row.observedAt || row.createdAt,
+      workId, manual ? 'workspace-' + row.source : source);
   }
   for (const post of rows(posts)) {
     if (!douyin(post) || post.status !== 'published') continue;
@@ -106,7 +119,7 @@ export function growthMetrics({ state = {}, posts = [], runs = [], now = Date.no
   for (const row of rows(observations)) {
     const run = byId.get(row.runId);
     if (!douyin(row) || !active(run)) continue;
-    record(workKey(row.workId), run, run.content?.title, 'manual', row, row.observedAt);
+    record(workKey(row.workId), run, run.content?.title, 'manual', row, row.observedAt, undefined, 'manual:' + run.id);
   }
 
   const works = [...worksById.values()].map(work => {

@@ -1,5 +1,6 @@
 import {askDraftEditor,editedContent} from './autopilot-brain.mjs';
 import {validatePublishText} from '../shared/automation-model.mjs';
+import {comparisonCopy,checkComparisonCopy} from './coast-side-story.mjs';
 
 const fail=(message,code='EDITOR_INVALID',status=409)=>Object.assign(new Error(message),{code,status});
 const check=signal=>{if(signal?.aborted)throw fail('精修已取消。','cancelled',499);};
@@ -51,7 +52,12 @@ function material(run,context){
     return safeText(text,max);
   };
   const source={title:redact(c.title,20),hook:redact(c.hook,96),beats:c.beats.map(line=>redact(line,32))};
-  if(coast){
+  if(run.comparison){
+    checkComparisonCopy(c,run.comparison);
+    const choices=[0,1,2].map(i=>comparisonCopy(run.comparison,i));
+    source.titles=choices.map(o=>o.title).filter(text=>key(text)!==key(c.title));
+    source.leads=choices.map(o=>o.hook).filter(text=>!c.caption.startsWith(text)&&key(text)!==key(c.hook));
+  }else if(coast){
     const options=coast.options;
     if(!Object.hasOwn(raceLeads,coast.kind)||!Array.isArray(options)||options.length!==(coast.kind==='收官'?0:2)||
        options.some(o=>!o||typeof o!=='string'||redact(o)!==o||!c.title.includes(o)||!c.caption.includes(o))||
@@ -169,7 +175,7 @@ function assembled(run,{title,lead}){
     const split=body.indexOf('\n');
     if(split!==-1&&body.slice(0,split).trim()===c.hook&&!/[#@《》]|https?:|下[集期]/.test(c.hook))body=body.slice(split).trimStart();
   }
-  if(!run.episode)body=tighten(body,lead,c.cta);
+  if(!run.episode&&!run.comparison)body=tighten(body,lead,c.cta);
   if(key(body).startsWith(key(lead)))throw issue();
   const caption=body?lead+'\n\n'+body:lead;
   if(length(caption)>1000)throw fail('原稿接近字数上限，请先精简正文。','EDITOR_CAPTION_LONG',422);
@@ -192,7 +198,9 @@ export async function refineDraft({run,context={},config={},signal,ask=askDraftE
   const data=material(run,context);
   const result=(changes,method,notice)=>({
     edit:assembled(run,changes),method,notice,
-    reason:run.episode?.coast?'把赛道画面放到正文第一句，保留原片、片尾提问和投票口径。':
+    reason:run.comparison?.cut==='making'?'用线框和实机的变化引出制作过程，保留正片投票提示。':
+      run.comparison?'突出对照画面，保留两个选项和正片投票提示。':
+      run.episode?.coast?'把赛道画面放到正文第一句，保留原片、片尾提问和投票口径。':
       data.source.leads?'先提示观众看操作时的变化，再展示松手后的结果，保留演示顺序和原来的提问。':
       '从分镜中的具体动作切入，让观众先看到变化。保留原来的画面、结尾和话题。'
   });

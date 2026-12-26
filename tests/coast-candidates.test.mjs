@@ -2,7 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {createHash} from 'node:crypto';
 import {coastSeries, listCoastCandidates} from '../server/coast-series.mjs';
-import {growthClick} from '../public/growth.js';
+import {growthClick,coastWorkId} from '../public/growth.js';
 
 const runId='first-installment', account='测试空间', revision='ledger-1';
 const title='落日海岸①雨夜山城还是沙漠拉力', workId='9223372036854775807';
@@ -24,8 +24,38 @@ function fixture(){
       comments:()=>assert.fail('作品查找不可访问评论')
     }
   };
-  return {run,profile,state,workspace,calls,cli:service.douyinOpen,query:(body={runId},version=revision)=>listCoastCandidates(service,body,version)};
+  return {run,profile,state,workspace,calls,service,cli:service.douyinOpen,query:(body={runId},version=revision)=>listCoastCandidates(service,body,version)};
 }
+
+test('first episode lookup respects the review owner before and after reading work pages',async()=>{
+  const f=fixture();
+  f.service.advisor={boundOwner:async()=> 'different'};
+  await assert.rejects(f.query(),/复盘与连载/);
+  assert.deepEqual(f.calls,[]);
+  delete f.profile.coast.owner;
+  await assert.rejects(f.query(),/绑定账号/);
+  assert.deepEqual(f.calls,['auth']);
+  let reads=0;
+  f.service.advisor.boundOwner=async name=>{
+    assert.equal(name,account);
+    return ++reads===1?owner:'changed';
+  };
+  await assert.rejects(f.query(),/查找期间/);
+});
+test('restricted, deleted and earlier same-name posts cannot be offered as the current episode',async()=>{
+  const f=fixture();
+  f.run.finishedAt=new Date(Number(createdAt)*1000+122).toISOString();
+  f.cli.videos=async()=>({videos:[
+    {...video('123456'),visibility:'restricted'},
+    {...video('234567'),visibility:'deleted'},
+    {...video('345678'),createdAt:String(Number(createdAt)-1)},
+    video('345679','落日海岸番外 · 雨夜山城还是沙漠拉力'),
+    video('345680','落日海岸番 外 · 雨夜山城还是沙漠拉力'),
+    {...video('456789'),createdAt:String(Number(createdAt)*1000-1000)},
+    {...video(),visibility:'public'}
+  ],hasMore:false});
+  assert.deepEqual((await f.query()).candidates.map(v=>v.workId),[workId]);
+});
 
 test('candidate lookup is serial, bounded, scoped to the episode and returns only display fields',async()=>{
   const f=fixture(),calls=[];
@@ -143,6 +173,25 @@ test('manual ID entry survives a failed lookup, including the explicit confirmat
   assert.deepEqual(submits,[]);
   form.save();
   assert.equal(submits[0][1].workId,workId);
+});
+
+test('a complete Douyin link is parsed locally and only the precise decimal ID is submitted',t=>{
+  const {form,submits}=modal('gf-coast-bind');
+  t.mock.method(globalThis,'fetch',()=>assert.fail('No URL resolution'));
+  for(const value of [
+    '12345','9223372036854775808','0000001',Number(workId),'https://v.douyin.com/opaque/',
+    'https://douyin.com.invalid/video/'+workId,'https://www.douyin.com@invalid.test/video/'+workId,
+    'http://douyin.com/video/'+workId,'https://douyin.com/live/'+workId,'https://www.douyin.com/video/'+workId+'/a'
+  ]) {
+    assert.equal(coastWorkId(value),'');
+    form.workId.value=value;form.save();
+  }
+  assert.deepEqual(submits,[]);
+  form.workId.value=' https://www.douyin.com/video/'+workId+'/?share_token=never-send#id ';
+  form.workId.dispatchEvent(new Event('input'));
+  assert.deepEqual(submits,[]);
+  form.save();
+  assert.deepEqual(submits[0].slice(0,2),['growth',{action:'coast-bind',runId,workId}]);
 });
 
 test('effect recording suggests only a unique ID for the selected accepted run, never carrying prior counts',()=>{

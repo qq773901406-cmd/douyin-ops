@@ -323,6 +323,13 @@ test('coast season: a published ID, complete author votes and explicit close are
   await assert.rejects(f.growth(close),{status:409});
   counts=[3,2];complete=false;
   await f.growth(sync);await assert.rejects(f.growth(close),{status:409});
+  const tally=(await f.service.home()).coast;
+  assert.deepEqual(tally.counts,[3,2]);
+  assert.deepEqual(tally.options,['雨夜山城','沙漠拉力']);
+  assert.equal(tally.complete,false);
+  assert.equal(tally.canClose,false);
+  assert.equal(tally.leader,'');
+  for(const field of ['workId','owner','comments','authors'])assert(!Object.hasOwn(tally,field));
   complete=true;await f.growth(sync);
   counts=[2,4];
   await assert.rejects(f.growth(close),{status:409});

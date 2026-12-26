@@ -1,6 +1,7 @@
 import { createHash } from 'node:crypto';
 import { isIP } from 'node:net';
 import { workSeries } from '../public/editorial-model.js';
+import { metricPlatformOf } from '../workbuddy/connector/lib/metric-observation.mjs';
 
 // This module is deliberately side-effect free apart from loopback Ollama
 // requests. It never starts a runtime, downloads a model, reads a URL or writes a
@@ -93,16 +94,30 @@ const recordTime = row => {
 };
 
 function measuredWorks(state, posts) {
-  const visible = array(posts).filter(object), published = visible.filter(post => post.status === 'published');
-  // A platform work ID identifies the same work across manual tracking and the
-  // official query. Do not merge by title or by an account nickname.
+  const drafts = array(state.drafts).filter(object), platformOf = metricPlatformOf(drafts);
+  const account = clean(state.douyinAccountId || state.accountId, 200);
+  const eligible = row => {
+    if (!object(row)) return false;
+    const platform = platformOf(row);
+    return !platform || platform === 'douyin';
+  };
+  const published = array(posts).filter(row => eligible(row) && row.status === 'published' &&
+    (!account || !row.displayId || account === row.displayId));
+  // Some unlabelled legacy samples used internal account keys. Only link
+  // those to a uniquely owned, explicit work ID. Do not reassign a platform
+  // receipt, local draft ID, or an ambiguous work to a different account.
   const owners = new Map();
-  for (const post of published) if (post.platformWorkId) owners.set(String(post.platformWorkId), clean(post.displayId, 200));
-  const metrics = array(state.metrics).filter(object).map(row => {
-    const id = row.platformWorkId || row.sourceTarget || row.draftId || row.id;
-    return owners.has(String(id)) ? { ...row, accountId: owners.get(String(id)), platformWorkId: String(id) } : { ...row };
+  for (const post of published) if (post.platformWorkId && post.displayId) {
+    const key = String(post.platformWorkId), owner = clean(post.displayId, 200);
+    owners.set(key, owners.has(key) && owners.get(key) !== owner ? null : owner);
+  }
+  const metrics = array(state.metrics).filter(row => eligible(row) &&
+    (!account || !row.accountId || row.accountId === account)).map(row => {
+    const owner = row.platformWorkId && owners.get(String(row.platformWorkId));
+    if (!owner || row.accountId && (row.source || row.platform)) return row;
+    return { ...row, accountId: owner };
   });
-  return workSeries(metrics, published).map(row => {
+  return workSeries(metrics, published, drafts).map(row => {
     const measured = { id: row.id, title: oneLine(row.title, 180), at: row.at };
     for (const key of ['views', 'likes', 'comments', 'shares', 'favorites']) if (Number.isFinite(row[key]) && row[key] >= 0 && row[key] <= Number.MAX_SAFE_INTEGER) measured[key] = row[key];
     return measured;

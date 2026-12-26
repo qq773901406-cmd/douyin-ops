@@ -82,12 +82,19 @@ function choices(s){
     <span class="ad-index">${String(i+1).padStart(2,'0')}</span>
     <div><small>${r.key===s.decision.nextKey?'优先推荐 · ':''}${esc(r.source)}${r.cool?' · 降频中':''}</small><h4>${esc(r.title)}</h4>
       <p>${esc(r.reason)}</p></div>
-    ${day?btn('plan','排'+day,r.key):''}</article>`);
+    ${r.followup?`<button type="button" class="df-btn" data-go="${r.followup.runId?'autopilot':'growth'}"${r.followup.runId?` data-run="${esc(r.followup.runId)}"`:''}>${esc(r.followup.label)}</button>`:day?btn('plan','排'+day,r.key):''}</article>`);
   return items.slice(0,3).join('')+(items.length>3?`<details class="ad-more"><summary>还有 ${items.length-3} 个方向</summary>${items.slice(3).join('')}</details>`:'');
 }
 function signals(s){
   const {cooldowns,breakouts,recommendations}=s.signals;
-  const rows=[...recommendations.map(r=>({...r,badge:'吸粉复测'})),...breakouts.map(r=>({...r,badge:'播放突增'}))];
+  const spikes=new Map(breakouts.map(row=>[row.workId,row]));
+  const rows=recommendations.map(r=>{
+    const spike=r.workId&&spikes.get(r.workId);
+    if(spike)spikes.delete(r.workId);
+    const reach=spike?`${spike.window} 小时播放达到同期中位数的 ${spike.multiple} 倍。`:'';
+    return {...r,badge:r.earlyOnly?'早期吸粉线索':spike?'吸粉与播放均突出':'吸粉复测',reason:reach+r.reason};
+  });
+  for(const row of spikes.values())rows.push({...row,badge:row.conversionGap?'播放高，吸粉偏低':'播放突增'});
   return `<div class="ad-pair">
     ${card('值得复测',rows.length?rows.map(r=>`<div class="ad-item">${tag(r.badge)}<h4>${esc(r.title)}</h4><p>${esc(r.reason)}</p></div>`).join(''):
       empty('暂无达标作品','比较同窗口的历史中位数。播放至少 500 且达到中位数 2 倍，才标为播放突增。'))}
@@ -115,7 +122,7 @@ function windowBox(row,h){
   const statusLabel={pending:'等待采集',due:'已到采集时间',missed:'错过采集'};
   const at=new Date(Date.parse(row.publishedAt)+h*3600000).toISOString();
   return `<div class="ad-window"><small>${h} 小时 · ${point?(point.manual?'人工补录':'自动采集')+' '+stamp(point.observedAt):stamp(at)}</small>
-    ${point?`<b>${n(point.perK)} <small>人 / 千播放</small></b><span>播放 ${n(point.plays)} · 吸粉 ${n(point.followers)}</span>`:`<p>${statusLabel[status]}</p>`}
+    ${point?`<b>${point.followers==null?'缺单篇吸粉':point.plays===0?'暂无播放':n(point.perK)+' <small>人 / 千播放</small>'}</b><span>播放 ${n(point.plays)} · 吸粉 ${n(point.followers)}</span>`:`<p>${statusLabel[status]}</p>`}
     ${point?.followers==null&&status!=='pending'?btn('record','补录 '+h+' 小时',row.workId+'-'+h):''}</div>`;
 }
 function reviews(s){
@@ -159,7 +166,7 @@ export function advisorMarkup(s,tab='today'){
 }
 function editForm(s,action,id){
   if(action==='settings')return ['采集与降频',`<label><input name="enabled" type="checkbox" ${s.enabled?'checked':''}> 自动复盘本人作品</label>
-    <p>服务运行时每 6 小时查找作品，窗口内按需回采。仅当原有自动回采已启用，才会调用已绑定的创作者中心浏览器。</p>
+    <p>服务每 6 小时查找作品，采样时使用官方接口和已保存的回采数据。需要额外打开创作者中心时，可在「抖音审核与自动回采」单独勾选。</p>
     ${!s.linked?'<label><input type="checkbox" name="link"> 确认将当前授权的抖音账号与本工作区绑定</label>':''}
     <label>公开搜索词<input type="text" name="keyword" maxlength="30" value="${esc(s.keyword)}" placeholder="如 AI 做游戏"></label>
     <p>只将上方关键词用于抖音公开搜索，留空关闭。评论只保存匿名需求汇总。</p>

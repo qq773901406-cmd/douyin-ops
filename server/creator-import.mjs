@@ -1,4 +1,5 @@
 import { updateWindows } from './growth-signals.mjs';
+import { parseDelimited } from '../shared/delimited-text.mjs';
 
 const HOUR = 3600000;
 const fail = (message, status = 400) => { throw Object.assign(new Error(message), { status }); };
@@ -15,43 +16,7 @@ function decode(input) {
   fail('无法识别编码，请另存为 UTF-8 或 GB18030。');
 }
 
-// Track physical lines, including blank lines and newlines inside quoted titles.
-function parse(text) {
-  if (/[\x00-\x08\x0b\x0c\x0e-\x1f\ufffd]/.test(text)) fail('文件含无效字符，请导出 CSV 或 TSV 纯文本。');
-  const data = text.replace(/^\ufeff/, '').replace(/\r\n?/g, '\n');
-  const first = data.match(/^[^\n]*\S[^\n]*$/m)?.[0] || '';
-  const delimiter = first.includes('\t') ? '\t' : ',';
-  const records = [];
-  let fields = [], cell = '', inside = false, closed = false, line = 1, start = 1;
-  for (let i = 0; i <= data.length; i++) {
-    const c = data[i] ?? '\n';
-    if (inside) {
-      if (c === '"' && data[i + 1] === '"') { cell += '"'; i++; }
-      else if (c === '"') { inside = false; closed = true; }
-      else { if (c === '\n') line++; cell += c; }
-    } else if (c === delimiter || c === '\n') {
-      if (!closed && cell.includes('"') && !/^="\d+"$/.test(cell.trim())) fail('第 ' + start + ' 行引号格式有误。');
-      fields.push(cell.trim());
-      if (fields.length > 128) fail('最多支持 128 列。', 413);
-      cell = '';
-      closed = false;
-      if (c === '\n') {
-        if (fields.length > 1 || fields[0]) records.push({ line: start, fields });
-        if (records.length > 1001) fail('每批最多导入 1000 行。', 413);
-        fields = [];
-        start = ++line;
-      }
-    } else if (closed) {
-      if (c !== ' ') fail('第 ' + start + ' 行引号后存在多余字符。');
-    } else if (c === '"' && !cell) {
-      inside = true;
-      cell = '';
-    } else cell += c;
-  }
-  if (inside) fail('第 ' + start + ' 行引号未闭合。');
-  if (records.length < 2) fail('请提供表头和至少一行作品数据。');
-  return { header: records[0].fields, records: records.slice(1), delimiter };
-}
+const parse = text => parseDelimited(text, { noun: '作品', excelIds: true });
 
 const columns = {
   id: ['作品id', '作品编号', '视频id', '视频编号', '图文id', 'aweme_id', 'awemeid', 'item_id', 'workid'],

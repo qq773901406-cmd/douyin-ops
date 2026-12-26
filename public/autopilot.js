@@ -1,13 +1,14 @@
 import {dialog,esc,request} from './workspace-ui.js';
 import {icon} from './icons.js';
 import {displayTime} from './editorial-model.js';
+import {filmMeter,updateFilmMeter} from './today-desk.js';
 import {growthDesk,growthClick} from './growth.js';
 
 const endpoint='/api/autopilot';
 const panes={today:'审稿台',strategy:'选题池',history:'创作记录'};
 const labels={running:'创作中',review:'等待审稿',shelved:'已暂存',delivering:'正在收稿',accepted:'已收稿',rejected:'已退回',failed:'生成失败',interrupted:'已中断',uncertain:'核对收稿',cancelled:'已停止'};
 const steps={select:'分析素材、选择角度',write:'编写标题与脚本',render:'绘制海报、渲染成品',review:'等待审阅'};
-const states={pending:'等待审批',approved:'已审批',running:'执行中',submitted:'已提交',published:'已发布',uncertain:'待核实',cancelled:'已取消',failed:'未成功'};
+const states={archived:'已归档',pending:'等待审批',approved:'已审批',running:'执行中',submitted:'已提交',published:'已发布',uncertain:'待核实',cancelled:'已取消',failed:'未成功'};
 const running=r=>['running','delivering'].includes(r?.status);
 const when=v=>displayTime(v).slice(5);
 const attr=s=>esc(s||'');
@@ -65,7 +66,7 @@ function readinessNote(s,env) {
   if(!env.brain||!env.renderer)return '未读取';
   if(!env.renderer.poster||((s.growth?.coast?.selected||c.format==='both')&&!env.renderer.video))return '媒体依赖需检查';
   if(c.mode!=='rules'&&!modelReady(c,env))return '模型不可用';
-  return s.queueReady?'':'视频目录未设置';
+  return s.queueReady?'':s.queueIssue||'请检查发布队列';
 }
 function capability(c,env) {
   if(!env)return '<p role="status">正在检查本机模型与媒体依赖…</p>';
@@ -90,9 +91,9 @@ function planCard(s,env,expanded) {
       <div class="ap-actions">${b('settings','创作策略','settings')}${b(c.enabled?'pause':'enable',c.enabled?'暂停计划':'开启计划',c.enabled?'pause':'automation','ap-link')}</div>
     </section>
     <details class="df-card ap-box ap-system" ${expanded?'open':''}>
-      <summary>环境与接入 <small data-readiness-note>${readinessNote(s,env)}</small></summary>
+      <summary>环境与接入 <small data-readiness-note>${esc(readinessNote(s,env))}</small></summary>
       <section class="ap-readiness">${capability(c,env)}</section>
-      <div>${badge(s.queueReady,s.queueReady?'已配置视频目录':'尚未设置视频目录')}${link('automation','视频队列')}</div>
+      <div>${badge(s.queueReady,s.queueReady?'本机队列可送审':'请检查发布队列',s.queueIssue)}${link('automation','视频队列')}</div>
       <p>${s.config.refreshNews?'每批读取公开订阅与本地资料。':'使用工作区资料，未启用外部订阅。'}</p>
       <div class="ap-actions">${b('check-env','重新检查','refresh','ap-link')}${b('ding','钉钉指令预览','right','ap-link')}</div>
     </details>
@@ -119,7 +120,7 @@ function runCard(r,s) {
   const canRefine=ready&&ownRun(r)&&r.editor&&c;
   const previous=r.editedFrom&&s.runs.find(x=>x.id===r.editedFrom&&ownRun(x)&&x.supersededBy===r.id&&x.content);
   return `<section class="df-card ap-box ap-current"><div class="df-between"><h2>${ready?'当前稿件':s.runs.find(ownRun)?.id===r.id?'最新创作':'批次详情'}</h2><small>${r.trigger==='daily'?'每日计划':'手动创作'} · ${when(r.startedAt)}</small></div>
-  ${busy?stepsBar(r):''}
+  ${busy?stepsBar(r)+filmMeter(r):''}
   <div class="ap-review">
     ${r.posterUrl?`<button class="ap-poster" data-ap="preview" data-value="${r.id}" aria-label="放大海报"><img src="${attr(r.posterUrl)}" alt="${filename}">${r.videoUrl?`<span>${icon('video',15)} 00:15</span>`:''}</button>`:`<div class="ap-placeholder ${busy?'busy':''}">${icon(busy?'production':'image',32)}<b>${busy?esc(steps[r.stage]):labels[r.status]}</b></div>`}
     <div class="ap-copy">
@@ -134,7 +135,7 @@ function runCard(r,s) {
       ${r.posterUrl?b('preview','查看成品','eye','',r.id):''}
       ${c&&ownRun(r)&&!ready?b('copy-post','复制发布文案','copy','',r.id):''}
       ${canRefine?b('refine','智能改稿','autopilot','',r.id):ready&&ownRun(r)?b('edit','直接改稿','','',r.id):''}
-      ${r.status==='running'?b('cancel','停止创作','pause','',r.id):r.accountChanged?'<span class="ap-warning">此稿属于其他账号，请切回原账号后处理。</span>':ready?b('accept','收至草稿','check','primary',r.id):r.status==='shelved'?b('restore','恢复待审','refresh','primary',r.id):accepted?'':r.status==='uncertain'?b('reconcile','核对并补齐','refresh','',r.id):busy?'':b('retry','重新创作','refresh','primary',r.id)}
+      ${r.status==='running'?b('cancel','停止创作','pause','',r.id):r.accountChanged?'<span class="ap-warning">此稿属于其他账号，请切回原账号后处理。</span>':ready?b('accept','收至草稿','check','primary',r.id):r.status==='shelved'?b('restore','恢复待审','refresh','primary',r.id):accepted?'':r.status==='uncertain'?b('reconcile','核对并补齐','refresh','',r.id):busy?'':r.comparison&&(r.status==='rejected'||!s.growth?.coast?.canCompare||s.growth.coast.runId!==r.comparison.sourceRunId)?link('growth','查看本集'):b('retry','重新创作','refresh','primary',r.id)}
       </div>
       ${ready&&ownRun(r)?`<div class="ap-actions ap-alt">${canRefine?b('edit','手动改稿','','ap-link',r.id):''}${c?b('copy-post','复制发布文案','copy','ap-link',r.id):''}${b('shelve','暂存','','ap-link',r.id)}${b('reject','退回','','ap-link',r.id)}</div>
         <p class="ap-disclosure">收稿仅保存到本机。视频需要另送审批，收稿时不会投稿。</p>`:''}
@@ -143,8 +144,8 @@ function runCard(r,s) {
     ${r.flags?.length?`<div class="ap-warning">${esc(r.flags.join(' '))}</div>`:''}
     ${c?`<details class="ap-notes"><summary>选题依据与生成说明</summary><p>${esc(r.topic?.reason)}</p><p>${esc(r.insight)}</p><p>${esc(r.feedNotice)} ${esc(c.notice)}</p><small>批次 ${r.id}</small></details>`:''}
     ${accepted&&!r.accountChanged?`<div class="ap-out"><div class="df-between"><b>稿件去向</b>${link('douyin','图文作品')}</div>
-      ${r.draftId?`<div class="ap-actions">${link('publish','视频草稿')}${r.queueStatus?link('automation','队列 · '+(states[r.queueStatus]||'查看状态')):r.handoffBlocked?'<button type="button" class="df-btn" disabled aria-describedby="ap-queue-issue">送至待审批</button>':b('queue','送至待审批','arrow','',r.id)}${b('package','多平台打包','layers','',r.id)}</div>
-        ${r.queueStatus?'':r.handoffBlocked?`<p class="ap-warning" id="ap-queue-issue">${esc(r.handoffBlocked)}</p>`:'<small>已存本地草稿。送审后仍需在每日自动发布中单独审批。</small>'}`:''}
+      ${r.draftId?`<div class="ap-actions">${link('publish','视频草稿')}${r.queueStatus?link('automation','队列 · '+(r.handoffBlocked?'核对原稿':states[r.queueStatus]||'查看状态')):r.handoffBlocked?'<button type="button" class="df-btn" disabled aria-describedby="ap-queue-issue">送至待审批</button>':b('queue','送至待审批','arrow','',r.id)}${b('package','多平台打包','layers','',r.id)}</div>
+        ${r.handoffBlocked?`<p class="ap-warning" id="ap-queue-issue">${esc(r.handoffBlocked)}</p>`:r.queueStatus?'':'<small>已存本地草稿。送审后仍需在每日自动发布中单独审批。</small>'}`:''}
       ${r.bundle?`<small>${esc(r.bundle.platforms.join('、'))} · 本地清单</small><p>${esc(r.bundle.path)}</p>`:''}</div>`:''}
     </section>`;
 }
@@ -294,7 +295,7 @@ function mountDesk({notify,refreshWorkspace},page,runId){
       if(full||s?.revision!==data.revision||data.scheduler.reason!==s?.scheduler.reason||s?.account!==data.account||s?.growth?.metrics.asOf!==data.growth?.metrics.asOf||handoffs(s)!==handoffs(data)){
         if(full)env=null;
         s=data;paint();
-      }
+      }else if(data.runs?.some(running))updateFilmMeter(root,data.runs);
     }catch(e){
       if(!valid()||seq!==serial)return;
       if(s)notify(e.message);

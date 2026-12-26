@@ -4,6 +4,8 @@ import { createHash, randomUUID } from 'node:crypto';
 import { basename, extname, isAbsolute, join, resolve } from 'node:path';
 import { JsonStore } from '../workbuddy/connector/lib/json-store.mjs';
 import { hashFile } from '../lib/fs-utils.mjs';
+import { bilibiliWorkURL } from '../lib/bilibili-work-url.mjs';
+import { verifyPublicationFile } from '../lib/publication-file.mjs';
 
 const statuses = new Set(['prepared', 'submitting', 'submitted', 'published', 'uncertain', 'abandoned', 'not_submitted']);
 const digest = value => createHash('sha256').update(JSON.stringify(value)).digest('hex');
@@ -21,15 +23,13 @@ export async function readJson(path) {
   return JSON.parse((await readFile(path, 'utf8')).replace(/^\uFEFF/, ''));
 }
 function videoUrl(value) {
-  let url;
-  try { url = new URL(value); } catch { fail('请填写 B 站视频链接。'); }
-  const match = url.pathname.match(/^\/video\/(BV[A-Za-z0-9]{10})\/?$/);
-  if (url.protocol !== 'https:' || url.hostname !== 'www.bilibili.com' || url.port || url.username || url.password || !match) fail('请填写 https://www.bilibili.com/video/BV…/ 形式的作品链接。');
-  return { bvid: match[1], url: `https://www.bilibili.com/video/${match[1]}/` };
+  const link = bilibiliWorkURL(value);
+  if (!link) fail('请填写 https://www.bilibili.com/video/BV…/ 形式且作品编号一致的 B 站视频链接。');
+  return link;
 }
 function validateLedger(value) {
   if (value?.version !== 1 || !Array.isArray(value.jobs)) fail('B 站流程记录格式错误，请检查备份。');
-  const ids = new Set();
+  const ids = new Set(), works = new Set();
   for (const job of value.jobs) {
     if (!job || !/^[a-f0-9-]{36}$/.test(job.id) || ids.has(job.id) || job.platform !== 'bilibili' || !statuses.has(job.status) || !shaPattern.test(job.video?.sha256) || !Array.isArray(job.history)) fail('B 站流程条目格式错误。');
     ids.add(job.id);
@@ -38,15 +38,40 @@ function validateLedger(value) {
     text(job.title, '标题', 80);
     if (job.plan && (digest(job.plan) !== job.planHash || job.plan.title !== job.title)) fail('发布清单已变化，请保留原记录并重新准备。');
     if (['prepared', 'submitting'].includes(job.status) && (!job.plan || !isAbsolute(job.video.path || ''))) fail('发布条目缺少素材副本。');
-    if (['published', 'submitted'].includes(job.status)) videoUrl(job.receipt?.url);
+    if (['published', 'submitted'].includes(job.status) || job.receipt?.url || job.receipt?.bvid) {
+      const { bvid } = videoUrl(job.receipt?.url);
+      if (job.receipt.bvid !== undefined && job.receipt.bvid !== bvid) fail('作品编号与已有 B 站回执链接不一致。');
+      if (works.has(bvid)) fail('该作品编号已经登记到另一条任务，不能重复归属。');
+      works.add(bvid);
+    }
   }
   return value;
 }
 function sameAccount(a, b) {
   return a.uid && b.uid ? a.uid === b.uid : a.name === b.name;
 }
+// Legacy records can contain a canonical work URL without a separate bvid.
+// Such a receipt still owns the work, even if its review is uncertain.
+function receiptId(job) {
+  return job?.receipt?.bvid || bilibiliWorkURL(job?.receipt?.url)?.bvid;
+}
+function checkWork(jobs, job, bvid) {
+  if (!bvid) return;
+  const saved = receiptId(job);
+  if (saved && saved !== bvid) fail('作品编号与已保存的投稿回执不一致。');
+  if (jobs.some(other => other.id !== job.id && receiptId(other) === bvid))
+    fail('该作品编号已经登记到另一条任务，不能重复归属。');
+}
+function untouched(job) {
+  return job?.status === 'prepared' && !job.attempt && !job.receipt &&
+    !job.history.some(entry => entry.action === 'begin-submit' || entry.action === 'record-user-submission');
+}
+export function ownsBilibiliVideo(job,sha256) {
+  return job.video.sha256 === sha256 && (!['abandoned', 'not_submitted'].includes(job.status) || !!receiptId(job));
+}
 function duplicate(jobs, candidate) {
-  return jobs.find(j => j.id !== candidate.id && !['abandoned', 'not_submitted'].includes(j.status) && j.video.sha256 === candidate.video.sha256 && sameAccount(j.account, candidate.account));
+  return jobs.find(j => j.id !== candidate.id && ownsBilibiliVideo(j,candidate.video.sha256) &&
+    sameAccount(j.account, candidate.account));
 }
 function rejectDuplicate(job) {
   if (job) fail(`同账号的相同视频已有记录：${job.id}（${job.status}）${job.receipt?.url ? ' ' + job.receipt.url : ''}。先核对该记录，不要重复上传或提交。`);
@@ -98,13 +123,20 @@ export class BilibiliWorkflow {
     if (!job) fail('未找到这条 B 站流程记录。');
     return job;
   }
-  async evidence(path) {
+  async evidence(path, confirm) {
     const source = await localFile(path, images);
     const directory = join(this.directory, 'evidence');
     await mkdir(directory, { recursive: true });
     const saved = join(directory, `${randomUUID()}${extname(source.path).toLowerCase()}`);
     await copyFile(source.path, saved, constants.COPYFILE_EXCL);
-    if (await hashFile(saved) !== source.sha256) { await unlink(saved); fail('截图复制期间发生变化，请重新保存。'); }
+    try {
+      if (await hashFile(saved) !== source.sha256) fail('截图复制期间发生变化，请重新保存。');
+      await confirm?.();
+    } catch (error) {
+      // COPYFILE_EXCL created this specific file and no receipt refers to it.
+      await unlink(saved).catch(() => {});
+      throw error;
+    }
     return { path: saved, sha256: source.sha256 };
   }
   async prepare(input) {
@@ -156,20 +188,25 @@ export class BilibiliWorkflow {
   async beginSubmit(id, { accountName, accountUid = '', browserId, authorization, evidence }) {
     const permission = text(authorization, '用户授权原文或明确的授权说明', 2000);
     const snapshot = await this.show(id);
-    if (snapshot.status !== 'prepared') fail(`当前状态 ${snapshot.status} 禁止再次提交；先到平台核实。`);
-    if (snapshot.account.name !== accountName?.trim().normalize('NFC') || (snapshot.account.uid && snapshot.account.uid !== accountUid) || snapshot.browserId !== browserId) fail('当前可见账号或浏览器与准备记录不一致。');
-    for (const asset of [snapshot.video, ...Object.values(snapshot.plan.covers)]) {
-      if (await hashFile(asset.path) !== asset.sha256) fail('已准备的素材副本发生变化，禁止提交。');
-    }
-    const proof = await this.evidence(evidence);
-    const result = await this.store.update(state => {
+    if (!untouched(snapshot)) fail(`当前状态 ${snapshot.status} 禁止再次提交；先到平台核实。`);
+    const observed = { name: text(accountName, '当前可见账号', 100), uid: text(accountUid, '当前可见 UID', 20, true) };
+    if (!/^(?:[1-9]\d{0,19})?$/.test(observed.uid)) fail('当前可见 UID 格式错误。');
+    if (snapshot.account.name !== observed.name || (snapshot.account.uid && snapshot.account.uid !== observed.uid) || snapshot.browserId !== browserId) fail('当前可见账号或浏览器与准备记录不一致。');
+    const directory = join(this.directory, 'assets', id);
+    const confirm = await Promise.all([snapshot.video, ...Object.values(snapshot.plan.covers)].map(asset =>
+      verifyPublicationFile(directory, asset.path, asset.sha256, '已准备的素材副本发生变化，禁止提交。')));
+    const result = await this.store.update(async state => {
       const job = state.jobs.find(j => j.id === id);
-      if (!job || job.status !== 'prepared' || job.planHash !== snapshot.planHash) fail('条目已由另一个执行进程更改，禁止提交。');
+      if (!untouched(job) || digest(job) !== digest(snapshot)) fail('条目已由另一个执行进程更改，禁止提交。');
+      rejectDuplicate(duplicate(state.jobs, job));
+      if (!job.account.uid && observed.uid) job.account.uid = observed.uid;
       rejectDuplicate(duplicate(state.jobs, job));
       // One attempt per browser at a time, including different videos/accounts.
       if (state.jobs.some(j => j.id !== id && (j.browserId === browserId || sameAccount(j.account, job.account)) && ['submitting', 'uncertain'].includes(j.status))) fail('这个浏览器或账号还有提交中或结果不明的任务，先核实后再发布。');
+      await Promise.all(confirm.map(check => check()));
+      const proof = await this.evidence(evidence, () => Promise.all(confirm.map(check => check())));
       job.status = 'submitting';
-      job.attempt = { id: randomUUID(), startedAt: now(), authorization: permission, accountObserved: { name: accountName, uid: accountUid }, evidence: proof };
+      job.attempt = { id: randomUUID(), startedAt: now(), authorization: permission, accountObserved: observed, evidence: proof };
       event(job, 'begin-submit', '已记录单次提交意图。接下来最多点击一次立即投稿；重启后不自动重试。');
       return job;
     });
@@ -178,12 +215,25 @@ export class BilibiliWorkflow {
   async finish(id, { status, url, evidence, note }) {
     if (!['submitted', 'published', 'uncertain'].includes(status)) fail('结果只能是 submitted、published 或 uncertain。');
     const detail = text(note, '页面结果说明', 2000);
-    const link = status === 'uncertain' ? null : videoUrl(url);
-    const proof = await this.evidence(evidence);
-    const result = await this.store.update(state => {
+    const link = status === 'uncertain' && !url ? null : videoUrl(url);
+    const result = await this.store.update(async state => {
       const job = state.jobs.find(j => j.id === id);
       if (!job || !['submitting', 'submitted', 'uncertain'].includes(job.status)) fail('只有已开始提交的条目才能记录平台结果。');
-      if (job.receipt?.bvid && link && job.receipt.bvid !== link.bvid) fail('作品编号与已保存的投稿回执不一致。');
+      if (job.receipt?.actor === 'user') fail('用户投稿回执请通过原登记流程核实，不能改写为 Agent 提交。');
+      if (job.status === 'submitted' && status === 'uncertain') fail('已登记的投稿不能退回结果不明，请保留原回执。');
+      checkWork(state.jobs, job, link?.bvid);
+      const previous = job.receipt;
+      if (job.status === status && previous?.note === detail && receiptId(job) === link?.bvid &&
+          previous.evidence?.sha256 && (await localFile(evidence, images)).sha256 === previous.evidence.sha256) {
+        const original = await verifyPublicationFile(join(this.directory, 'evidence'), previous.evidence.path,
+          previous.evidence.sha256, '原截图缺失或已变化。').catch(() => null);
+        if (original) return job;
+      }
+      const proof = await this.evidence(evidence);
+      if (previous) {
+        const { observedAt, evidence: saved, note: priorNote } = previous;
+        previous.previousObservations = [...(previous.previousObservations || []), { status: job.status, observedAt, evidence: saved, note: priorNote }];
+      }
       job.status = status;
       job.receipt = { ...job.receipt, ...(link || {}), observedAt: now(), evidence: proof, note: detail };
       event(job, status, detail);
@@ -203,8 +253,8 @@ export class BilibiliWorkflow {
       const job = state.jobs.find(j => j.id === id);
       if (!job) fail('未找到这条 B 站流程记录。');
       const recorded = ['submitted', 'published'].includes(job.status) && job.receipt?.actor === 'user';
-      if (job.status !== 'prepared' && !recorded) fail(`当前状态 ${job.status} 不允许登记用户投稿；submitting / uncertain 必须保留原保护。`);
-      if (job.receipt?.bvid && job.receipt.bvid !== link.bvid) fail('作品编号与已保存的用户投稿回执不一致。');
+      if (!untouched(job) && !recorded) fail(`当前状态 ${job.status} 不允许登记用户投稿；submitting / uncertain 必须保留原保护。`);
+      checkWork(state.jobs, job, link.bvid);
       if (job.attempt || job.history.some(entry => entry.action === 'begin-submit')) fail('已有 Agent 提交意图，不能改写为用户投稿。');
       if (job.account.name !== observedAccount.name || (job.account.uid && job.account.uid !== observedAccount.uid) || job.browserId !== observedBrowser) fail('当前可见账号、UID 或浏览器与准备记录不一致。');
       if (recorded && (job.receipt.accountObserved?.name !== observedAccount.name || job.receipt.accountObserved?.uid !== observedAccount.uid || job.receipt.browserObserved !== observedBrowser)) fail('当前账号或浏览器与用户投稿回执不一致。');
@@ -212,7 +262,6 @@ export class BilibiliWorkflow {
       // A UID newly visible after preparation must also participate in duplicate
       // detection, and remain bound even if the account nickname later changes.
       rejectDuplicate(duplicate(state.jobs, { ...job, account: { ...job.account, uid: observedAccount.uid } }));
-      if (state.jobs.some(other => other.id !== id && other.receipt?.bvid === link.bvid)) fail('该作品编号已经登记到另一条任务，不能重复归属。');
       for (const path of [job.video.sourcePath, job.video.path]) {
         const asset = await localFile(path, videos);
         if (asset.sha256 !== job.video.sha256) fail('原视频或准备副本的 SHA-256 不一致，不能登记用户投稿。');
@@ -246,7 +295,7 @@ export class BilibiliWorkflow {
     const detail = text(note, '放弃原因', 2000);
     const result = await this.store.update(state => {
       const job = state.jobs.find(j => j.id === id);
-      if (!job || job.status !== 'prepared') fail('只能放弃尚未开始提交的准备记录。已点击或结果不明的条目必须先核实，不能解除重复保护。');
+      if (!untouched(job)) fail('只能放弃尚未开始提交的准备记录。已点击或结果不明的条目必须先核实，不能解除重复保护。');
       job.status = 'abandoned'; event(job, 'abandon', detail); return job;
     });
     return result.result;
@@ -254,10 +303,10 @@ export class BilibiliWorkflow {
   async confirmNotSubmitted(id, { authorization, evidence, note }) {
     const confirmation = text(authorization, '用户确认完全未投稿的说明', 2000);
     const detail = text(note, '平台核实结果', 2000);
-    const proof = await this.evidence(evidence);
-    const result = await this.store.update(state => {
+    const result = await this.store.update(async state => {
       const job = state.jobs.find(j => j.id === id);
-      if (!job || !['submitting', 'uncertain'].includes(job.status) || job.receipt?.bvid) fail('已取得作品编号的条目不能回退。请保留平台结果。');
+      if (!job || !['submitting', 'uncertain'].includes(job.status) || receiptId(job)) fail('已取得作品编号的条目不能回退。请保留平台结果。');
+      const proof = await this.evidence(evidence);
       job.status = 'not_submitted';
       job.resolution = { authorization: confirmation, evidence: proof, note: detail, at: now() };
       event(job, 'confirm-not-submitted', detail);
@@ -274,16 +323,16 @@ export class BilibiliWorkflow {
     const account = { name: text(input.accountName, '账号名称', 100), uid: input.accountUid === undefined ? '' : text(input.accountUid, '账号 UID', 20, true) };
     if (!/^(?:[1-9]\d{0,19})?$/.test(account.uid)) fail('账号 UID 格式错误。');
     const job = { id: randomUUID(), platform: 'bilibili', account, browserId: '', title: text(input.title, '标题', 80), video: { sha256, sourcePath: input.sourcePath || '', path: null }, status: input.status, createdAt: now(), updatedAt: now(), history: [] };
-    const existing = duplicate(await this.list(), job);
-    if (existing?.receipt?.bvid === link.bvid) return existing;
-    rejectDuplicate(existing);
-    const proof = await this.evidence(input.screenshot);
-    job.receipt = { ...link, observedAt: now(), evidence: proof, note: text(input.evidence, '回执中的页面证据说明', 2000), imported: true };
-    event(job, 'import-receipt', '归档既有发布结果，用于后续重复检查；未执行上传或发布。');
-    const result = await this.store.update(state => {
+    const result = await this.store.update(async state => {
       const other = duplicate(state.jobs, job);
-      if (other?.receipt?.bvid === link.bvid) return other;
-      rejectDuplicate(other); state.jobs.push(job); return job;
+      if (receiptId(other) === link.bvid) return other;
+      rejectDuplicate(other);
+      checkWork(state.jobs, job, link.bvid);
+      const note = text(input.evidence, '回执中的页面证据说明', 2000);
+      const proof = await this.evidence(input.screenshot);
+      job.receipt = { ...link, observedAt: now(), evidence: proof, note, imported: true };
+      event(job, 'import-receipt', '归档既有发布结果，用于后续重复检查；未执行上传或发布。');
+      state.jobs.push(job); return job;
     });
     return result.result;
   }

@@ -7,7 +7,8 @@ export const collections = ['records', 'drafts', 'metrics', 'ideas', 'research',
 export function normalizeState(input = {}) {
   if (!input || typeof input !== 'object' || Array.isArray(input)) throw new Error('工作区必须是 JSON 对象。');
   const state = { account: '我的账号', persona: '', audience: '', pillars: '', diagnosis: null, ...input };
-  if (input.schemaVersion && input.schemaVersion > 5) throw new Error('数据来自更新的软件版本，请先升级工作台。');
+  if (input.schemaVersion && input.schemaVersion > 5)
+    throw Object.assign(new Error('数据来自更新的软件版本，请先升级工作台。'),{code:'WORKSPACE_NEWER'});
   state.schemaVersion = 5;
   state.trash = input.trash ?? [];
   if (!Array.isArray(state.trash) || state.trash.some(entry => !entry || typeof entry.id !== 'string' || !Object.hasOwn(collectionLabels, entry.collection) || !entry.item || typeof entry.item !== 'object' || Array.isArray(entry.item))) throw new Error('回收站数据格式不正确。');

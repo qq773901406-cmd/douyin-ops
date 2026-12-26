@@ -1,32 +1,16 @@
 import { test, before, after } from 'node:test';
 import assert from 'node:assert/strict';
-import { spawn } from 'node:child_process';
-import { createServer } from 'node:net';
+import { start, stop } from './workbench-http.fixture.mjs';
 import { request } from 'node:http';
-import { once } from 'node:events';
 import { mkdir, mkdtemp, readFile, writeFile, rm } from 'node:fs/promises';
 import { basename, join, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { setTimeout as delay } from 'node:timers/promises';
 import { normalizeState } from '../workbuddy/connector/lib/workspace-model.mjs';
 import { newVideo } from '../workbuddy/connector/lib/video-projects.mjs';
 
 const root = fileURLToPath(new URL('../', import.meta.url));
 const temporaryRoot = join(root, '.codex_tmp');
 let dir, child, base, port;
-async function start(host, dataDir) {
-  const probe = createServer(); probe.listen(0, host); await once(probe, 'listening');
-  const port = probe.address().port; await new Promise(resolve => probe.close(resolve));
-  const child = spawn(process.execPath, ['server.mjs'], { cwd: root, windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'], env: { ...process.env, HOST: host, PORT: String(port), DOUFENG_DATA_DIR: dataDir } });
-  let output = ''; child.stdout.on('data', c => { output += c; }); child.stderr.on('data', c => { output += c; });
-  for (let attempt = 0; attempt < 100; attempt++) {
-    if (output.includes('已就绪')) return { child, port, base: `http://${host === '::1' ? '[::1]' : host}:${port}` };
-    if (child.exitCode !== null) throw new Error(output);
-    await delay(50);
-  }
-  child.kill(); throw new Error(`启动超时：${output}`);
-}
-async function stop(process) { if (process && process.exitCode === null && process.signalCode === null) { const closed = once(process, 'exit'); process.kill(); await closed; } }
 before(async () => {
   await mkdir(temporaryRoot, { recursive: true }); dir = await mkdtemp(join(temporaryRoot, 'http-test-'));
   ({ child, base, port } = await start('127.0.0.1', dir));
@@ -36,6 +20,15 @@ after(async () => {
   if (dir) { assert.ok(resolve(dir).startsWith(resolve(temporaryRoot) + sep)); await rm(dir, { recursive: true, force: true }); }
 });
 async function json(path, options = {}) { const response = await fetch(base + path, options); return { status: response.status, data: await response.json() }; }
+test('video studio loads the local action comparison module from the workbench', async () => {
+  const studio = await fetch(base + '/video-studio.js');
+  assert.equal(studio.status, 200);
+  assert.match(await studio.text(), /import\('\.\/video-compare\.js'\)/);
+  const compare = await fetch(new URL('./video-compare.js', studio.url));
+  assert.equal(compare.status, 200);
+  assert.match(compare.headers.get('content-type'), /javascript/);
+  assert.equal(await compare.text(), await readFile(join(root, 'public', 'video-compare.js'), 'utf8'));
+});
 const put = (state, revision) => json('/api/state', { method: 'PUT', headers: { 'Content-Type': 'application/json', ...(revision ? { 'If-Match': revision } : {}) }, body: JSON.stringify(state) });
 
 const originalPostImage = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVQIHWP4z8DwHwAFgAI/ScLttAAAAABJRU5ErkJggg==', 'base64');
@@ -122,14 +115,71 @@ test('原创图文 HTTP 拒绝跨域、非 JSON、过大内容、路径和任意
   assert.equal((await json('/api/original-posts')).data.revision, revision);
 });
 
+test('脚本与样式按内容重新验证，HTML、工作区与错误响应均不缓存',async()=>{
+  for (const path of ['/startup.js','/app.css','/app.js','/shared/video-covers.mjs']) {
+    const response=await fetch(base+path), tag=response.headers.get('etag');
+    assert.equal(response.status,200);
+    assert.match(tag,/^"[a-f0-9]{64}"$/);
+    assert.match(response.headers.get('cache-control'),/private, no-cache, must-revalidate/);
+    const bytes=await response.arrayBuffer();
+    assert.equal(Number(response.headers.get('content-length')),bytes.byteLength);
+    const head=await fetch(base+path,{method:'HEAD'});
+    assert.equal(head.headers.get('etag'),tag);
+    assert.equal((await head.arrayBuffer()).byteLength,0);
+    for(const method of ['GET','HEAD']) {
+      const again=await fetch(base+path,{method,headers:{'If-None-Match':'"unknown", W/'+tag}});
+      assert.equal(again.status,304);
+      assert.equal(again.headers.get('etag'),tag);
+      assert.equal((await again.arrayBuffer()).byteLength,0);
+    }
+    assert.equal((await fetch(base+path,{headers:{'If-None-Match':'"old"'}})).status,200);
+  }
+  for(const path of ['/','/index.html','/api/state','/not-public.js']) {
+    const response=await fetch(base+path,{headers:{'If-None-Match':'*'}});
+    assert.match(response.headers.get('cache-control'),/no-store/);
+    assert.notEqual(response.status,304);
+    await response.arrayBuffer();
+  }
+  assert.equal((await fetch(base+'/app.js',{method:'POST'})).status,405);
+});
+
+test('从首页逐层加载前端模块、延迟面板和样式，每个本地依赖必须可用并返回正确类型',async()=>{
+  const html=await (await fetch(base+'/')).text();
+  const requests=new Map();
+  function add(spec,from) {
+    const url=new URL(spec,new URL(from,base));
+    assert.equal(url.origin,new URL(base).origin,'需使用本机模块 '+spec);
+    if (!requests.has(url.pathname)) requests.set(url.pathname,from);
+  }
+  for(const [,spec] of html.matchAll(/<(?:script|link)\b[^>]*?\b(?:src|href)=["']([^"']+\.(?:m?js|css)(?:\?[^"']*)?)["']/giu))
+    add(spec,'/');
+  assert.ok(requests.has('/app.js') && requests.has('/app.css'));
+  for(const [path,from] of requests) {
+    const response=await fetch(base+path);
+    const reference=from+' -> '+path;
+    assert.equal(response.status,200,reference);
+    const css=path.endsWith('.css');
+    assert.match(response.headers.get('Content-Type'),css?/text\/css/:/javascript/,reference);
+    const source=await response.text();
+    const pattern=css ? /@import\s+(?:url\()?["']([^"']+\.css)["']/gu
+      : /\b(?:from\s*|import\s*(?:\(\s*)?)["']((?:\.{0,2}\/)[^"'?\n]+\.m?js)(?:\?[^"']*)?["']/gu;
+    for (const [,spec] of source.matchAll(pattern)) add(spec,path);
+  }
+  for (const file of ['/startup.js','/state-sync.js','/workspace-reconcile.js','/shared/video-covers.mjs','/operations.js','/shop-image-picker.js','/backup-check.js'])
+    assert.ok(requests.has(file),file);
+});
+
 test('前端模块可读取，运行数据和源码配置不暴露', async () => {
+  const schedule = await fetch(base + '/shared/task-schedule.mjs');
+  assert.equal(schedule.status, 200); assert.match(schedule.headers.get('Content-Type'), /javascript/);
+  assert.match(await schedule.text(), /function\* recurringTaskTimes/);
   assert.match((await fetch(base + '/amazon-workspace.css')).headers.get('Content-Type'), /text\/css/);
   for (const path of ['/amazon-results.js', '/amazon-demand.js', '/amazon-catalog.js', '/shared/amazon-query-report.mjs', '/shared/amazon-report-reader.mjs', '/shared/amazon-top-terms.mjs', '/shared/amazon-pricing-report.mjs', '/shared/amazon-demand.mjs', '/shared/amazon-catalog.mjs', '/amazon-workspace.js', '/shared/amazon-economics.mjs', '/shared/amazon-logistics.mjs', '/shared/amazon-postal-rates.mjs', '/shared/amazon-postage.mjs', '/shared/amazon-delivery.mjs', '/shared/amazon-buyer-value.mjs', '/shared/amazon-storage.mjs', '/shared/amazon-placement.mjs', '/shared/amazon-procurement.mjs', '/shared/amazon-advertising.mjs', '/shared/amazon-launch.mjs', '/shared/amazon-aftersales.mjs', '/shared/amazon-observations.mjs', '/shared/delimited-text.mjs', '/shared/amazon-offer-table.mjs', '/shared/amazon-assessment.mjs', '/shared/amazon-markdown.mjs', '/shared/amazon-portfolio.mjs', '/shared/amazon-price-history.mjs']) {
     const response = await fetch(base + path);
     assert.equal(response.status, 200, path);
     assert.match(response.headers.get('Content-Type'), /javascript/);
   }
-  for (const path of ['/', '/app.js', '/shop-workspace.js', '/shop-import.js', '/shop-image-picker.js', '/shop-editor-cache.js', '/shop-cards.js', '/workbuddy/connector/lib/shop-products.mjs', '/workbuddy/connector/lib/shop-copy.mjs']) assert.equal((await fetch(base + path)).status, 200, path);
+  for (const path of ['/', '/app.js', '/shop-workspace.js', '/shop-import.js', '/shop-image-picker.js', '/shop-cards.js', '/workbuddy/connector/lib/shop-products.mjs', '/workbuddy/connector/lib/shop-copy.mjs']) assert.equal((await fetch(base + path)).status, 200, path);
   for (const path of ['/runtime/workbench.json', '/server.mjs', '/package.json']) assert.equal((await fetch(base + path)).status, 404, path);
 });
 
@@ -172,12 +222,47 @@ test('保存、过期版本拒绝、手动备份、恢复保护完整闭环', as
   const saved = await put(normalizeState({ account: '备份状态' }), initial.data.revision); assert.equal(saved.status, 200);
   const backup = await json('/api/backups', { method: 'POST', body: JSON.stringify({ label: 'HTTP 验证' }) }); assert.equal(backup.status, 201);
   const newer = await put(normalizeState({ account: '较新状态' }), saved.data.revision); assert.equal(newer.status, 200);
+  const oldManual=await json('/api/backups',{method:'POST',headers:{'If-Match':saved.data.revision},body:'{}'});
+  assert.equal(oldManual.status,409);
+  const preview=await json('/api/backups/'+backup.data.backup.id);
+  assert.match(preview.data.backupRevision,/^[a-f0-9]{64}$/);
+  const restoreInput=input=>json('/api/backups/restore',{method:'POST',headers:{'If-Match':newer.data.revision},
+    body:JSON.stringify({id:backup.data.backup.id,...input})});
+  assert.equal((await restoreInput({backupRevision:'changed'})).status,409);
+  assert.equal((await restoreInput({state:{}})).status,400);
+  assert.equal((await json('/api/backups')).data.backups.some(row=>row.kind==='restore'),false);
+  const previous=patch=>json('/api/state/previous',{headers:{'If-Match':saved.data.revision,'Sec-Fetch-Site':'same-origin',...patch}});
+  assert.equal((await previous({'Sec-Fetch-Site':'cross-site'})).status,403);
+  assert.equal((await previous({'If-Match':'missing'})).status,400);
+  assert.equal((await previous({'If-Match':'0'.repeat(64)})).data.state,null);
+  assert.equal((await previous()).data.state.account,'备份状态');
+  assert.equal((await json('/api/state')).data.revision,newer.data.revision);
   assert.equal((await put(normalizeState({ account: '过期覆盖' }), saved.data.revision)).status, 409);
   const restored = await json('/api/backups/restore', { method: 'POST', headers: { 'If-Match': newer.data.revision }, body: JSON.stringify({ id: backup.data.backup.id }) });
   assert.equal(restored.status, 200); assert.equal(restored.data.state.account, '备份状态');
   const list = (await json('/api/backups')).data.backups;
   const protection = list.find(b => b.kind === 'restore'); assert.ok(protection);
   assert.equal((await json(`/api/backups/${protection.id}`)).data.backup.state.account, '较新状态');
+});
+
+test('工作区常规写入在版本锁内保留提交记录、视频身份和归档关联，拒绝写入不前移版本',async()=>{
+  const first=await json('/api/state');
+  const draft={id:'guarded',format:'视频',platform:'douyin',title:'原版',asset:'one.mp4',
+    localVideo:{sha256:'1'.repeat(64)},platformWorkId:'12345',contentDeclaration:'ai-generated'};
+  const state=normalizeState({drafts:[draft]});
+  const saved=await put(state,first.data.revision);
+  assert.equal(saved.status,200);
+  for (const change of [{platform:'bilibili'},{asset:'two.mp4'},{format:'图文'},{localVideo:{sha256:'2'.repeat(64)}},
+      {platformWorkId:undefined},{contentDeclaration:undefined}]) {
+    assert.equal((await put({...state,drafts:[{...draft,...change}]},saved.data.revision)).status,409);
+  }
+  assert.equal((await json('/api/state')).data.revision,saved.data.revision);
+  const edited=await put({...state,drafts:[{...draft,caption:'补记说明'}]},saved.data.revision);
+  assert.equal(edited.status,200);
+  const recycled=await put({...state,drafts:[],trash:[{id:'stash',collection:'drafts',item:draft}]},edited.data.revision);
+  assert.equal(recycled.status,200);
+  assert.equal((await put({...state,drafts:[{...draft,asset:'other.mp4'}]},recycled.data.revision)).status,409);
+  assert.equal((await put(state,recycled.data.revision)).status,200);
 });
 test('错误的 JSON 与导入数据返回 400', async () => {
   assert.equal((await json('/api/backups', { method: 'POST', body: '{broken' })).status, 400);
@@ -235,6 +320,35 @@ test('图片上传、范围预览和路径隔离', async () => {
   assert.equal((await fetch(base + path, { headers: { Range: 'bytes=99999-' } })).status, 416);
   assert.equal((await json('/api/media?path=' + encodeURIComponent(join(root, 'package.json')))).status, 403);
 });
+test('逐镜预览可核对本机文件的内容，错误版本、其他站点和范围请求均不提供核对结果', async () => {
+  const {createHash}=await import('node:crypto');
+  const {writeFile}=await import('node:fs/promises');
+  const body=Buffer.from('0000ftypisom0000local-preview');
+  const {status,data}=await json('/api/uploads?name=review.mp4',{method:'POST',body});
+  assert.equal(status,201);
+  const file=base+'/api/media?path='+encodeURIComponent(data.path);
+  const digest=createHash('sha256').update(body).digest('hex');
+  const headers={'Sec-Fetch-Site':'same-origin','X-Doufeng-Video-Size':String(body.length),'X-Doufeng-Video-Sha256':digest};
+  const read=extra=>fetch(file,{method:'HEAD',headers:{...headers,...extra}});
+  const ok=await read();
+  assert.equal(ok.status,200);
+  assert.equal(ok.headers.get('x-doufeng-video-verified'),'1');
+  assert.equal(ok.headers.get('content-length'),String(body.length));
+  assert.equal((await read({'Sec-Fetch-Site':'cross-site'})).status,403);
+  assert.equal((await read({Range:'bytes=0-1'})).status,400);
+  assert.equal((await read({'X-Doufeng-Video-Size':'2'})).status,409);
+  assert.equal((await read({'X-Doufeng-Video-Sha256':'bad'})).status,400);
+  const preview=await fetch(file,{headers:{Range:'bytes=0-2'}});
+  assert.equal(preview.status,206);
+  assert.equal(preview.headers.get('x-doufeng-video-verified'),null);
+  assert.equal((await preview.arrayBuffer()).byteLength,3);
+  assert.ok(resolve(data.path).startsWith(resolve(dir)+sep));
+  await writeFile(data.path,Buffer.alloc(body.length,123));
+  const mismatch=await read();
+  assert.equal(mismatch.status,409);
+  assert.equal(mismatch.headers.get('x-doufeng-video-verified'),null);
+});
+
 test('伪装成图片的文本不会作为图片保存', async () => {
   assert.equal((await json('/api/uploads?name=fake.png', { method: 'POST', body: 'this is not an image' })).status, 400);
 });

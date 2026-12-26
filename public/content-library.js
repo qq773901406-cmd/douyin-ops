@@ -1,5 +1,6 @@
 import { esc, dialog, dateTime, csv, request } from './workspace-ui.js';
-import { collectionLabels, recordTitle, validateMetric } from '../workbuddy/connector/lib/workspace-actions.mjs';
+import { collectionLabels, recordTitle, isPlatformMetric } from '../workbuddy/connector/lib/workspace-actions.mjs';
+import { editMetric, manualMetric } from '../workbuddy/connector/lib/metric-entry.mjs';
 import { toolList } from './workspace-navigation.js';
 
 const specs = {
@@ -7,7 +8,7 @@ const specs = {
   ideas: [['title', '选题名称'], ['angle', '角度'], ['hook', '开场钩子', 'textarea'], ['script', '脚本', 'textarea'], ['cta', '结尾互动'], ['duration', '建议时长'], ['bgm', '音乐方向']],
   research: [['title', '主题'], ['creator', '作者'], ['url', '来源链接', 'url'], ['hook', '开场钩子', 'textarea'], ['structure', '内容结构', 'textarea'], ['takeaway', '可借鉴点', 'textarea']],
   comments: [['comment', '原评论', 'textarea'], ['context', '对应内容'], ['replyType', '回复类型'], ['reply', '回复草稿', 'textarea']],
-  metrics: [['mTitle', '视频标题'], ['plays', '播放量', 'number'], ['likes', '点赞', 'number'], ['mComments', '评论', 'number'], ['shares', '分享', 'number'], ['completion', '完播率（%）', 'number'], ['reflection', '复盘结论', 'textarea']]
+  metrics: [['mTitle', '视频标题'], ['plays', '播放量', 'number'], ['likes', '点赞', 'number'], ['mComments', '评论', 'number'], ['shares', '分享', 'number'], ['saves', '收藏', 'number'], ['followers', '新增粉丝', 'number'], ['completion', '完播率（%）', 'number'], ['retention', '5 秒留存（%）', 'number'], ['conversion', '粉丝转化（%）', 'number'], ['baseline', '播放基线', 'number'], ['reflection', '复盘结论', 'textarea']]
 };
 
 export function createContentLibrary({ getState, save, render, notify, openVideo, openDraft, openProduct, openPost, remove, openTool }) {
@@ -33,16 +34,21 @@ export function createContentLibrary({ getState, save, render, notify, openVideo
     if (id && !original) { notify('记录已不存在'); return; }
     const baseline = JSON.stringify(original);
     const fields = specs[key]; const item = original || {};
-    const el = dialog(`${id ? '编辑' : '新建'}${collectionLabels[key]}`, `<form id="library-editor"><div class="form-grid">${fields.map(([name, label, type = 'text'], i) => `<div class="field ${type === 'textarea' ? 'full' : ''}"><label for="lib-${name}">${label}</label>${type === 'textarea' ? `<textarea id="lib-${name}" name="${name}" maxlength="30000" ${i === 0 ? 'required' : ''}>${esc(item[name] || '')}</textarea>` : `<input id="lib-${name}" name="${name}" type="${type}" value="${esc(item[name] ?? (name === 'mTitle' ? item.title : name === 'creator' ? item.author : '') ?? '')}" ${i === 0 ? 'required' : ''} ${type === 'number' ? `min="0" ${name === 'completion' ? 'max="100" step="0.01"' : 'step="1"'}` : 'maxlength="5000"'}>`}</div>`).join('')}</div><p class="form-error" role="alert"></p><div class="form-actions"><button class="button button-green" type="submit">保存记录</button><span class="form-hint">保存后同步到本地工作区。</span></div></form>`, { wide: true, guard: true });
+    const observed = key === 'metrics' && isPlatformMetric(item);
+    const hint = observed ? '<p class="form-hint full">自动回采的原始读数只读，空白表示未采到。可在下方补充复盘结论。</p>' : '';
+    const el = dialog(`${id ? '编辑' : '新建'}${collectionLabels[key]}`, `<form id="library-editor"><div class="form-grid">${hint}${fields.map(([name, label, type = 'text'], i) => `<div class="field ${type === 'textarea' ? 'full' : ''}"><label for="lib-${name}">${label}</label>${type === 'textarea' ? `<textarea id="lib-${name}" name="${name}" maxlength="30000" ${i === 0 ? 'required' : ''}>${esc(item[name] || '')}</textarea>` : `<input id="lib-${name}" name="${name}" type="${type}" value="${esc(item[name] ?? (name === 'mTitle' ? item.title : name === 'creator' ? item.author : '') ?? '')}" ${i === 0 ? 'required' : ''} ${observed ? 'readonly' : ''} ${type === 'number' ? `min="0" ${['completion', 'retention', 'conversion'].includes(name) ? 'max="100" step="0.01"' : 'step="1"'}` : 'maxlength="5000"'}>`}</div>`).join('')}</div><p class="form-error" role="alert"></p><div class="form-actions"><button class="button button-green" type="submit">保存记录</button><span class="form-hint">保存后同步到本地工作区。</span></div></form>`, { wide: true, guard: true });
     el.querySelector('form').onsubmit = event => {
       event.preventDefault(); event.stopPropagation();
       try {
         const current = id ? getState()[key].find(record => record.id === id) : null;
         if (id && JSON.stringify(current) !== baseline) throw new Error('记录已变化，请关闭后重新打开，避免覆盖较新的内容。');
         const data = Object.fromEntries(new FormData(event.target));
-        if (!String(data[fields[0][0]] || '').trim()) throw new Error('请填写第一项内容。');
-        if (key === 'metrics') validateMetric(data);
-        if (current) Object.assign(current, data, { updatedAt: new Date().toISOString() });
+        if (!observed && !String(data[fields[0][0]] || '').trim()) throw new Error('请填写第一项内容。');
+        if (key === 'metrics') {
+          if (current) editMetric(getState(), current, data);
+          else getState().metrics.push({ ...manualMetric(data, getState().drafts), id: crypto.randomUUID() });
+        }
+        else if (current) Object.assign(current, data, { updatedAt: new Date().toISOString() });
         else getState()[key].push({ ...data, id: crypto.randomUUID(), date: new Date().toLocaleDateString('zh-CN'), createdAt: new Date().toISOString(), ...(key === 'records' ? { type: '手动记录' } : {}) });
         save(); el.close(); render(); notify('内容已更新，正在同步');
       } catch (error) { el.querySelector('.form-error').textContent = error.message; }

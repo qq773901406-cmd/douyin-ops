@@ -21,7 +21,7 @@ test('phone QR matches a known byte-mode version 3-L mask 0 test vector',()=>{
   assert.throws(()=>phoneQr('a'.repeat(54)));
 });
 
-async function fixture(t){
+async function fixture(t,{preview}={}){
   const run=(account,status)=>({id:randomUUID(),account,status,owner:734,content:{title:'title '+account+status,caption:'稿件正文',model:'secret'},
     checksums:{poster:'poster-digest',video:'video-digest'}});
   const f={now:Date.now(),account:'本机演示',revision:'internal-revision',decisions:[],reads:[],advisorAccount:'本机演示',
@@ -31,14 +31,15 @@ async function fixture(t){
     works:[{title:'复盘样例',workId:'private',status24:'captured',h24:{plays:300,followers:null,perK:null},status72:'pending'}]})};
   const autopilot={
     store:{read:async()=>({value:{runs:structuredClone(f.runs),config:{key:'secret'},growth:[{account:'本机演示',weeks:[{end:'2026-12-11',plays:9,visits:3,net:-1}]}]},revision:f.revision})},
-    file:async(id,kind,checksum)=>{f.reads.push({id,kind,checksum});return {bytes:Buffer.from('ok'),path:'private'};},
+    reviewSince:async()=>f.since||'',
+    file:async(id,kind,checksum)=>{f.reads.push({id,kind,checksum});return {bytes:f.bytes||Buffer.from('ok'),path:'private'};},
     review:async(input,revision)=>{
       f.decisions.push({input,revision});
       f.runs[0].status=f.uncertain?'uncertain':input.decision==='accept'?'accepted':'rejected';
       f.revision=randomUUID();
     }
   };
-  const svc=createPhoneReview({workspace,advisor,autopilot,now:()=>f.now,networks:()=>[{name:'Loopback',address:'127.0.0.1'}]});
+  const svc=createPhoneReview({workspace,advisor,autopilot,preview,now:()=>f.now,networks:()=>[{name:'Loopback',address:'127.0.0.1'}]});
   const local=createServer((req,res)=>svc.local(req,res,new URL(req.url,'http://localhost')));
   local.listen(0,'127.0.0.1');await once(local,'listening');
   t.after(()=>{svc.close();local.close();local.closeAllConnections();});
@@ -145,6 +146,78 @@ test('phone never claims a successful delivery when the review ledger is uncerta
   const f=await fixture(t);await f.open();f.uncertain=true;
   const {revision}=await f.pair();
   assert.equal((await f.post('review',{id:f.runs[0].id,decision:'accept',revision,note:''})).status,422);
+});
+
+test('review cutoff and pairing are included in the revision even if the edition ledger did not change',async t=>{
+  const f=await fixture(t);f.since='2026-12-12';
+  f.runs[0].day='2026-12-12';
+  f.runs.push({...f.runs[0],day:'2026-12-10',id:randomUUID()});
+  await f.open();
+  const {revision,runs}=await f.pair();
+  assert.deepEqual(runs.map(r=>r.id),[f.runs[0].id]);
+  const id=runs[0].id;
+  f.since='2026-12-11';
+  assert.equal((await f.post('media',{revision,id,kind:'video'})).status,409);
+  assert.equal((await f.post('review',{revision,id,decision:'accept',note:''})).status,409);
+  assert.equal(f.decisions.length,0);
+  f.since='2026-12-13';
+  assert.deepEqual((await (await f.post('inbox')).json()).runs,[]);
+  f.runs[0].finishedAt='2026-12-12T16:30:00Z';
+  assert.deepEqual((await (await f.post('inbox')).json()).runs.map(r=>r.id),[id]);
+});
+
+test('phone preview cache is scoped to the pairing and digest, never replacing original video or image',async t=>{
+  let calls=0;
+  const f=await fixture(t,{preview:async bytes=>{calls++;return bytes.subarray(0,40);}});
+  await f.open();
+  const {revision,runs:[{id}]}=await f.pair();
+  const hint={'X-Doufeng-Preview':'compact'};
+  const get=(kind='video',headers=hint)=>f.post('media',{revision,id,kind},headers);
+  assert.equal(await (await get()).text(),'ok');
+  assert.equal(calls,0);
+  f.bytes=Buffer.alloc(8*1024*1024,31);
+  for(let i=0;i<2;i++){
+    const res=await get();
+    assert.equal(res.headers.get('x-doufeng-preview'),'compact');
+    assert.equal(Number(res.headers.get('x-doufeng-original-size')),f.bytes.length);
+    assert.deepEqual(Buffer.from(await res.arrayBuffer()),f.bytes.subarray(0,40));
+  }
+  assert.equal(calls,1);
+  assert.equal(f.reads.length,3);
+  f.runs[0].checksums.video='new-digest';
+  assert.equal((await (await get()).arrayBuffer()).byteLength,40);
+  assert.equal(calls,2);
+  const full=await get('video',{});
+  assert.equal(full.headers.get('x-doufeng-preview'),'original');
+  assert.deepEqual(Buffer.from(await full.arrayBuffer()),f.bytes);
+  f.bytes=Buffer.from('poster');
+  assert.equal(await (await get('poster')).text(),'poster');
+  assert.equal(f.decisions.length,0);
+});
+
+test('a slow preview cannot return old media after an edition revision or account change',async t=>{
+  const started=Promise.withResolvers(),ready=Promise.withResolvers();
+  const f=await fixture(t,{preview:async()=>{started.resolve();return ready.promise;}});
+  f.bytes=Buffer.alloc(8*1024*1024);await f.open();
+  const {revision,runs:[{id}]}=await f.pair();
+  const first=f.post('media',{revision,id,kind:'video'},{'X-Doufeng-Preview':'compact'});
+  await started.promise;
+  f.revision='after replacement';
+  ready.resolve(Buffer.from('stale preview'));
+  const res=await first;
+  assert.equal(res.status,409);
+  assert.doesNotMatch(await res.text(),/stale preview/);
+  assert.equal(f.decisions.length,0);
+});
+
+test('a failed encoder falls back to a verified original without exposing diagnostics',async t=>{
+  const f=await fixture(t,{preview:async()=>{throw Error('private media path');}});
+  f.bytes=Buffer.alloc(8*1024*1024,17);await f.open();
+  const {revision,runs:[{id}]}=await f.pair();
+  const res=await f.post('media',{revision,id,kind:'video'},{'X-Doufeng-Preview':'compact'});
+  assert.equal(res.headers.get('x-doufeng-preview'),'original');
+  assert.deepEqual(Buffer.from(await res.arrayBuffer()),f.bytes);
+  assert.equal(f.decisions.length,0);
 });
 
 test('phone access expires and is revoked after account changes and on disconnect',async t=>{

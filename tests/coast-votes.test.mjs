@@ -29,6 +29,14 @@ function fixture({ who = ['account-one'], works = [videos], comments = [empty] }
   return { cli, calls, read: input => readCoastVotes(cli, { workId, options, ...input }) };
 }
 
+test('an owner-only, in-review or deleted post is rejected before reading comments',async()=>{
+  for (const flag of [{PrivateStatus:1},{IsInReview:true},{IsDelete:1},{IsPublic:false}]) {
+    const f=fixture({works:[{...videos,Videos:[{...video,...flag}]}]});
+    await assert.rejects(f.read(),/不可公开/);
+    assert.ok(!f.calls.some(args=>args[0]==='comment'));
+  }
+});
+
 test('coast votes verify the work, preserve int64 IDs and cursors, and return only aggregates', async () => {
   const f = fixture({
     works: [{ Videos: [{...video, VideoId:'999'}], HasMore: true, Cursor: '9007199254740993' }, videos],

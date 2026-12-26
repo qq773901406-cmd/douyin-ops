@@ -105,6 +105,8 @@ node scripts/bilibili-workflow.mjs record-user-submission --id <原准备任务I
 
 恢复时 `show --id ...`，再到平台查看已有作品和草稿。`submitting` 与 `uncertain` 先核实；有 BVID 就沿用并保存结果。只有用户明确确认完全未投稿、平台核实也无对应作品时，才能执行 `confirm-not-submitted --id ... --authorization "<本次确认>" --evidence ... --note ...`，之后重新准备。已取得 BVID 的记录不支持此回退。
 
+旧回执即使只保留作品链接，也按链接中的 BVID 保护。结果不明时若已确认作品链接，请一并保存。已登记送审的条目不可降级为结果不明。升级公开时保留上一次观察和截图凭据。提交前新确认的账号 UID 会参与查重，取得写锁后还会再次核实本条清单、视频和封面。核对失败时请保留现场记录，不点击投稿。
+
 尚未开始提交的清单需要改视频、文案或账号时，先 `abandon --id ... --note "修改清单"`，再 `prepare` 新清单。不要直接改 `jobs.json`、清锁或用工作区导入制造授权。
 
 ## 7. 收尾与存储

@@ -48,6 +48,11 @@
 .df .pulse-heading{margin-bottom:18px}
 .df .pulse-summary{padding:0 25px 13px;margin-top:-7px}
 .df .pulse-review .pulse-card-foot{text-align:center;padding:11px}
+.df .pulse-pages{display:flex;align-items:center;justify-content:center;flex-wrap:wrap;gap:6px;padding:14px 6px 2px}
+.df .pulse-review .pulse-pages{padding-bottom:12px}
+.df .pulse-pages select{width:auto;max-width:100%;height:34px;padding:4px 24px 4px 9px;border:1px solid #d8e2d5;border-radius:8px;font-size:12px;color:#214c39;background-color:#fff;font-variant-numeric:tabular-nums}
+.df .pulse-pages .pulse-text-button{min-height:34px;font-size:12px;padding:5px 7px}
+.df .pulse-pages .pulse-text-button:disabled{color:#849087;cursor:default}
 .df .pulse-day-empty .pulse-text-button{margin-top:12px}
 @media(max-width:1080px){
  .df .pulse-main-grid{grid-template-columns:minmax(0,1fr)}
@@ -95,6 +100,11 @@
 .pulse-focus-meta strong{color:#d9f2a7;letter-spacing:1px}
 .pulse-focus-meta span{border-left:1px solid #ffffff47;padding-left:12px;line-height:1.1}
 .pulse-focus-actions{margin-top:16px}
+.td-film:not([hidden]){display:grid;gap:7px;max-width:415px;margin:13px 0 4px;font-size:12px;font-variant-numeric:tabular-nums;color:#235339;--bar:#2a7851;--track:#e8f3e5}
+.pulse-focus-body .td-film{color:#e6f8c2;--bar:#dafa9b;--track:#ffffff30}
+.td-film progress{appearance:none;display:block;width:100%;height:5px;border:0;overflow:hidden;border-radius:8px;background:var(--track);accent-color:var(--bar)}
+.td-film progress::-webkit-progress-bar{background:transparent}
+.td-film progress::-webkit-progress-value{background:var(--bar);border-radius:8px}
 .df .pulse-focus-actions button{display:inline-flex;align-items:center;gap:7px;border:0;border-radius:9px;background:transparent;padding:8px;font-size:13px;font-weight:600;line-height:1.5}
 .df .pulse-focus-actions button:first-child{background:#dafa9b;color:#133a2b;padding:9px 16px}
 .df .pulse-focus-actions button:hover{background:#ffffff20}
@@ -144,12 +154,16 @@
 
 /* Today keeps the decision and the exact edition being reviewed together. */
 .df .td-shell{overflow:hidden;min-width:0;container-type:inline-size}
+.df .td-episode{display:flex;align-items:center;justify-content:space-between;gap:14px;text-align:left;width:100%;padding:14px clamp(18px,2.4cqi,32px);background:#fbfaf1;border:0;border-bottom:1px solid #ece9da;color:#685932;font-size:13px;line-height:1.65;overflow-wrap:anywhere}
+.df .td-episode:hover{background:#f7f5e7}
+.td-episode strong{color:#52451f;margin-right:8px;font-weight:650}
+.td-episode b{display:flex;gap:4px;align-items:center;flex:none;color:#5e5127;font-weight:600}
 .df .td-stage{display:grid;grid-template-columns:clamp(216px,23cqi,266px) minmax(0,1fr);gap:19px clamp(22px,3.2cqi,48px);padding:clamp(18px,2.4cqi,32px);align-items:center}
 .td-preview{grid-row:1/3;align-self:center;overflow:hidden;border-radius:15px;position:relative;background:#10271e;aspect-ratio:9/16;box-shadow:0 8px 20px #11281910;isolation:isolate}
 .df .td-preview :is(video,img,.td-watch){display:block;position:absolute;inset:0;width:100%;height:100%;padding:0;border:none;object-fit:contain;background:#10271e}
 .df .td-watch:focus-visible{outline-offset:-4px!important;z-index:1}
-.df .td-watch img{object-fit:cover;transition:transform .3s}
-.df .td-watch:hover img{transform:scale(1.025)}
+.df .td-watch img{object-fit:contain}
+.df .td-watch:hover span{background:#08291e}
 .df .td-watch span{position:absolute;inset:auto 0 7% 0;width:fit-content;margin:auto;display:flex;align-items:center;justify-content:center;gap:6px;padding:10px 16px;background:#08291ed9;border:1px solid #ffffff78;border-radius:40px;backdrop-filter:blur(8px);font-size:13px;font-weight:600;color:white}
 .td-copy{min-width:0;align-self:center}
 .td-heading,.td-links,.td-act,.td-rail,.td-options button,.td-report summary,.df .td-link,.td-act button,.td-rail button,.td-done span,.td-heading span,.td-warning,.td-fold>summary{display:flex;align-items:center;gap:7px}
@@ -159,6 +173,7 @@
 .td-heading small{color:#65776b;font-size:13px}
 .df .td-shell h2{font-size:clamp(23px,2.55cqi,32px);letter-spacing:-.5px;line-height:1.4;margin:13px 0 5px;overflow-wrap:anywhere;font-weight:700}
 .df .td-reason,.td-done p{font-size:14px;line-height:1.7;color:#355944;margin:0}
+.df .td-report .td-why{display:none}
 .df .td-caption{margin:15px 0 10px;overflow-wrap:anywhere;line-height:1.6;color:#45564a;font-size:14px;padding:0 12px 0 15px;border-left:3px solid #d9e6d0}
 .df .td-caption span{display:block;white-space:pre-wrap}
 .df .td-caption span+span{margin-top:4px}
@@ -179,6 +194,9 @@
 .df .td-options{display:grid;grid-template-columns:repeat(auto-fit,minmax(0,1fr));gap:10px;min-width:0}
 .df .td-options button{padding:9px;gap:10px;background:#fafbf9;border:1px solid #e1e8df;border-radius:11px;min-width:0;text-align:left}
 .df .td-options button:hover{border-color:#8baa90}
+.df .td-options [data-today=compare]{border-style:dashed;border-color:#aac9b4;color:#186144;background:#f9fcfa;justify-content:center}
+.df .td-options [data-today=compare] span{flex:0 1 auto}
+.df .td-options [data-today=compare]:hover{background:#f0f8ec;border-color:#689b76}
 .df .td-options [aria-pressed=true]{background:#eff7e8;border-color:#5f926e;color:#175738}
 .df .td-options img{width:33px;height:45px;object-fit:cover;border-radius:5px;flex:none}
 .td-options span{min-width:0;flex:1}
@@ -187,7 +205,9 @@
 .td-options strong{font-size:13px;font-weight:600}
 .df .td-rail{padding:13px 2.5%;gap:8px 20px;border-top:1px solid #e6ece4;background:#f8faf6;color:#526b5b;font-size:12px;line-height:1.6}
 .td-rail span{display:inline-flex;align-items:center;gap:7px}
-.df .td-rail button{margin-left:auto;font-size:12px}
+.df .td-rail button{font-size:12px}
+.df .td-rail button:hover{text-decoration:underline;text-underline-offset:3px}
+.df .td-week{margin-left:auto}
 .td-rail b{font-size:15px}
 .df .td-secondary{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:13px}
 .df .td-warning{grid-column:1/-1;background:#fffaf0;border:1px solid #eae3ce;color:#795c21;font-size:13px;padding:12px 18px;border-radius:11px;text-align:left}
@@ -209,11 +229,27 @@
 }
 @container(max-width:645px){
  .df .td-stage{grid-template-columns:minmax(0,1fr);gap:11px;padding:16px}
- .td-preview{grid-row:auto;width:min(38%,165px);margin:auto}
- .td-preview:has(video){width:min(80%,290px)}
- .df .td-watch span{font-size:12px;padding:8px 12px}
- .df .td-options{grid-row:1;gap:6px}
+ .df .td-episode{font-size:12px;padding:11px 16px;gap:9px}
+ .td-episode strong{display:block}
+ .td-preview{grid-row:auto;width:min(80%,290px);margin:auto}
+ .td-stage:has(.td-watch){grid-template-columns:min(34%,135px) minmax(0,1fr);gap:8px 14px}
+ .td-stage:has(.td-watch) .td-copy{display:contents}
+ .td-stage:has(.td-watch) .td-copy>*{grid-column:1/-1}
+ .td-stage:has(.td-watch) .td-copy>.td-summary{grid-column:2;min-width:0}
+ .td-stage:has(.td-watch) .td-preview{width:100%;grid-column:1}
+ .df .td-watch span{white-space:nowrap;font-size:12px;padding:7px 9px;gap:4px}
+ .df .td-links{gap:6px 12px}
+ .df .td-reason{font-size:13px;line-height:1.6}
+ .df .td-caption[data-short=true]{max-height:6.4em}
+ .df .td-stage>[data-player]+.td-copy>.td-link{justify-self:start}
+ .df .td-stage:has(.td-watch) .td-act{margin:3px 0 0}
+ .df .td-stage:has(.td-watch) .td-caption{margin:6px 0 0}
+ .df .td-stage:has(.td-watch) .td-options{margin-bottom:5px}
+ .df .td-stage:has(.td-watch) .td-heading small{font-size:11px}
+ .df .td-stage:has(.td-watch) h2{font-size:clamp(17px,5cqi,22px);margin-top:7px}
+ .df .td-options{grid-row:1;grid-column:1/-1;gap:6px}
  .df .td-options button{gap:5px;padding:6px}
+ .df .td-options:has(button:nth-child(3)) img{display:none}
  .td-options small,.td-options strong{font-size:11px}
  .df .td-shell h2{font-size:21px;margin-top:8px}
  .df .td-heading{gap:8px}
@@ -225,6 +261,18 @@
  .td-done>img{width:70px}
  .df .td-rail{padding:12px;font-size:11px}
  .df .td-rail button{margin-left:0}
+}
+@container(max-width:320px){
+ .df .td-stage:has(.td-watch) .td-reason{display:none}
+ .df .td-stage:has(.td-watch) .td-report .td-why{display:block}
+ .df .td-stage:has(.td-watch){gap:6px 11px}
+ .df .td-stage:has(.td-watch) .td-caption{font-size:13px;margin-top:3px;padding-inline:10px 0}
+ .df .td-episode{font-size:12px;line-height:1.45;padding:10px 12px}
+ .df .td-options img{display:none}
+ .df .td-watch span{padding:6px 8px}
+ .df .td-watch svg{display:none}
+ .df .td-act button{padding:8px}
+ .df .td-stage{padding:12px}
 }
 @media(max-width:940px){
  .df .td-secondary{grid-template-columns:minmax(0,1fr)}

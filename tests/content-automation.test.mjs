@@ -11,6 +11,8 @@ import { ContentAutomation, validateContentUrl, assertPublicContentHost, parseOb
   selectEvidenceFacts, buildEvidenceIdea, classifyComment, commentReply, productSearchUrl, readContentDOM } from '../server/content-automation.mjs';
 import { downloadPublicImage, validatePublicImageUrl, imageExtension } from '../server/content-download.mjs';
 import { LocalTextGeneration } from '../server/local-text-generation.mjs';
+import { PetVideoPipeline } from '../server/pet-video-pipeline.mjs';
+import { BskWindowGuard } from '../lib/bsk-window-guard.mjs';
 
 const at = '2026-10-23T10:00:00.000Z';
 const newsUrl = 'https://www.ithome.com/0/100/123.htm';
@@ -180,6 +182,129 @@ test('browser-backed read obtains fresh instance and session, invokes only fixed
   assert.equal((await service.run('research', { urls: [newsUrl], browserId: 'stale-instance' })).output.code, 'BROWSER_REQUIRED');
 });
 
+function batchBrowser(observe) {
+  const calls = [], history = [];
+  let location;
+  return {
+    calls, history,
+    async browsers() { calls.push('list'); return [{ id: 'selected' }]; },
+    async session(id, action) {
+      assert.equal(id, 'selected');
+      calls.push('start');
+      try { return await action('owned'); }
+      finally { calls.push('stop'); }
+    },
+    async accountInSession(id) { assert.equal(id, 'owned'); calls.push('account'); return { accountId: 'mine' }; },
+    async command(args, timeout, options) {
+      assert.equal(args[0], 'navigate'); assert.equal(args[3], 'owned');
+      location = args[1]; history.push([location, options?.previousContentUrl]);
+      calls.push('navigate');
+    },
+    async inspectDOM(args) {
+      assert.equal(args[0], 'evaluate'); assert.ok(args.includes('owned'));
+      calls.push('read');
+      return { value: await observe(location, history.length) };
+    }
+  };
+}
+
+test('萌宠参考采集只认本次预约，三页共用一个已核对账号的窗口，预约不能被后续任务复用',async t=>{
+  const windows=new BskWindowGuard();
+  const links=[workUrl,'https://www.douyin.com/video/23456789','https://www.douyin.com/video/34567890'];
+  const publisher=batchBrowser(url=>({...source,url,title:'萌宠素材',paragraphs:['猫咪在纸箱旁等待小狗。']}));
+  const session=publisher.session;
+  publisher.session=async(id,action,reservation)=>{
+    const release=await windows.claim(reservation);
+    try { return await session(id,action); }
+    finally { await release(); }
+  };
+  const {root,workspace,service}=await harness(t,{publisher,readPage:undefined});
+  const pipeline=new PetVideoPipeline(root,{content:service,workspace});
+  const settings={model:'test-fixture',referenceUrls:links,firstFrames:[join(root,'frame.png')],duration:20,audioMode:'original-music'};
+  const options={binding:{accountId:'mine',browserId:'selected'},windowReservation:await windows.acquire()};
+  const evidence=await pipeline.collect(settings,options);
+  assert.deepEqual(evidence.sources.map(s=>s.url),links);
+  assert.deepEqual(publisher.calls,['list','start','account','navigate','read','navigate','read','navigate','read','stop']);
+  assert.equal(windows.status().busy,false);
+  await assert.rejects(pipeline.collect(settings,options),error=>error.code==='BROWSER_WINDOW_BUSY');
+  assert.equal(publisher.calls.filter(step=>step==='start').length,1);
+  assert.equal(windows.status().busy,false);
+});
+
+test('a research batch verifies one account and reuses one session, closed before supplemental RSS', async t => {
+  const second = newsUrl.replace('123.htm', '456.htm');
+  const publisher = batchBrowser(url => ({ ...source, url: url + '#section' }));
+  const { service } = await harness(t, { publisher, readPage: undefined, collectNews: async () => {
+    publisher.calls.push('feed');
+    return { items: [article], warnings: [], at };
+  } });
+  const result = await service.run('research', { urls: [newsUrl, second], accountId: 'mine', feedUrl: article.sourceUrl });
+  assert.equal(result.status, 'completed');
+  assert.deepEqual(publisher.calls, ['list', 'start', 'account', 'navigate', 'read', 'navigate', 'read', 'stop', 'feed']);
+  assert.deepEqual(publisher.history, [[newsUrl, undefined], [second, newsUrl + '#section']]);
+  assert.deepEqual(result.output.evidence.map(row => row.url), [newsUrl, second]);
+  publisher.calls.length = 0;
+  await service.run('research', { feedUrl: article.sourceUrl });
+  assert.deepEqual(publisher.calls, ['feed']);
+});
+
+test('batch does not open on private DNS, continue after cancellation or use a different account', async t => {
+  const publisher = batchBrowser(url => ({ ...source, url }));
+  const { service, workspace } = await harness(t, { publisher, readPage: undefined, lookup: async () => [{ address: '127.0.0.1', family: 4 }] });
+  const urls = [newsUrl, newsUrl.replace('123.htm', '456.htm')];
+  assert.equal((await service.run('research', { urls })).status, 'requires_action');
+  assert.deepEqual(publisher.calls, []);
+  service.lookup = lookup;
+  assert.equal((await service.run('research', { urls, accountId: 'other' })).output.code, 'ACCOUNT_MISMATCH');
+  assert.deepEqual(publisher.calls, ['list', 'start', 'account', 'stop']);
+  publisher.calls.length = 0;
+  const controller = new AbortController();
+  await assert.rejects(service.run('research', { urls }, { signal: controller.signal, reportProgress: () => {
+    if (publisher.history.length) controller.abort(new Error('cancel batch'));
+  } }), /cancel batch/);
+  assert.deepEqual(publisher.calls, ['list', 'start', 'navigate', 'read', 'stop']);
+  assert.equal((await workspace.read()).value.research.length, 0);
+});
+
+test('a second page login, stale document or redirected host halts the batch without further navigation', async t => {
+  const urls = [newsUrl, newsUrl.replace('123.htm', '456.htm'), newsUrl.replace('123.htm', '789.htm')];
+  for (const [code, change] of [['LOGIN_REQUIRED', { needsHuman: true }], ['SOURCE_UNCHANGED', { url: newsUrl }], ['SOURCE_REDIRECTED', { url: workUrl }]]) {
+    const publisher = batchBrowser((url, n) => ({ ...source, url, ...(n === 2 && change) }));
+    const { service, workspace } = await harness(t, { publisher, readPage: undefined });
+    assert.equal((await service.run('research', { urls })).output.code, code);
+    assert.deepEqual(publisher.calls, ['list', 'start', 'navigate', 'read', 'navigate', 'read', 'stop']);
+    assert.equal((await workspace.read()).value.research.length, 0);
+  }
+});
+
+test('discovery and all detail reads share one browser, released before image downloads', async t => {
+  const links = [productUrl, productUrl.replace('12345678', '90001')];
+  const search = productSearchUrl('收纳');
+  const publisher = batchBrowser(url => ({ ...source, url, offers: links.map(url => ({ url, title: '收纳' })),
+    images: [{ url: 'https://detail.1688.com/product.png' }] }));
+  const { service } = await harness(t, { publisher, readPage: undefined, downloadImage: async () => {
+    publisher.calls.push('image');
+    return { bytes: 1, name: 'product.png', path: 'product.png' };
+  } });
+  const result = await service.run('productDiscover', { keywords: '收纳', downloadImages: true });
+  assert.equal(result.status, 'completed');
+  assert.deepEqual(publisher.history, [[search, undefined], [links[0], search], [links[1], links[0]]]);
+  assert.deepEqual(publisher.calls, ['list', 'start', 'navigate', 'read', 'navigate', 'read', 'navigate', 'read', 'stop', 'image', 'image']);
+  assert.deepEqual(result.output.evidence.map(row => row.url), [search, ...links]);
+  publisher.calls.length = 0;
+  assert.equal((await service.run('productResearch', { urls: links })).status, 'completed');
+  assert.deepEqual(publisher.calls, ['list', 'start', 'navigate', 'read', 'navigate', 'read', 'stop']);
+});
+
+test('product redirects must preserve the requested item, including unique marketplace id parameters', async t => {
+  const { service, workspace } = await harness(t, { readPage: async url => ({ ...source, url: url.replace('12345678', '909090') }) });
+  for (const url of [productUrl, 'https://item.taobao.com/item.htm?id=12345678', 'https://item.jd.com/12345678.html']) {
+    assert.equal((await service.run('productResearch', { urls: [url] })).output.code, 'PRODUCT_MISMATCH');
+  }
+  assert.throws(() => validateContentUrl('https://item.taobao.com/item.htm?id=12&id=34', 'productResearch'), { code: 'INVALID_PRODUCT_URL' });
+  assert.equal((await workspace.read()).value.products.length, 0);
+});
+
 test('browser observation waits for hydration using bounded reads and never turns loading into empty comments', async t => {
   let evaluates = 0, pauses = 0;
   const publisher = { browsers: async () => [{ id: 'fresh' }], session: async (_id, action) => action('owned'),
@@ -274,6 +399,72 @@ test('capture keeps unobservable values unknown and verifies creator account', a
   assert.equal((await service.run('capture', { url: workUrl })).output.code, 'METRICS_REQUIRED');
   service.pageReader = async () => ({ ...source, url: 'https://creator.douyin.com/creator-micro/content/manage', manage: { accountIds: ['someoneelse'], cards: [{ title: '作品', metrics: { 播放: '1' } }] } });
   assert.equal((await service.run('capture', { url: 'https://creator.douyin.com/creator-micro/content/manage', extractor: 'creatorMetrics', accountId: 'mine' })).output.code, 'ACCOUNT_MISMATCH');
+});
+
+test('创作者中心回采同时核对两次读取的页面、账号和卡片指标，不把无读数当零', async t => {
+  const url = 'https://creator.douyin.com/creator-micro/content/manage?order=recent';
+  const input = { url, extractor: 'creatorMetrics', accountId: 'mine' };
+  const card = { title: '作品', time: '2026年10月23日 09:00', status: '已发布', metrics: { 播放: '0', 收藏: '1.4万' } };
+  const manage = { url, cards: [card], accountIds: ['mine'] };
+  const valid = { ...source, url, accountIds: ['mine'], manage };
+  let current;
+  const { service, workspace } = await harness(t, { readPage: async () => current });
+  for (const [changes, code] of [
+    [{ url: url + '&change=1' }, 'SOURCE_CHANGED'],
+    [{ accountIds: ['other'] }, 'ACCOUNT_MISMATCH'],
+    [{ manage: { ...manage, accountIds: ['mine', 'other'] } }, 'ACCOUNT_REQUIRED'],
+    [{ manage: { ...manage, url: url + '&page=2' } }, 'SOURCE_CHANGED'],
+    [{ manage: { ...manage, url: 'https://creator.douyin.com/creator-micro/home' } }, 'INVALID_URL'],
+    [{ manage: { ...manage, needsHuman: true } }, 'LOGIN_REQUIRED'],
+    [{ manage: { ...manage, cards: [null, { ...card, metrics: null }] } }, 'METRICS_REQUIRED'],
+    [{ manage: { ...manage, cards: [{ ...card, metrics: { 点赞: '1.2万' } }] } }, 'METRICS_REQUIRED']
+  ]) {
+    current = { ...valid, ...changes };
+    const result = await service.run('capture', input);
+    assert.equal(result.status, 'requires_action'); assert.equal(result.output.code, code);
+  }
+  assert.deepEqual((await workspace.read()).value.records, []);
+  current = valid;
+  const result = await service.run('capture', input);
+  assert.equal(result.status, 'completed');
+  assert.deepEqual(result.output.details[0].metrics, { plays: 0 });
+  assert.equal(result.output.evidence[0].url, url);
+  assert.equal((await workspace.read()).value.records.length, 1);
+});
+
+test('账号主页回采拒绝跳到别的目标和多个账号，允许绑定账号的真实跳转', async t => {
+  const publicUrl = 'https://www.douyin.com/user/public-abc', self = 'https://www.douyin.com/user/self';
+  let current;
+  const { service, workspace } = await harness(t, { readPage: async () => current });
+  const capture = (url, accountId) => service.run('capture', { url, accountId, extractor: 'account' });
+  current = { ...source, url: publicUrl, accountIds: ['research'] };
+  assert.equal((await capture(self, 'mine')).output.code, 'ACCOUNT_MISMATCH');
+  assert.equal((await capture(self)).output.code, 'ACCOUNT_MISMATCH');
+  assert.equal((await capture(publicUrl + '-other', 'mine')).output.code, 'ACCOUNT_MISMATCH');
+  current.accountIds = ['mine','research'];
+  assert.equal((await capture(publicUrl, 'mine')).output.code, 'ACCOUNT_REQUIRED');
+  assert.equal((await workspace.read()).value.records.length, 0);
+  current.accountIds = ['research'];
+  assert.equal((await capture(publicUrl, 'mine')).status, 'completed');
+  current = { ...source, url: 'https://www.douyin.com/user/my-secuid', accountIds: ['mine'] };
+  assert.equal((await capture(self, 'mine')).status, 'completed');
+  assert.equal((await workspace.read()).value.records.length, 2);
+});
+
+test('视频播放器编号必须唯一且与路径一致，目标异常时跳过读取或丢弃错误的页面结果', async t => {
+  let reads = 0;
+  const { service, workspace } = await harness(t, { readPage: async () => {
+    reads++;
+    return { ...source, url: workUrl + '?modal_id=12345678&modal_id=999', publicMetrics: { 点赞: '5' } };
+  } });
+  for (const tail of ['?modal_id=', '?modal_id=999', '?modal_id=12345678&modal_id=999', '?modal_id=12345678&modal_id=12345678']) {
+    assert.throws(() => validateContentUrl(workUrl + tail, 'comments'), { code: 'WORK_MISMATCH' });
+    assert.equal((await service.run('capture', { url: workUrl + tail })).output.code, 'WORK_MISMATCH');
+  }
+  assert.equal(reads, 0);
+  assert.equal((await service.run('capture', { url: workUrl })).output.code, 'WORK_MISMATCH');
+  assert.equal(reads, 1);
+  assert.equal((await workspace.read()).value.records.length, 0);
 });
 
 test('product research writes five real local reports, preserves unknown costs, and only records image source URLs', async t => {
