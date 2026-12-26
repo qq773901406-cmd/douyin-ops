@@ -1,5 +1,6 @@
 import { esc, localDay, localInput, dateTime, csv } from './workspace-ui.js';
-import { shopPlatforms } from '../workbuddy/connector/lib/shop-products.mjs';
+import { shopPlatforms, productDraftImages, productDraftWarning, withoutDraftImage } from '../workbuddy/connector/lib/shop-products.mjs';
+import { productCopyWarning } from '../workbuddy/connector/lib/shop-copy.mjs';
 import { isDouyinVideoDraft, publicationRecorded } from '../shared/publish-target.mjs';
 
 const statuses = ['待人工准备', '待检查', '可发布', '已发布'];
@@ -62,12 +63,52 @@ export function createPublishPlanner({ getState, save, render, notify, go, remov
   function results() { return `<div class="list-meta"><span>${filtered().length} 条内容${day ? ` · ${day}` : ''}</span>${day ? '<button class="text-link" data-plan="clear-day">清除日期筛选</button>' : ''}</div>${mode === 'calendar' ? calendar() : list()}`; }
   function updateResults() { const el = document.querySelector('#plan-results'); if (el) el.innerHTML = results(); }
   const input = (label, name, type = 'text', full = false) => `<div class="field ${full ? 'full' : ''}"><label for="plan-${name}">${label}</label>${type === 'textarea' ? `<textarea name="${name}" id="plan-${name}" maxlength="5000">${esc(values[name])}</textarea>` : `<input name="${name}" id="plan-${name}" type="${type}" value="${esc(values[name])}" ${name === 'pubTitle' ? 'required maxlength="120"' : 'maxlength="5000"'}>`}</div>`;
+  function copyMarkup() {
+    const hint = values.sourceProductId || values.sourceProductIds?.length ? productCopyWarning(values.caption) : '';
+    const note = hint ? `<p class="form-hint danger-text" role="status" data-product-copy-warning>${esc(hint)}</p>` : '';
+    return note;
+  }
+  function canEditImages() {
+    const state = getState();
+    const original = selected && state.drafts.find(d => d.id === selected);
+    return !publicationRecorded(values, state.metrics) && (!selected || (original && !publicationRecorded(original, state.metrics)));
+  }
+  function imageReview() {
+    if (values.format !== '图文') return '';
+    const products = getState().products;
+    const warning = productDraftWarning(values, products);
+    if (!warning && !values.sourceProductId && !values.sourceProductIds?.length) return '';
+    const entries = productDraftImages(values, products);
+    const editable = canEditImages();
+    const alert = warning ? `<p class="form-hint" role="status" data-product-asset-warning>${esc(warning)}</p>` : '';
+    if (!entries.length) return alert;
+    return alert + `<section class="shop-draft-images" aria-label="商品草稿图片">
+      <p>已关联 ${entries.length} 张图片。修改主图路径不会自动替换下方列表。</p>
+      ${entries.map(row => `<div><span>${row.primary ? '主图' : '图片 ' + (row.index + 1)}${row.internal ? ' · 内部卡片' : ''}</span>
+        <span title="${esc(row.path)}">${esc(String(row.path).split(/[\\/]/).at(-1) || '路径待核对')}</span>
+        ${editable ? `<button type="button" class="text-link" data-plan="remove-product-image" data-index="${row.index}">从草稿移除</button>` : ''}
+      </div>`).join('')}
+    </section>`;
+  }
   function view() {
     return `<div class="page-head"><div><p class="eyebrow">PUBLISH PLANNER</p><h1>发布计划</h1><p>准备素材、安排时间、完成检查，再记录真实发布结果。这里不会自动发布。</p></div><div class="page-actions"><button class="button button-light" data-plan="export">导出排期 CSV</button><button class="button button-green" data-plan="new">＋ 新建草稿</button></div></div>
-      <div class="planner-layout"><section class="card"><div class="card-title"><h3>${selected ? '编辑发布草稿' : '新建发布草稿'}</h3><span class="pill" id="plan-dirty">${dirty ? '编辑已暂存' : '填写后保存'}</span></div><form id="planner-form"><div class="form-grid">${input('内容标题', 'pubTitle', 'text', true)}<div class="field"><label for="plan-format">内容形式</label><select id="plan-format" name="format">${['视频', '图文'].map(v => `<option ${values.format === v ? 'selected' : ''}>${v}</option>`).join('')}</select></div><div class="field"><label for="plan-status">制作阶段</label><select name="status" id="plan-status">${statuses.map(v => `<option ${values.status === v ? 'selected' : ''}>${v}</option>`).join('')}</select></div><div class="field full"><label for="plan-platform">发布平台</label><select id="plan-platform" name="platform">${Object.entries(shopPlatforms).map(([key, label]) => `<option value="${key}" ${values.platform === key ? 'selected' : ''}>${label}</option>`).join('')}</select></div>${input('计划发布时间', 'scheduledAt', 'datetime-local', true)}${input('素材路径或备注', 'asset', 'text', true)}${input('封面说明', 'cover', 'text', true)}${input('发布文案', 'caption', 'textarea', true)}${input('话题标签', 'hashtags', 'text', true)}${input('已发布作品链接（可选）', 'publishedUrl', 'url', true)}<div class="field full"><label>发布前检查</label>${[['ck1', '素材和音乐使用权限已确认'], ['ck2', '标题、字幕和事实已检查'], ['ck3', '账号与发布计划已确认']].map(([key, text]) => `<label class="check-row"><input type="checkbox" name="${key}" ${values[key] ? 'checked' : ''}>${text}</label>`).join('')}</div></div><p class="form-error" role="alert"></p><div class="form-actions"><button type="submit" class="button button-green">保存草稿</button><button type="button" class="button button-light" data-plan="save-new">另存新草稿</button></div><p class="form-hint">“可发布”和“已发布”需要填写素材并完成三项检查。已发布状态由你手动确认。</p></form></section>
+      <div class="planner-layout"><section class="card"><div class="card-title"><h3>${selected ? '编辑发布草稿' : '新建发布草稿'}</h3><span class="pill" id="plan-dirty">${dirty ? '编辑已暂存' : '填写后保存'}</span></div><form id="planner-form"><div class="form-grid">${input('内容标题', 'pubTitle', 'text', true)}<div class="field"><label for="plan-format">内容形式</label><select id="plan-format" name="format">${['视频', '图文'].map(v => `<option ${values.format === v ? 'selected' : ''}>${v}</option>`).join('')}</select></div><div class="field"><label for="plan-status">制作阶段</label><select name="status" id="plan-status">${statuses.map(v => `<option ${values.status === v ? 'selected' : ''}>${v}</option>`).join('')}</select></div><div class="field full"><label for="plan-platform">发布平台</label><select id="plan-platform" name="platform">${Object.entries(shopPlatforms).map(([key, label]) => `<option value="${key}" ${values.platform === key ? 'selected' : ''}>${label}</option>`).join('')}</select></div>${input('计划发布时间', 'scheduledAt', 'datetime-local', true)}${input('素材路径或备注', 'asset', 'text', true)}<div class="full" id="plan-images">${imageReview()}</div>${input('封面说明', 'cover', 'text', true)}${input('发布文案', 'caption', 'textarea', true)}<div class="full" id="plan-copy">${copyMarkup()}</div>${input('话题标签', 'hashtags', 'text', true)}${input('已发布作品链接（可选）', 'publishedUrl', 'url', true)}<div class="field full"><label>发布前检查</label>${[['ck1', '素材和音乐使用权限已确认'], ['ck2', '标题、字幕和事实已检查'], ['ck3', '账号与发布计划已确认']].map(([key, text]) => `<label class="check-row"><input type="checkbox" name="${key}" ${values[key] ? 'checked' : ''}>${text}</label>`).join('')}</div></div><p class="form-error" role="alert"></p><div class="form-actions"><button type="submit" class="button button-green">保存草稿</button><button type="button" class="button button-light" data-plan="save-new">另存新草稿</button></div><p class="form-hint">“可发布”和“已发布”需要填写素材并完成三项检查。已发布状态由你手动确认。</p></form></section>
       <section><div class="planner-toolbar"><div class="segmented"><button data-plan="list" class="${mode === 'list' ? 'active' : ''}">列表</button><button data-plan="calendar" class="${mode === 'calendar' ? 'active' : ''}">月历</button></div>${mode === 'calendar' ? `<div class="month-picker"><button class="icon-button" data-plan="previous" aria-label="上个月">←</button><b>${month.getFullYear()} 年 ${month.getMonth() + 1} 月</b><button class="icon-button" data-plan="next" aria-label="下个月">→</button><button class="text-link" data-plan="today">本月</button></div>` : ''}</div><div class="library-toolbar"><div class="field grow"><label for="plan-query">搜索草稿</label><input id="plan-query" type="search" value="${esc(query)}" placeholder="标题或文案"></div><div class="field"><label for="plan-filter">状态</label><select id="plan-filter"><option value="">全部状态</option>${statuses.map(s => `<option ${status === s ? 'selected' : ''}>${s}</option>`).join('')}</select></div></div><div id="plan-results">${results()}</div></section></div>`;
   }
-  function capture(form) { const data = Object.fromEntries(new FormData(form)); values = { ...values, ...data, ck1: !!data.ck1, ck2: !!data.ck2, ck3: !!data.ck3 }; dirty = true; persist(); const badge = document.querySelector('#plan-dirty'); if (badge) badge.textContent = '编辑已暂存'; }
+  function capture(form) {
+    const data = Object.fromEntries(new FormData(form));
+    const refreshImages = ['format', 'asset', 'status', 'publishedUrl'].some(key => data[key] !== values[key]);
+    const refreshCopy = data.caption !== values.caption;
+    values = { ...values, ...data, ck1: !!data.ck1, ck2: !!data.ck2, ck3: !!data.ck3 };
+    dirty = true;
+    persist();
+    const badge = document.querySelector('#plan-dirty');
+    if (badge) badge.textContent = '编辑已暂存';
+    if (refreshCopy) form.querySelector('#plan-copy').innerHTML = copyMarkup();
+    // A change event on blur can precede a click on an image action. Keep
+    // those buttons attached when the user was only editing the caption.
+    if (refreshImages) form.querySelector('#plan-images').innerHTML = imageReview();
+  }
   function commit(asNew = false) {
     const current = selected ? getState().drafts.find(d => d.id === selected) : null;
     if (!asNew && selected && JSON.stringify(current) !== baseline) throw new Error('草稿已有更新或被删除，请重新打开或另存新草稿。');
@@ -95,6 +136,16 @@ export function createPublishPlanner({ getState, save, render, notify, go, remov
     const button = event.target.closest('[data-plan]'); if (!button) return;
     const action = button.dataset.plan; const id = button.dataset.id;
     try {
+      if (action === 'remove-product-image') {
+        const form = button.closest('#planner-form');
+        if (!form) return;
+        capture(form);
+        if (!canEditImages()) { notify('已有提交或发布记录，请先核实原稿。'); return; }
+        values = withoutDraftImage(values, Number(button.dataset.index));
+        persist(); render();
+        notify('已从本次编辑移除。保存草稿后生效，原文件保留。');
+        return;
+      }
       if (action === 'new') open();
       if (action === 'edit') open(id);
       if (action === 'enqueue') { void enqueue(id); return; }

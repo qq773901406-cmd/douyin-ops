@@ -123,7 +123,13 @@ test('原创图文 HTTP 拒绝跨域、非 JSON、过大内容、路径和任意
 });
 
 test('前端模块可读取，运行数据和源码配置不暴露', async () => {
-  for (const path of ['/', '/app.js', '/shop-workspace.js', '/shop-import.js', '/shop-cards.js', '/workbuddy/connector/lib/shop-products.mjs']) assert.equal((await fetch(base + path)).status, 200, path);
+  assert.match((await fetch(base + '/amazon-workspace.css')).headers.get('Content-Type'), /text\/css/);
+  for (const path of ['/amazon-results.js', '/amazon-demand.js', '/amazon-catalog.js', '/shared/amazon-query-report.mjs', '/shared/amazon-report-reader.mjs', '/shared/amazon-top-terms.mjs', '/shared/amazon-pricing-report.mjs', '/shared/amazon-demand.mjs', '/shared/amazon-catalog.mjs', '/amazon-workspace.js', '/shared/amazon-economics.mjs', '/shared/amazon-logistics.mjs', '/shared/amazon-postal-rates.mjs', '/shared/amazon-postage.mjs', '/shared/amazon-delivery.mjs', '/shared/amazon-buyer-value.mjs', '/shared/amazon-storage.mjs', '/shared/amazon-placement.mjs', '/shared/amazon-procurement.mjs', '/shared/amazon-advertising.mjs', '/shared/amazon-launch.mjs', '/shared/amazon-aftersales.mjs', '/shared/amazon-observations.mjs', '/shared/delimited-text.mjs', '/shared/amazon-offer-table.mjs', '/shared/amazon-assessment.mjs', '/shared/amazon-markdown.mjs', '/shared/amazon-portfolio.mjs', '/shared/amazon-price-history.mjs']) {
+    const response = await fetch(base + path);
+    assert.equal(response.status, 200, path);
+    assert.match(response.headers.get('Content-Type'), /javascript/);
+  }
+  for (const path of ['/', '/app.js', '/shop-workspace.js', '/shop-import.js', '/shop-image-picker.js', '/shop-editor-cache.js', '/shop-cards.js', '/workbuddy/connector/lib/shop-products.mjs', '/workbuddy/connector/lib/shop-copy.mjs']) assert.equal((await fetch(base + path)).status, 200, path);
   for (const path of ['/runtime/workbench.json', '/server.mjs', '/package.json']) assert.equal((await fetch(base + path)).status, 404, path);
 });
 

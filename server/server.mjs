@@ -78,7 +78,10 @@ const development = new WorkflowService(runtimeDir, {
 dailyProduction.petPipeline = new PetVideoPipeline(runtimeDir, { workspace: stateStore, content: operations.content, text: operations.text, media: operations.media });
 const publicFiles = new Set(['index.html', 'app.css', 'app.js', 'state-sync.js', 'video-studio.js', 'workbuddy/connector/lib/workspace-model.mjs', 'workbuddy/connector/lib/video-projects.mjs']);
 for (const file of ['product.css', 'workspace-ui.js', 'content-library.js', 'publish-planner.js', 'data-center.js', 'dashboard.js', 'legacy-pages.js', 'workbuddy/connector/lib/workspace-actions.mjs']) publicFiles.add(file);
-for (const file of ['shop-workspace.js', 'shop-import.js', 'shop-cards.js', 'shop.css', 'workbuddy/connector/lib/shop-products.mjs']) publicFiles.add(file);
+for (const file of ['shop-workspace.js', 'shop-import.js', 'shop-cards.js', 'shop.css', 'workbuddy/connector/lib/shop-products.mjs', 'workbuddy/connector/lib/shop-copy.mjs']) publicFiles.add(file);
+for (const file of ['amazon-results.js', 'amazon-demand.js', 'amazon-catalog.js', 'shared/amazon-query-report.mjs', 'shared/amazon-report-reader.mjs', 'shared/amazon-top-terms.mjs', 'shared/amazon-pricing-report.mjs', 'shared/amazon-demand.mjs', 'shared/amazon-catalog.mjs', 'amazon-workspace.js', 'amazon-workspace.css', 'shared/amazon-economics.mjs', 'shared/amazon-logistics.mjs', 'shared/amazon-postal-rates.mjs', 'shared/amazon-postage.mjs', 'shared/amazon-delivery.mjs', 'shared/amazon-buyer-value.mjs', 'shared/amazon-storage.mjs', 'shared/amazon-placement.mjs', 'shared/amazon-procurement.mjs', 'shared/amazon-advertising.mjs', 'shared/amazon-launch.mjs', 'shared/amazon-aftersales.mjs', 'shared/amazon-observations.mjs', 'shared/delimited-text.mjs', 'shared/amazon-offer-table.mjs', 'shared/amazon-assessment.mjs', 'shared/amazon-markdown.mjs', 'shared/amazon-portfolio.mjs', 'shared/amazon-price-history.mjs']) publicFiles.add(file);
+publicFiles.add('shop-editor-cache.js');
+publicFiles.add('shop-image-picker.js');
 for (const file of ['automation.js', 'automation.css', 'automation-model.mjs']) publicFiles.add(file);
 publicFiles.add('daily-production.js');
 publicFiles.add('douyin-tracking.js');

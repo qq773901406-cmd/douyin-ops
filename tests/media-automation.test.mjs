@@ -96,6 +96,19 @@ test('post-generation decode failure leaves output for review and does not archi
   assert.equal((await f.media.store.read()).value.jobs[0].status, 'requires_action');
 });
 
+test('商品视频预览不会带入报告备注、自动摘取的研究引语或无效的文案字段', async () => {
+  const f = await fixture();
+  const hook = '供应商的这句话仅供内部参考';
+  const shape = { title: '杯子', images: [{ path: 'cup.png' }], hook, documents: {
+    analysis: '调查记录“' + hook + '”', copy: '## 中文\n杯盖展示。\n## 备注\n成本 $11'
+  } };
+  const text = extra => f.media.validate('product', { product: { ...shape, ...extra } }).product.caption;
+  assert.equal(text({ captionZh: '## 中文\n杯盖展示。\n\n## 备注\n成本 $11' }), '杯盖展示。');
+  assert.equal(text({ caption: '手工字幕' }), '手工字幕');
+  assert.doesNotMatch(text({}), /供应商|成本/);
+  assert.throws(() => text({ captionZh: ['非字符串'] }), /文案/);
+});
+
 test('feed input selects source items and productId resolves only stored product', async () => {
   const f = await fixture({ services: { newsCollect: async () => ({ items: [article], warnings: [] }) } });
   const result = await f.media.execute('news', { feedUrl: 'https://www.ithome.com/rss/' }, f.context);

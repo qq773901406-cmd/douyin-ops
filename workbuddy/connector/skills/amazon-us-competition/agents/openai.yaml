@@ -1,0 +1,4 @@
+interface:
+  display_name: "亚马逊美国站竞争力分析"
+  short_description: "筛选同规格竞品，反推到仓成本和目标售价，生成有来源的中文决策报告"
+  default_prompt: "用 $amazon-us-competition 评估这款产品在美国站的竞争力，核对同规格竞品和费用，给出有依据的进入条件与 Markdown 报告。"

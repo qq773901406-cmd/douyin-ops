@@ -1,9 +1,32 @@
-import { readdir, readFile, realpath, stat, mkdir, writeFile, unlink } from 'node:fs/promises';
-import { basename, join, isAbsolute } from 'node:path';
+import { open, readdir, realpath, stat, mkdir, writeFile, unlink } from 'node:fs/promises';
+import { basename, extname, join, relative } from 'node:path';
 import { randomUUID } from 'node:crypto';
-import { parseProductReports, reportNames } from '../workbuddy/connector/lib/shop-products.mjs';
+import { inspectProductReports, readReportDocument, reportLimits, reportNames, reportDate, reportKey } from '../workbuddy/connector/lib/shop-products.mjs';
 import { isInside } from '../lib/fs-utils.mjs';
-const imageType = bytes => bytes.subarray(0, 8).equals(Buffer.from([137,80,78,71,13,10,26,10])) ? '.png' : bytes[0] === 255 && bytes[1] === 216 && bytes[2] === 255 ? '.jpg' : bytes.toString('ascii', 0, 4) === 'RIFF' && bytes.toString('ascii', 8, 12) === 'WEBP' ? '.webp' : '';
+import { imageExtension } from './content-download.mjs';
+
+function changed(source) {
+  return new Error(`${basename(source)} 正在写入或已经替换，请等待保存完成后重新同步。`);
+}
+const sameFile = (a, b) => a.dev === b.dev && a.ino === b.ino && a.size === b.size
+  && a.mtimeMs === b.mtimeMs && a.ctimeMs === b.ctimeMs;
+
+// Allocate only the preflighted byte count, even if the upstream writer
+// appends to a report or an image while this batch is being read.
+async function readSource(source, info, snapshots) {
+  const file = await open(source, 'r');
+  try {
+    if (!sameFile(info, await file.stat())) throw changed(source);
+    const data = Buffer.alloc(info.size);
+    for (let offset = 0; offset < data.length;) {
+      const { bytesRead } = await file.read(data, offset, data.length - offset, offset);
+      if (!bytesRead) throw changed(source);
+      offset += bytesRead;
+    }
+    snapshots.push({ source, info });
+    return data;
+  } finally { await file.close(); }
+}
 
 // Import the upstream report contract directly, without executing report content.
 export async function syncProductReports(folder, uploadDirectory, workspace) {
@@ -25,24 +48,40 @@ export async function syncProductReports(folder, uploadDirectory, workspace) {
   const known = (await workspace.read()).value;
   const keys = new Set([...known.products, ...known.trash.filter(e => e.collection === 'products').map(e => e.item)].map(p => p.sourceKey).filter(Boolean));
   const result = { scanned: groups.length, added: 0, existing: 0, warnings: [], at: new Date().toISOString() };
-  await mkdir(uploadDirectory, { recursive: true });
+  const checks = [];
+  // Resolve all same-day identities before copying anything. Directory sort
+  // order must not silently decide between two different price sheets.
+  const byKey = new Map();
   for (const directory of groups) {
-    const title = basename(directory), date = directory.split(/[\\/]/).findLast(part => /^\d{4}-\d{2}-\d{2}$/.test(part)) || '';
-    const key = `${date || 'undated'}/${title.normalize('NFKC').toLowerCase()}`;
+    const title = basename(directory), date = reportDate(directory.split(/[\\/]/));
+    const key = reportKey(title, date);
     if (keys.has(key)) { result.existing++; continue; }
+    if (!byKey.has(key)) byKey.set(key, { title, date, directories: [] });
+    byKey.get(key).directories.push(directory);
+  }
+  await mkdir(uploadDirectory, { recursive: true });
+  for (const { title, date, directories } of byKey.values()) {
+    if (directories.length > 1) {
+      const examples = directories.slice(0, 2).map(path => relative(root, path)).join('、');
+      result.warnings.push(`${date || '未识别日期'} 同名商品有 ${directories.length} 个目录（${examples}）。已全部跳过，请在手动导入中选择一份。`);
+      continue;
+    }
+    const [directory] = directories;
     if (result.added >= 50) { result.warnings.push('本次新增已达 50 款，其余将在下次同步时继续导入。'); break; }
-    const copies = [];
+    const copies = [], snapshots = [];
     try {
       const documents = {};
       for (const [name, file] of Object.entries(reportNames)) {
         let source; try { source = await realpath(join(directory, file)); } catch (error) { if (error.code === 'ENOENT') continue; throw error; }
         if (!isInside(root, source)) throw new Error('报告路径超出来源目录。');
         const info = await stat(source);
-        if (!info.isFile() || info.size > 200 * 1024) throw new Error('报告过大或不是普通文件。');
-        bytes += info.size; if (bytes > 4 * 1024 ** 2) throw new Error('报告总量超过 4MB，请缩小来源目录。');
-        documents[name] = (await readFile(source, 'utf8')).replace(/^\uFEFF/, '').slice(0, 12000);
+        if (!info.isFile() || info.size > reportLimits.single) throw new Error('报告超过 200KB 或不是普通文件。');
+        bytes += info.size; if (bytes > reportLimits.total) throw new Error('报告总量超过 4MB，请缩小来源目录。');
+        const data = await readSource(source, info, snapshots);
+        documents[name] = readReportDocument(name, data).content;
       }
-      const product = parseProductReports(title, documents, date);
+      if (!Object.values(documents).some(content => content.trim())) throw new Error('商品报告为空，请等待内容补齐后重新同步。');
+      const { product, warnings, review } = inspectProductReports(title, documents, date);
       const imageDirectory = await realpath(join(directory, '06_素材', 'images'));
       if (!isInside(root, imageDirectory)) throw new Error('图片路径超出来源目录。');
       const images = (await readdir(imageDirectory, { withFileTypes: true })).filter(e => e.isFile() && /\.(png|jpe?g|webp)$/i.test(e.name)).sort((a, b) => a.name.localeCompare(b.name)).slice(0, 6);
@@ -54,25 +93,42 @@ export async function syncProductReports(folder, uploadDirectory, workspace) {
         if (!info.isFile() || !info.size || info.size > 20 * 1024 ** 2) throw new Error('图片为空或超过 20MB。');
         imageBytes += info.size;
         if (imageBytes > 200 * 1024 ** 2) throw new Error('本次图片同步已达 200MB，其余商品下次继续。');
-        const data = await readFile(source), extension = imageType(data);
-        if (data.length > 20 * 1024 ** 2) throw new Error('图片超过 20MB。');
-        if (!extension) throw new Error('图片格式不支持或文件损坏。');
+        const data = await readSource(source, info, snapshots), extension = imageExtension(data);
+        if (!extension) throw new Error(`${image.name} 格式不支持或文件不完整，请核对原图。`);
+        if (extname(image.name).toLowerCase().replace(/^\.jpeg$/, '.jpg') !== extension) {
+          throw new Error(`${image.name} 的扩展名与图片内容不符，请核对原图。`);
+        }
         const target = join(uploadDirectory, `${randomUUID()}-product${extension}`);
         await writeFile(target, data, { flag: 'wx' }); copies.push(target);
         product.images.push({ name: image.name, path: target, createdAt: result.at });
       }
       Object.assign(product, { id: randomUUID(), createdAt: result.at, updatedAt: result.at });
+      // An earlier report can be replaced while later media is being copied.
+      // Recheck pathname identities before committing the product once.
+      await Promise.all(snapshots.map(async ({ source, info }) => {
+        if (!sameFile(info, await stat(source))) throw changed(source);
+      }));
       const saved = await workspace.update(state => {
         if (state.products.some(p => p.sourceKey === product.sourceKey) || state.trash.some(e => e.collection === 'products' && e.item.sourceKey === product.sourceKey)) return false;
         state.products.push(product); return true;
       });
-      if (saved.result) { result.added++; copies.length = 0; } else result.existing++;
-      keys.add(key);
+      if (saved.result) {
+        result.added++;
+        copies.length = 0;
+        if (warnings.length) checks.push(`${title} 已导入，请核对${review}。${warnings.join(' ')}`);
+      } else result.existing++;
     } catch (error) {
-      result.warnings.push(`${title}：${error.code === 'ENOENT' ? '商品图片目录尚未准备好。' : error.message}`);
+      const message = error.code === 'ENOENT' ? '商品报告或图片尚未准备好。'
+        : error.syscall ? '读写文件失败，请检查报告、图片和素材保存目录是否可用。' : error.message;
+      result.warnings.push(`${title}：${message}`);
     } finally { for (const path of copies) await unlink(path).catch(() => {}); }
-    if (bytes > 4 * 1024 ** 2 || imageBytes > 200 * 1024 ** 2) break;
+    if (bytes > reportLimits.total || imageBytes > 200 * 1024 ** 2) break;
   }
-  result.warnings = result.warnings.slice(0, 30);
+  // Show failed imports before non-blocking price and caption notes.
+  result.warnings.push(...checks);
+  if (result.warnings.length > 30) {
+    const hidden = result.warnings.length - 29;
+    result.warnings = [...result.warnings.slice(0, 29), `另有 ${hidden} 条提示未展开。请按日期分批核查，已导入商品的核对提示也保存在备注中。`];
+  }
   return result;
 }

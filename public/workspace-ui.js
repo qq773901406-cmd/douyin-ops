@@ -17,9 +17,23 @@ export function download(value, filename, type = 'application/json') {
   setTimeout(() => URL.revokeObjectURL(url), 1000);
 }
 
+export function csvText(rows) {
+  const cell = value => {
+    let text = String(value ?? '');
+    // Inspect a normalized prefix without rewriting legitimate cell text.
+    // A finite number may be a loss and must remain usable for arithmetic.
+    if (typeof value === 'number') {
+      if (!Number.isFinite(value)) text = '';
+    } else if (/^[\t\r\n]/.test(text) || /^[\s\p{Cc}\p{Cf}]*[=+@-]/u.test(text.normalize('NFKC'))) {
+      text = "'" + text;
+    }
+    return '"' + text.replaceAll('"', '""') + '"';
+  };
+  return '\ufeff' + rows.map(row => row.map(cell).join(',')).join('\r\n');
+}
+
 export function csv(rows, filename) {
-  const cell = value => { let text = String(value ?? ''); if (/^[=+@\-\t\r\n]/.test(text)) text = `'${text}`; return `"${text.replaceAll('"', '""')}"`; };
-  download('\ufeff' + rows.map(row => row.map(cell).join(',')).join('\r\n'), filename, 'text/csv;charset=utf-8');
+  download(csvText(rows), filename, 'text/csv;charset=utf-8');
 }
 
 export function dialog(title, body, { wide = false, guard = false } = {}) {
@@ -27,7 +41,7 @@ export function dialog(title, body, { wide = false, guard = false } = {}) {
   el.innerHTML = `<header class="dialog-head"><h2>${esc(title)}</h2><button type="button" class="icon-button" data-dialog-close aria-label="关闭">✕</button></header>${body}`;
   let dirty = false;
   for (const event of ['input', 'change', 'editor-change']) el.addEventListener(event, () => { dirty = true; });
-  const canClose = () => !guard || !dirty || confirm('放弃尚未保存的编辑？');
+  const canClose = () => typeof guard === 'function' ? guard() : !guard || !dirty || confirm('放弃尚未保存的编辑？');
   el.querySelector('[data-dialog-close]').onclick = () => { if (canClose()) el.close(); };
   el.addEventListener('cancel', event => { if (!canClose()) event.preventDefault(); });
   el.addEventListener('close', () => el.remove());

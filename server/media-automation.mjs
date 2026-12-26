@@ -11,6 +11,7 @@ import { newVideo, newShot } from '../workbuddy/connector/lib/video-projects.mjs
 import { buildNewsVideoMetadata, selectNewsForVideo } from './news-video.mjs';
 import { collectNews, validateNewsSettings } from './news-source.mjs';
 import { productVideoPython } from './product-video.mjs';
+import { productVideoText } from '../workbuddy/connector/lib/shop-copy.mjs';
 import { hashFile, isInside } from '../lib/fs-utils.mjs';
 
 const timestamp = () => new Date().toISOString();
@@ -181,7 +182,11 @@ export class MediaAutomation {
       const p = input.product;
       if (!p || !Array.isArray(p.images) || p.images.length < 1 || p.images.length > 20) throw fail('商品需要 1–20 张本地图片，视频使用前 6 张。');
       const originalTitle = text(p.title, 160, '商品标题');
-      return { product: { id: String(p.id || '').slice(0, 100), originalTitle, title: [...originalTitle].slice(0, 30).join(''), caption: text(p.captionZh || p.caption || p.hook || `${originalTitle}。商品图片展示，具体规格请查看商品资料。`, 450, '商品文案'), images: p.images.slice(0, 6).map(i => ({ path: text(i?.path, 2000, '本地图片路径') })) }, platform };
+      const supplied = p.captionZh || p.caption || p.hook;
+      if (supplied && typeof supplied !== 'string') throw fail('商品文案为空或格式无效。');
+      return { product: { id: String(p.id || '').slice(0, 100), originalTitle,
+        title: [...originalTitle].slice(0, 30).join(''), caption: text(productVideoText(p, originalTitle), 450, '商品文案'),
+        images: p.images.slice(0, 6).map(i => ({ path: text(i?.path, 2000, '本地图片路径') })) }, platform };
     }
     const duration = input.duration ?? 3.5, seed = input.seed ?? 42;
     if (!Number.isFinite(duration) || duration < 0.5 || duration > 5 || !Number.isInteger(seed) || seed < 0 || seed > 2147483647) throw fail('免费 Wan 时长须为 0.5–5 秒，seed 须为 0–2147483647 整数。');

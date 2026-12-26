@@ -243,6 +243,76 @@ output/
 
 **实发范围：**2026-10-16 已完成一条本地 AI 萌宠视频的 B 站上传、封面调整、AI 声明、投稿和“已发布”核实。当前页面结构和浏览器实例可能变化，流程不固定账号、会话 ID 或按钮坐标。后续本地回归覆盖清单状态、素材校验、防重复提交、回执及自定义数据目录；这些测试不执行网页投稿，也不代表抖音每日自动发布已完成实发验证。
 
+## 亚马逊美国站竞争力测算
+
+从「内容库 → 电商选品 → 亚马逊美国站测算」新建试算，或点商品卡片的「美国站竞争力」。有项目更新时，重启本地服务使新增静态模块可用。测算只在当前窗口处理，关闭前另存 JSON 以便继续编辑。商品主档和工作区备份不包含这份独立测算。
+
+1. 填写具体规格、单件美元售价、费用和目标贡献率。只有美元售价可以从商品带入。到仓成本未知时留空，先反推成本上限。有真实成本后再看保本、达标售价与广告占比上限。
+2. 输入选中的子 ASIN 或美国站详情页地址。记录当日单件税前含运价、规格依据和普通买家可购条件。美国邮编用五位文本，批次注明时段和登录条件。不同邮编或批次各自核价。旧文件仍可导入，缺少购买条件、邮编或批次时保留为待核。
+3. 用「压力测试与费用明细」查看降价、广告和固定费变化。「单件包装与 FBA 配送费试算」可比较 2026 旺季及 2027 非旺季的美国站费率。配送费按明确日期估算，不会覆盖已填的固定费用。
+   「FBA 入库配置费与分仓」按单件销售包装匹配费率，可填单款件数和优化分仓每箱件数，比较单点、部分分仓和优化分仓的整批运杂费与配置费。以实际货件选项为准，选好后手动更新采购分摊，避免重复计费。
+   「买家能否收回泵的差价」按同一任务的流量、耗气和人工时间，比较累计使用成本、回收次数、每次所需工作量、买家等成本价及卖家达标底价。假设和实测要分开记录，避免把稳态流量演算当成真实购买意愿。
+   「美国自发货邮费与固定费余量」用同一单件外箱试算 USPS Ground Advantage 2026-10-04 公开费表的 9 个邮区。展开「按各区件数算自发货成本」，选面单来源、填件数、每单其他固定费和到自发货仓成本。手填含附加费的实际面单价可独立使用。结果列出整批邮费、平均费用、每区单件贡献、邮费上限和未达标件数。费表有时效，商业价及体积价须确认适用条件。
+   在「FBA 仓储与库龄」填首个计费日、首日库龄、在库天数和件数，可按月查看同批库存的仓储费、每件预留，以及最后一天单件发货时每单固定费是否够用。试算以在库件数不变为前提，2027-02-01 起采用美国站已公布的库龄分档。核实实际费用后再手动更新每单固定费或未售处理费。
+4. 导出 Markdown 供讨论，保存 JSON 供复算。示例费率只用于练习，实际费率与包装档位需按站点、日期和具体商品复核。
+
+工厂以人民币报价时，展开「人民币出厂价与批次分摊」。填汇率、数量、批次费用和单件附加费用后，可先看基准、组合压力及各个竞品价格下的最高出厂价。改选「按工厂报价分摊」后，售价测算使用分摊结果。手填成本会保留，缺少分摊输入时也不会自动代入。切回「手填到仓成本」即可恢复。两种输入都会写入 JSON，分享前请核对采购数据。
+
+已有子 ASIN 时，展开「按 ASIN 逐一核价」。每个子体保留一个 Amazon.com 入口，点击编号才会在新标签页打开商品。新建核价仅带入原名称和子 ASIN，未填完的记录可继续填写。也可下载本款核价表 TSV，按新一轮核实结果补充。文件只预填规范商品链接、站内来源和相邻规格，删除没有核查的行再导入。
+
+离线页的「商品建档核查」和「搜索需求核查」支持从 Excel 粘贴整表。保留第 1 行表头，分别复制 A 到 N、A 到 M 列。检查通过后确认替换，预览及取消不改变当前结果。保留条码前导零和需求百分号，不要把原始凭证、密钥或其他账号资料放入表格。
+
+「商品建档核查」可检查不同销售配置的订货号、GTIN、可购 ASIN、目录与权限记录。仅做本地查重、校验位和资料检查，结果需对照实物、GS1 与卖家账号。用 `node workbuddy/connector/skills/amazon-us-competition/scripts/evaluate.mjs --catalog-template catalog.tsv` 创建 14 列模板。编码列以文本方式导入，保留前导零。回填后用 `node workbuddy/connector/skills/amazon-us-competition/scripts/evaluate.mjs --catalog catalog.tsv identity.md` 导出。离线页支持 `--catalog plan.tsv`，计划文件保留全部表头和空列，只填前五列的配置资料，不能内嵌供应商编码和后台核查结果。
+
+「搜索需求核查」可读取按模板整理的美国站商机探测器 CSV 或 TSV。填入搜索词、日期、细分市场及可见的实际读数。核对高点击子体时可同选多份测算，并将未收录的编号另存核价表。原有报价和商品资料保持不变。生成离线页面时可另加 `--plan seeds.tsv`，该词表只填美国站、核查对象和搜索词三项。
+
+在「搜索需求核查」选择含子 ASIN 的测算，可分批下载 `getCompetitiveSummary` 请求体，每批最多 20 个编号。现有授权系统查询后，用「打开报价响应 JSON」读取美国站结果，最大 4 MB。新品推荐报价、买家分组、低价列表和参考价分别展示。运费不明时保留空缺，清单外编号可另存核价表。命中既有编号时按每份测算的费用分别试算跟价上限。导出含内部假设，请勿直接转发供应商。离线页不发送请求，不需要密钥。
+
+多条报价可展开「从 Excel 批量添加报价」。下载表头，填好后连同表头复制，或打开 UTF-8 的 CSV / TSV。核对预览后确认添加。按页内显示顺序给自然和广告结果统一编号，同一子体允许出现在多个位置，价格按批次去重。页面不联网查询价格，位置数不能推算销量。
+
+展开「平均点击成本上限与广告复盘」，输入假设购买率和预计平均 CPC，比较预算与目标贡献率允许的平均点击成本。实际投放按同款归因和同期总销售额分别复盘，核实归因窗口后再判断，未产生订单时保留支出与剩余额度。页面不会执行广告操作。
+
+在「首批试单与资金风险」填现金、零成交损失限额、前期投入、未售处理费和回收款。广告上限取自上一栏，分摊模式沿用采购件数。确认无费用才填 0。查看至少要卖出几件、全部售完能否达标以及同时满足现金、损失和贡献要求的成本上限。改变数量后按新报价重新核算。
+
+在「退款、备件与售后损耗」按同批发货填订单总数、退款前销售额、退款本金、退货处置、补寄支出、已返费用、已收赔付和库存回收。售后订单占比与净损耗率分别显示。已结实账和假设演算可单独复算到仓上限。观察未完成或费用不齐时只显示可核实的结果。原计划不会被覆盖。
+
+「多款对照」会保留当前测算的快照。可追加或重选本机的 JSON，按输入顺序比较 2 至 30 份测算。既能对比不同型号，也能比较同一款在不同采购量下的成本。导出对照 Markdown 供内部复核。移除只改变对照清单，源文件和编辑中的测算不会被改写。
+
+同一商品跨日跟价时，每个采样日使用独立 JSON，保持名称、目标规格、美国邮编和批次条件一致。日期填到分析日期和核价日期栏。对照页末尾会按相同采样条件复核重复、冲突和跨日变化。同日采样量超过一份文件的上限时，可按关键词拆分，导入各份后再次去重。只有两次都核到的同一可购子体才计算涨跌，同父体至多计一次。分组表按页浏览，Markdown 包括所有页。
+
+项目内含 [亚马逊美国站分析 skill](workbuddy/connector/skills/amazon-us-competition/SKILL.md) 与[字段和公式](workbuddy/connector/skills/amazon-us-competition/references/assessment.md)。在仓库根目录可以生成空白模板、离线单文件或可独立使用的技能包。以下命令使用新的输出文件名，重复运行请更换名称。
+
+```sh
+node workbuddy/connector/skills/amazon-us-competition/scripts/evaluate.mjs --template input.json
+node workbuddy/connector/skills/amazon-us-competition/scripts/evaluate.mjs --offers-template offers.tsv
+node workbuddy/connector/skills/amazon-us-competition/scripts/evaluate.mjs input.json calculation.md
+node workbuddy/connector/skills/amazon-us-competition/scripts/evaluate.mjs --compare input.json second.json comparison.md
+node scripts/build-amazon-offline.mjs offline.html input.json
+python scripts/package-amazon-skill.py amazon-us-competition.zip
+```
+
+用 `node workbuddy/connector/skills/amazon-us-competition/scripts/evaluate.mjs --demand-template demand.tsv` 创建需求模板。填好后运行 `node workbuddy/connector/skills/amazon-us-competition/scripts/evaluate.mjs --demand demand.tsv input.json demand.md`。对照文件 `input.json` 可省略或换成多份测算。
+
+在「搜索需求核查」还可本地读取两种已授权的美国站 SP-API 报告。两份报告与商机探测器读数分开分析，口径见[市场证据说明](workbuddy/connector/skills/amazon-us-competition/references/market-evidence.md)。
+
+- 「打开热门搜索词报告」按当前词表或对照子 ASIN 筛选点击前三商品，支持 JSON 和 GZIP。文件及其解压内容各限 8 GiB，最多保留 10,000 组。没有筛选条件时保留全部组。超过 80 个待补查编号可分批导出。取消和读取失败保留原结果。
+- 「打开品牌搜索查询报告 JSON」核对自家商品的查询份额，最多 32 MB、20,000 条。
+
+在 `workbuddy/connector/skills/amazon-us-competition` 目录可运行以下命令。若不指定 `--batch`，默认导出全部新编号。核价时按实际型号复核，连同旧报价每份最多 80 行。
+
+```sh
+node scripts/evaluate.mjs --top-terms search.json.gz demand.tsv a.json b.json top.md
+node scripts/evaluate.mjs --top-recheck search.json.gz demand.tsv a.json b.json --batch=1 new.tsv
+node scripts/evaluate.mjs --demand-recheck demand.tsv a.json b.json missing.tsv
+node scripts/evaluate.mjs --sqp report.json brand.md
+```
+
+有候选编号的文件可用 `node workbuddy/connector/skills/amazon-us-competition/scripts/evaluate.mjs --recheck input.json recheck.tsv` 生成本轮核价表。
+
+填好 `input.json` 和 `offers.tsv` 后，用 `node workbuddy/connector/skills/amazon-us-competition/scripts/evaluate.mjs --preview input.json offers.tsv` 检查。确认后将 `--preview` 改成 `--append`，在命令末尾加新文件名 `updated.json`。脚本不会覆盖原文件。
+
+离线 HTML 会嵌入命令中的所有输入数据。若要分享空白工具，请省略 JSON 参数。技能包只收录技能说明和通用计算模块。浏览器验收可运行 `node scripts/verify-amazon-ui.mjs`，或在命令末尾加离线 HTML 路径。默认使用本机 Chrome 或 Edge，可通过 `CHROME_PATH` 指定浏览器。该检查使用模拟数据，不连接实际工作台或账号。
+
 ## v4.1：整合电商选品项目
 
 ### v4.1.1 稳定性修复
@@ -258,11 +328,11 @@ output/
 
 已将 [shop-dropshipping-automation](https://github.com/qq773901406-cmd/shop-dropshipping-automation) 的日报约定、价格表解析、商品卡片和多平台草稿流程接入同一个工作台。来源版本与适配范围见 `integrations/shop-dropshipping/upstream.json`。
 
-1. 从「内容库」打开「电商选品」，点击“导入日报目录”，选择原项目的 `output`、某个日期目录或单个商品目录。也可直接“录入商品”。
-2. 导入前预览商品、报告和图片数量；相同日期与名称的商品跳过，保留已有手工修改。
-3. 打开“资料 / 成本”，填写同一币种的售价、采购成本、运费和平台费率，按需补充包装、广告和退货预留。
-4. 生成 1080×1080 商品卡片或选品汇总 PNG，下载或保存到本机素材。
-5. “准备发布”可分别创建抖音、小红书、B站、微博、知乎、Instagram、Facebook、YouTube 社区草稿，继续在发布计划中编辑、检查和排期。
+1. 从「内容库」打开「电商选品」，点击“导入日报目录”，选择原项目的 `output`、某个日期目录或单个商品目录。也可直接“录入商品”。资料没填完时点「暂存并关闭」，回到同一工作区后点「继续编辑」。原资料已更新时可以另存为新商品。
+2. 预览商品、报告、报价和图片。默认按文件名取每款前两张，可展开「选择图片」在本机预览并替换，勾选顺序决定首图。空文件、单张超过 20 MB 或放在图片子目录里的文件不会自动上传。勾选「只导入报告」即可省去图片上传。导入中点「跳过剩余图片，继续导入」会保留报告和已完成的图片。相同日期与名称的商品跳过，保留已有手工修改。
+3. 打开“资料 / 成本”，填写同一币种的售价、采购成本、运费和平台费率，按需补充包装、广告和退货预留。未填的后三项暂按零计算，内部核算 CSV 会列出费用明细、估算总成本和采用的假设。文件含供应商及成本数据，请勿随发布清单外发。
+4. 生成 1080×1080 商品卡片或选品汇总 PNG。公开展示卡使用商品名和首张可用原图，公开汇总图只列商品名。内部研究卡包含供货与利润资料，可在本机保存，旧版未标明用途的卡片同样按内部处理。内部汇总图只供下载。
+5. “准备发布”可分别创建抖音、小红书、B站、微博、知乎、Instagram、Facebook、YouTube 社区草稿。新建图文草稿和导出素材清单优先选用公开展示卡，无展示卡时使用商品原图。请核对原图和文案。已有草稿保留原稿件，在发布计划中可核对关联图片。移除只影响已保存的草稿引用，不删除原始文件。
 6. “转为视频项目”将商品、目标观众和原始脚本带入制作台；“研究任务单”可交给 WorkBuddy 继续完善。
 
 商品资料共用全局搜索、自动备份、导入导出和回收站。首次使用不填充虚构商品；GitHub 仓库不包含被忽略的历史 output，已有日报需由用户选择本机目录导入。

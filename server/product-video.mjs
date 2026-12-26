@@ -6,6 +6,7 @@ import { join, extname, isAbsolute } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { randomUUID } from 'node:crypto';
 import { resolveMediaPython } from '../lib/python-runtime.mjs';
+import { productVideoText } from '../workbuddy/connector/lib/shop-copy.mjs';
 
 const execute = promisify(execFile);
 const script = fileURLToPath(new URL('../tools/product_video/render.py', import.meta.url));
@@ -84,7 +85,7 @@ export async function renderProductVideo(product, outputRoot) {
     const target = join(directory, `image-${index}${extname(source)}`);
     await copyFile(source, target); images.push(target);
   }
-  const original = String(product.captionZh || product.hook || '').trim();
+  const original = String(productVideoText(product, title)).trim();
   const caption = [...original.replace(/^#{1,6}\s+/gm, '').replace(/\*\*/g, '')].slice(0, 450).join('') || `${title}。商品图片展示，具体规格请查看商品资料。`;
   const config = join(directory, 'input.json'), asset = join(directory, 'video.mp4');
   await writeFile(config, JSON.stringify({ title, caption, images }), 'utf8');
