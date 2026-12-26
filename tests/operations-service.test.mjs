@@ -15,7 +15,7 @@ async function fixture(t, overrides = {}) {
     run: async (kind, input) => { calls.push({ stage: kind, input }); return kind === 'research' ? { status: 'completed', output: { ids: ['research-1'], articles: items } } : { status: 'completed', output: { ids: ['idea-1'] } }; } };
   const media = { handlers: () => Object.fromEntries(['news', 'product'].map(kind => [`media.${kind}`, { readOnly: true, validate: input => input, execute: async input => { calls.push({ stage: 'media', input }); return { status: 'completed', output: { draftId: draft.id, artifact: draft.asset } }; } }])) };
   const automation = { publisher: {}, snapshot: async () => ({ revision: 'queue-revision' }), importDraft: async (input, revision) => { calls.push({ stage: 'queue', input, revision }); return { added: true, id: 'queue-1', status: 'pending' }; } };
-  const dailyProduction = { store: { read: async () => ({ value: { config: { browserId: 'current-browser', accountId: '138528608' } } }) } };
+  const dailyProduction = { store: { read: async () => ({ value: { config: { browserId: 'current-browser', accountId: '123456789' } } }) } };
   const bilibili = { handlers: () => ({}), snapshot: async () => ({ items: [] }) };
   const service = new OperationsService(directory, { workspace, content, media, automation, dailyProduction, bilibili, ...overrides });
   t.after(async () => { await service.stop(); await rm(directory, { recursive: true, force: true }); });
@@ -184,5 +184,5 @@ test('取消发生在成片后不再入队；content.capture 自动注入当前�
   const { service, calls } = await fixture(t), handler = service.workflowHandler('news'), controller = new AbortController(); controller.abort();
   await assert.rejects(handler.execute(handler.validate({ enqueue: true }), { signal: controller.signal }), /已取消/); assert.ok(!calls.some(call => call.stage === 'queue'));
   const capture = service.runner.handler('content.capture'); const result = await capture.execute({ url: 'https://www.douyin.com/video/123' }, {});
-  assert.equal(result.output.browserId, 'current-browser'); assert.equal(result.output.accountId, '138528608');
+  assert.equal(result.output.browserId, 'current-browser'); assert.equal(result.output.accountId, '123456789');
 });
