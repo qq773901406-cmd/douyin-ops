@@ -1,6 +1,6 @@
 // End-to-end scheduler exercise with isolated files, fake AI/media and fake
 // platform events. No production data directory, credentials or browser. In
-// both variants only the services' own timers may drive production and review.
+// every scenario only the services' own timers may drive production and review.
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
 import { mkdir, mkdtemp, writeFile, readFile, appendFile, readdir } from 'node:fs/promises';
@@ -18,7 +18,18 @@ import { BskWindowGuard } from '../lib/bsk-window-guard.mjs';
 import { BskWindowJournal } from '../lib/bsk-window-journal.mjs';
 import { withBskSession } from '../lib/bsk-session.mjs';
 
-const soak = process.argv.includes('--soak');
+// The normal fixture injects faults and pauses on the fourth submission.
+// Healthy controls exercise an uninterrupted schedule and growing batches.
+const flags = new Set(process.argv.slice(2));
+if ([...flags].some(flag => !['--soak', '--steady', '--month'].includes(flag)) ||
+    (flags.has('--month') && flags.has('--soak'))) {
+  throw new Error('Usage: node scripts/verify-daily-flow.mjs [--steady] [--soak] | --month');
+}
+const soak = flags.has('--soak');
+const steady = flags.has('--steady') || flags.has('--month');
+const days = flags.has('--month') ? 30 : 5;
+const lastSubmitDay = steady ? days : 4;
+const lastKnownDay = steady ? days : 3;
 const base = resolve(fileURLToPath(new URL('../.codex_tmp/', import.meta.url)));
 await mkdir(base, { recursive: true });
 const root = await mkdtemp(join(base, 'daily-flow-'));
@@ -101,7 +112,7 @@ async function simulatedWindow(kind, reservation, action) {
     async close(){},
     async stop(id){
       assert.equal(id,activeSession.session_id);
-      if(kind==='tracking' && ordinal()===1 && !history.lostCloseReplies) {
+      if(!steady && kind==='tracking' && ordinal()===1 && !history.lostCloseReplies) {
         ++history.lostCloseReplies;
         await log('simulated-close-interrupted',{kind});
         throw new Error('Simulated missing close response');
@@ -147,7 +158,7 @@ const petPipeline = {
 
 const publisher = { get windows() {return windows;}, publish: ({approval}, hooks) => simulatedWindow('publish', hooks.windowReservation, async () => {
   const day = ordinal();
-  assert.ok(day >= 1 && day <= 4);
+  assert.ok(day >= 1 && day <= lastSubmitDay);
   assert.equal(published.has(day), false, 'duplicate submission');
   assert.equal(approval.aiGenerated, true);
   assert.equal(approval.contentDeclaration, 'ai-generated');
@@ -160,10 +171,11 @@ const publisher = { get windows() {return windows;}, publish: ({approval}, hooks
   const latest = (await daily.store.read()).value.runs.at(-1);
   assert.ok(latest.submitStartedAt && latest.browserUpload.uploadedAt);
   assert.equal(latest.trigger, 'scheduler');
-  const workId = '700000000000000000' + day;
+  const workId = String(7000000000000000000n + BigInt(day));
   published.set(day, {workId, id:latest.id});
-  await log('submit', {day, id:latest.id, responseLost:day === 4});
-  if (day === 4) throw new Error('Simulated connection loss after submit intent');
+  const responseLost = !steady && day === 4;
+  await log('submit', {day, id:latest.id, responseLost});
+  if (responseLost) throw new Error('Simulated connection loss after submit intent');
   return {message:'Simulated submission, review unknown', evidence:{simulation:true}};
 }) };
 
@@ -171,7 +183,7 @@ const collectBatch = (targets,reservation) => simulatedWindow('tracking', reserv
   assert.equal(occupied(), true);
   const day = ordinal();
   ++counts.batches;
-  assert.equal(targets.length, Math.min(day, 3));
+  assert.equal(targets.length, Math.min(day, lastKnownDay));
   assert.equal(new Set(targets.map(row => row.ref)).size, targets.length);
   await log('batch', {day, targetCount:targets.length});
   return targets.map(target => {
@@ -179,7 +191,7 @@ const collectBatch = (targets,reservation) => simulatedWindow('tracking', reserv
     const {workId, id} = published.get(submittedDay);
     assert.equal(target.ref, 'daily:' + id);
     assert.equal(target.accountId, account.accountId);
-    assert.notEqual(submittedDay, 4, 'uncertain submission must stay excluded');
+    assert.ok(submittedDay <= lastKnownDay, 'uncertain submission must stay excluded');
     const url = 'https://www.douyin.com/video/' + workId;
     const observation = { accountId:account.accountId, workId, url, observedAt:iso(), reviewState:day === 1 ? 'pending' : 'published',
       metrics:day === 1 ? {} : {plays:day === 2 && submittedDay === 2 ? 0 : 100 * day + submittedDay, likes:0},
@@ -205,7 +217,7 @@ const collectBatch = (targets,reservation) => simulatedWindow('tracking', reserv
 const update = store.update.bind(store);
 store.update = async (...args) => {
   const result = await update(...args);
-  if (ordinal() === 3 && !counts.ackLoss && result.value.metrics.length >= 5) {
+  if (!steady && ordinal() === 3 && !counts.ackLoss && result.value.metrics.length >= 5) {
     ++counts.ackLoss;
     await log('dropped-workspace-ack');
     throw new Error('Simulated workspace acknowledgement lost');
@@ -270,9 +282,9 @@ async function expect(predicate, reason) {
 async function proveDay(day) {
   const [a, b, w] = await Promise.all([daily.store.read(),tracking.store.read(),store.read()]);
   const {runs, config} = a.value, {records, automaticRuns} = b.value;
-  const count = Math.min(day,4), identifiable = Math.min(day,3);
+  const count = Math.min(day, lastSubmitDay), identifiable = Math.min(day, lastKnownDay);
   assert.equal(runs.length, count);
-  assert.equal(config.enabled, day < 4);
+  assert.equal(config.enabled, steady || day < lastSubmitDay);
   assert.equal(w.value.drafts.length, count);
   assert.equal(w.value.videos.length, count);
   assert.equal(new Set(runs.map(row => row.id)).size, count);
@@ -281,7 +293,7 @@ async function proveDay(day) {
     assert.equal(run.day, shanghaiDay(point(i+1, 6, 0)));
     assert.equal(run.trigger, 'scheduler');
     assert.equal(run.previewOnly, false);
-    assert.equal(run.status, i === 3 ? 'uncertain' : 'submitted', run.message);
+    assert.equal(run.status, i >= identifiable ? 'uncertain' : 'submitted', run.message);
     assert.ok(run.browserUpload.uploadedAt && run.submitStartedAt);
     assert.equal(run.browserUpload.sha256, run.sha256);
     assert.equal(run.productionMode, 'ai-pet');
@@ -291,7 +303,7 @@ async function proveDay(day) {
     const draft = w.value.drafts.find(row => row.id === run.draftId);
     assert.equal(draft.sourceVideoId,run.videoId);
     const review = day === 1 ? 'pending' : 'published';
-    if (i === 3) {
+    if (i >= identifiable) {
       assert.ok(!run.platformWorkId && !draft.platformWorkId);
       continue;
     }
@@ -310,31 +322,49 @@ async function proveDay(day) {
     assert.equal(row.projectedSequence, row.sequence);
     assert.ok(!row.projectionError);
   }
-  const expectedMetrics = [0,0,2,5,8,11][day];
+  // The first batch is still pending review. Later batches cover each known work.
+  let expectedMetrics = 0;
+  for (let d = 2; d <= day; ++d) expectedMetrics += Math.min(d, lastKnownDay);
+  const pairs = new Set();
+  const workDays = new Map([...published].map(([n, row]) => [row.workId, n]));
+  for (const metric of w.value.metrics) {
+    const postDay = workDays.get(metric.platformWorkId);
+    const captureDay = ordinal(Date.parse(metric.collectedAt));
+    assert.ok(postDay >= 1 && postDay <= identifiable && postDay <= captureDay);
+    assert.ok(captureDay >= 2 && captureDay <= day);
+    assert.equal(metric.draftId, runs[postDay - 1].draftId);
+    assert.equal(metric.sourceTarget, 'daily:' + runs[postDay - 1].id);
+    assert.equal(metric.date, shanghaiDay(Date.parse(metric.collectedAt)));
+    assert.equal(metric.plays, captureDay === 2 && postDay === 2 ? 0 : 100 * captureDay + postDay);
+    assert.equal(metric.likes, 0);
+    pairs.add(postDay + ':' + captureDay);
+  }
+  assert.equal(pairs.size, expectedMetrics);
   assert.equal(w.value.metrics.length, expectedMetrics);
   assert.equal(new Set(w.value.metrics.map(row => row.id)).size, expectedMetrics);
   if (day >= 2) assert.ok(w.value.metrics.some(row => row.plays === 0 && row.likes === 0));
-  if (day >= 3) assert.equal(counts.ackLoss,1);
+  assert.equal(counts.ackLoss, !steady && day >= 3 ? 1 : 0);
   for (const name of ['collection','render','upload','submit']) assert.equal(counts[name], count);
   assert.equal(counts.opened, 2*count + day);
-  assert.equal(counts.closed,counts.opened-(day===1 ? 1 : 0));
-  assert.equal(inWindow,day===1);
-  assert.equal((await journal.passive()).cleanupPending,day===1);
+  const pendingClose = !steady && day === 1;
+  assert.equal(counts.closed, counts.opened - Number(pendingClose));
+  assert.equal(inWindow, pendingClose);
+  assert.equal((await journal.passive()).cleanupPending, pendingClose);
   assert.ok(!occupied());
   await log('verified-day', {day, statuses:runs.map(row => row.status), reviews:runs.map(row => row.platformReview?.state), metrics:expectedMetrics, counts});
   console.log('PASS simulated day', day, 'metrics', expectedMetrics, 'batches', counts.batches, 'submissions', counts.submit);
 }
 try {
   await boot(true);
-  for (let day = 1; day <= 5; day++) {
-    if (day === 2 || day === 5) {
+  for (let day = 1; day <= days; day++) {
+    if (!steady && (day === 2 || day === 5)) {
       await advance(point(day,5,30));
       await restart();
     }
     let releaseTestWindow;
-    if(day===3) releaseTestWindow=await windows.acquire();
+    if (!steady && day === 3) releaseTestWindow=await windows.acquire();
     await advance(point(day,6,0));
-    if(day===2 || day===3) {
+    if (!steady && (day === 2 || day === 3)) {
       await expect(()=>!daily.busy && (day===2 ? /尚未确认关闭/ : /使用窗口/).test(daily.executionWait),
         'production did not wait for occupied window');
       assert.equal((await daily.store.read()).value.runs.length,day-1);
@@ -349,11 +379,11 @@ try {
         await finishWindow('tracking');
       } else await releaseTestWindow();
     }
-    if (day < 5) await expect(async () => {
+    if (day <= lastSubmitDay) await expect(async () => {
       const rows = (await daily.store.read()).value.runs;
       return rows.length === day && !daily.busy && !['rendering','publishing','selecting'].includes(rows.at(-1).status);
     }, 'production timed out');
-    if (day === 3 || day === 4) {
+    if (!steady && (day === 3 || day === 4)) {
       await advance(point(day,6,15));
       await restart();
     }
@@ -361,21 +391,24 @@ try {
     await expect(async () => (await tracking.store.read()).value.automaticRuns?.length === day && !tracking.busy, 'tracking timed out');
     await proveDay(day);
   }
-  await advance(point(5,6,40));
+  await advance(point(days,6,40));
   await wait(tickMs + 100);
-  assert.equal(counts.batches,5);
-  assert.equal(counts.submit,4);
+  assert.equal(counts.batches, days);
+  assert.equal(counts.submit, lastSubmitDay);
   await stop();
-  assert.equal(history.blockedBeforeCollection,2);
-  assert.equal(history.heldAfterDisconnect,1);
-  assert.equal(history.lostCloseReplies,1);
-  assert.ok(history.statusReads>=2 && !activeSession);
+  assert.equal(counts.restarts, steady ? 0 : 4);
+  assert.equal(history.blockedBeforeCollection, steady ? 0 : 2);
+  assert.equal(history.heldAfterDisconnect, steady ? 0 : 1);
+  assert.equal(history.lostCloseReplies, steady ? 0 : 1);
+  if (!steady) assert.ok(history.statusReads >= 2);
+  assert.ok(!activeSession);
   for (const name of ['automation','daily-production','douyin-tracking','background-services']) {
     const left = (await readdir(join(root,name))).filter(path => path.endsWith('.lock'));
     assert.deepEqual(left,[]);
   }
   const report = { simulated:true, realPlatformCalls:0, clock:soak ? '10x' : 'step', tickMs, start:new Date(start).toISOString(),
-    end:new Date().toISOString(), counts, history, polling, decoding, days:5, results:['pending','published','lost-ack-reconciled','uncertain','paused-with-daily-tracking'] };
+    end:new Date().toISOString(), counts, history, polling, decoding, days, steady,
+    results:steady ? Array.from({length:days}, (_, i) => i ? 'published' : 'pending') : ['pending','published','lost-ack-reconciled','uncertain','paused-with-daily-tracking'] };
   if (soak) {
     for (const key of Object.keys(polling)) {
       assert.ok(polling[key] > 1000, 'expected production-length timer history for ' + key);

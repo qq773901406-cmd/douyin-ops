@@ -81,6 +81,40 @@ test('空闲轮询一次读取、零次写入，账号绑定在读取目标之�
   assert.equal(f.automation.publisher.windows.status().busy, false);
 });
 
+test('切换至 OpenAPI 后，即使同账号已绑定，也不能沿用旧作品的浏览器身份自动回采', async t => {
+  const { automation, options, tracking, setTime, batches } = await fixture(t);
+  const workspaceAccount = '测试工作区';
+  const accountKey = 'd'.repeat(64);
+  automation.workspace = options.workspace;
+  await automation.workspace.update(state => { state.account = workspaceAccount; });
+  automation.openApi = { async check(id, key) {
+    assert.equal(id, 'account');
+    assert.equal(key, accountKey);
+  } };
+  await tracking.initialize();
+  assert.equal((await tracking.targets()).length, 2);
+  const switchChannel = async input => automation.bindOpenApi(
+    { confirmed: true, ...input }, (await automation.store.read()).revision
+  );
+  await switchChannel({ pending: true, workspaceAccount });
+  for (const day of ['2026-10-27', '2026-10-28']) {
+    const verified = day === '2026-10-28';
+    if (verified) await switchChannel({ accountId: 'account', accountKey });
+    const { config } = (await automation.store.read()).value;
+    assert.equal(config.publishChannel, 'openapi');
+    assert.equal(Boolean(config.verifiedAt), verified);
+    assert.equal(config.browserId, '');
+    setTime(day + 'T06:30:00+08:00');
+    await assert.rejects(tracking.tick(), /账号与浏览器绑定/);
+    await tracking.tick();
+    const { automaticRuns, records } = (await tracking.store.read()).value;
+    assert.deepEqual(automaticRuns.filter(run => run.day === day).map(run => run.status), ['failed']);
+    assert.equal(records.length, 0);
+    assert.equal(batches.length, 0);
+    assert.equal(automation.publisher.windows.status().busy, false);
+  }
+});
+
 test('到点集中一次，失败后同日重启不再开窗，次日继续', async t => {
   const f = await fixture(t);
   await f.tracking.initialize();

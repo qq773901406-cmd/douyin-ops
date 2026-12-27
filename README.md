@@ -265,6 +265,9 @@ output/
 | 运行命令 | 检查内容 |
 | --- | --- |
 | `node scripts/verify-daily-flow.mjs` | 走完五个模拟业务日，包括窗口占用、关闭结果不明、服务重启、审核、零值回采、写入确认丢失和投稿结果不明。添加 `--soak` 使用 10 倍业务时钟和正常轮询间隔，约需 9 小时 41 分钟。 |
+| `node scripts/verify-daily-flow.mjs --steady` | 连续五个模拟业务日，每天提交一次、集中回采一次。首日待审核，随后累计 14 条指标。可加 `--soak` 做长时间对照。 |
+| `node scripts/verify-daily-flow.mjs --month` | 快进 30 个模拟业务日，逐条核对 464 条指标的作品、草稿、日期、零值和唯一性。只支持模拟时钟快进。 |
+| `node --test tests/douyin-tracking-schedule.test.mjs tests/openapi-schedule.test.mjs` | 检查旧作品回采与 OpenAPI 账号绑定的边界。切换发布通道后，旧作品的浏览器回采仍需有效的浏览器绑定。 |
 | `node scripts/verify-publication-race.mjs` | 四组双进程竞争，包括当天已有提交和提交后进程退出。默认约 4 分钟。添加 `--expiry` 额外等待 10 分钟，核对原排期到期后的跳过行为。 |
 | `node scripts/verify-publication-race.mjs --receipts` | 分五轮运行双进程测试，检查旧排期冲突、上传时退出、上传凭据被替换、两份回执冲突和点击后暂停。 |
 | `node scripts/verify-jimeng-flow.mjs` | 用四段测试色卡核对 20 秒合成、降帧、非静音音轨、单条交接和模拟审核。加 `--wall` 等待真实计时器，加 `--lost-enable` 额外模拟调度启用响应丢失。 |
