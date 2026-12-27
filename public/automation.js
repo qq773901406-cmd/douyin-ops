@@ -1,4 +1,5 @@
 import { esc, dialog, download } from './workspace-ui.js';
+import { reviewCopyPanel, localCopyPanel } from './review-draft-copy.js';
 import { automationStatuses, browserUploadReview, canEditPublication, canArchivePublication, needsPublicationReview, needsManualReview, blocksQueuePublication, hasWorkBinding, inReviewWindow, openApiText, creatorPackageRun, validatePublishText } from '../shared/automation-model.mjs';
 import { openApiState as bindingState, declarationName } from './editorial-model.js';
 import { attachPackageNotes, downloadCreatorPackage } from './post-pack.js';
@@ -370,6 +371,7 @@ export function createAutomationWorkspace({ notify }) {
     const draft = reviewDraft(item, snapshot.config);
     const restored = editable && draft.read();
     const originalConfig = snapshot.config;
+    let refreshDraftCopy;
     let unconfirmed = null, requiredDeclaration = '';
     const declarationConflict = selection => requiredDeclaration && selection !== requiredDeclaration
       ? '本机相同视频已有声明，请选择原来的' + (requiredDeclaration === 'ai-generated' ? ' AI 生成' : '站外来源') + '声明。' : '';
@@ -391,6 +393,7 @@ export function createAutomationWorkspace({ notify }) {
     };
     const reason = item.sourceIssue || (editable ? blocked() : '');
     const verify = editable && snapshot.capabilities?.reviewAsset === true;
+    const direct = verify && !item.sourceDraftId && !item.sourceProductionId && !item.sourceEditionId && !item.sourceProductId;
     let expectedSha256 = '', mediaError = '', metadata = '';
     const hasKit = editable && snapshot.capabilities?.creatorPackage && creatorPackageRun(item,snapshot.config);
     const preview = viaApi ? previewText(item.title, item.caption) : '';
@@ -425,10 +428,12 @@ export function createAutomationWorkspace({ notify }) {
       ${current(item)?'':'<p class="form-hint">历史记录仅供查看和核实，不能重新排期。</p>'}
       </div>
       <form id="automation-review">
+        ${verify && item.sourceDraftId ? '<div class="auto-review-copy" hidden></div>' : ''}
         ${editable ? '<div class="auto-copy-note" hidden><span role="status"></span><button type="button" data-restore-copy>还原已保存内容</button></div>' : ''}
         ${verify ? '<div class="auto-recheck" hidden><p role="alert"></p><button type="button" class="button button-light" data-check-approval>重新核对审批记录</button></div>' : ''}
         <div class="field"><label for="auto-title">作品标题（最多 30 字）</label><input id="auto-title" name="title" value="${esc(item.title)}" maxlength="60" required ${editable ? '' : 'readonly'}></div>
         <div class="field"><label for="auto-caption">发布文案与话题（最多 1000 字）</label><textarea id="auto-caption" name="caption" maxlength="2000" rows="5" ${editable ? '' : 'readonly'}>${esc(item.caption)}</textarea></div>
+        ${direct ? '<div class="auto-copy-suggestion" hidden></div>' : ''}
         ${mayDeclare ? `<div class="field auto-declaration">
           <label for="auto-declaration">内容声明</label>
           <select id="auto-declaration" name="contentDeclaration" aria-describedby="auto-declaration-note" autocomplete="off">
@@ -523,7 +528,15 @@ export function createAutomationWorkspace({ notify }) {
           for (const option of field.options) option.disabled = option.value !== requiredDeclaration;
           if (form.elements.reviewed) form.elements.reviewed.checked = false;
         }
-        if (!result.duplicate) { expectedSha256 = result.sha256; return; }
+        if (!result.duplicate) {
+          expectedSha256 = result.sha256;
+          const context={base:draft.base,form,viaApi,changed:copyChanged,
+            valid:()=>!busy && !unconfirmed && !controller.signal.aborted && el.open && snapshot.revision===revision};
+          if (direct) refreshDraftCopy=localCopyPanel(el.querySelector('.auto-copy-suggestion'),context);
+          else if (item.sourceDraftId && result.draftReview)
+            refreshDraftCopy=reviewCopyPanel(el.querySelector('.auto-review-copy'),result.draftReview,context);
+          return;
+        }
         mediaError = '这个账号已有相同视频的审批、上传或投稿记录，请查看原记录。';
         if (['automation','production'].includes(result.page) && /^[a-f\d-]{36}$/i.test(result.record)) {
           const link = el.querySelector('.automation-match');
@@ -602,6 +615,7 @@ export function createAutomationWorkspace({ notify }) {
       }
       el.querySelector('.form-error').textContent = message;
       refreshApproval();
+      refreshDraftCopy?.();
       updateKit();
       if (fields.reviewed) fields.reviewed.checked = false;
     }

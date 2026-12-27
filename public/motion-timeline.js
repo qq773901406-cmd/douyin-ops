@@ -1,16 +1,21 @@
 import { referenceFile, referenceRange, constantRate } from '../workbuddy/connector/lib/motion-reference.mjs';
 import { newShot, newVideo } from '../workbuddy/connector/lib/video-projects.mjs';
 
-export function motionScan(file,data) {
+export function checkScan(file,data) {
   const {timesUs,differences,width,height}=data || {};
   if(data?.sha256!==file.sha256 || !Array.isArray(timesUs) || timesUs[0]!==0 || timesUs.length<2 ||
       timesUs.length>14401 || !Array.isArray(differences) || differences.length!==timesUs.length-1 ||
       differences.some(n=>!Number.isInteger(n)||n<0||n>1000) ||
       timesUs.some((n,i)=>!Number.isSafeInteger(n)||i>0&&n<=timesUs[i-1]))
     throw new Error('参考片帧时间不完整，请重新选择。');
+  return {timesUs,differences,width,height};
+}
+
+export function motionScan(file,data) {
+  const {timesUs,differences,width,height}=checkScan(file,data);
   const durationUs=timesUs.at(-1);
   const reference=referenceFile({...file,width,height,frames:differences.length,duration:durationUs/1e6,
-    durationUs,estimatedEnd:data.estimatedEnd,frameRate:constantRate(timesUs,data.estimatedEnd)});
+    durationUs,videoStartUs:data.videoStartUs,estimatedEnd:data.estimatedEnd,frameRate:constantRate(timesUs,data.estimatedEnd)});
   return {reference,timesUs,differences};
 }
 
@@ -38,6 +43,56 @@ export function suggestCuts({timesUs,differences},sensitivity='normal') {
     if(picked.length===11) break;
   }
   return picked.sort((a,b)=>a-b);
+}
+
+// Rank bursts of sustained change inside each cut. A flash, one jump or
+// uniform motion alone says little about where to check a pose. Use PTS
+// throughout so a doubled frame rate does not double the time windows.
+export function suggestBeats({timesUs:t,differences:d},ranges) {
+  const found=[];
+  for(const [index,clip] of ranges.entries()) {
+    const {startFrame:a,endFrame:b,startUs,endUs,beats}=clip;
+    const limit=Math.min(4,Math.ceil((endUs-startUs)/2200000),12-beats.length);
+    if(limit<=0 || endUs-startUs<650000) continue;
+    const near=beats.map(mark=>t[mark.frame]);
+    const candidates=[];
+    let left=a+1,right=a+1,background=0;
+    for(let i=a+1;i<b;i++) {
+      while(left<i && t[i]-t[left]>650000) background-=Math.min(80,d[left++]);
+      while(right<b && t[right]-t[i]<=650000) background+=Math.min(80,d[right++]);
+      if(d[i]<5 || d[i]>=143 || t[i]-startUs<160000 || endUs-t[i]<160000) continue;
+      const typical=background/(right-left);
+      if(d[i]<typical*1.45+2) continue;
+      let first=i,last=i,sum=0,cut=false,rises=false,falls=false;
+      for(let j=left;j<right;j++) {
+        if(d[j]<d[i]*.65) {
+          if(j<i) rises=true;
+          if(j>i) falls=true;
+        }
+        if(Math.abs(t[j]-t[i])>190000) continue;
+        if(d[j]>=143) {cut=true;break;}
+        if(d[j]<Math.max(4,typical+1)) continue;
+        sum+=Math.min(60,d[j]-typical);
+        first=Math.min(first,j);last=Math.max(last,j);
+      }
+      if(!cut && rises && falls && t[last]-t[first]>=70000)
+        candidates.push({index,frame:i,score:sum+d[i]-typical});
+    }
+    let count=0;
+    for(const candidate of candidates.sort((x,y)=>y.score-x.score || x.frame-y.frame)) {
+      const time=t[candidate.frame];
+      if(near.some(us=>Math.abs(us-time)<600000)) continue;
+      found.push({...candidate,priority:count++});
+      near.push(time);
+      if(count>=limit) break;
+    }
+  }
+  // Offer one per segment before second/third choices. Keep the whole-film
+  // comparison within its twelve-marker budget without removing user marks.
+  const free=12-ranges.reduce((sum,clip)=>sum+clip.beats.length,0);
+  return found.sort((a,b)=>a.priority-b.priority||b.score-a.score||a.frame-b.frame)
+    .slice(0,Math.max(0,free)).sort((a,b)=>a.frame-b.frame)
+    .map(({index,frame})=>({index,frame}));
 }
 
 export function nearestFrame(timesUs,us,includeEnd=false) {
@@ -149,11 +204,12 @@ export function reviseMotion(project,options) {
   if(!project.motionReference.frameRate) delete next.motionReference.frameRate;
   next.subject=String(subject??project.subject).trim();
   next.visualIdentity=String(visualIdentity??project.visualIdentity).trim();
-  const identityChanged=next.subject!==project.subject || next.visualIdentity!==project.visualIdentity;
+  const identityChanged=next.subject!==project.subject || next.visualIdentity!==project.visualIdentity ||
+    (project.motionReference.videoStartUs||0)!==(scan.reference.videoStartUs||0);
   const ranges=motionRanges({...scan,reference:next.motionReference},points,notes);
   next.shots.forEach((shot,index)=>{
     if ((identityChanged || JSON.stringify(shot.motion.beats)!==JSON.stringify(ranges[index].beats)) &&
-        shot.reviewStatus==='approved') shot.reviewStatus='pending';
+        ['approved','clipChecked'].includes(shot.reviewStatus)) shot.reviewStatus='pending';
     shot.motion=ranges[index];
   });
   return {project:next,asNew:false};

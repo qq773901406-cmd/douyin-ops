@@ -6,15 +6,21 @@ import { fileIssue, uploadLocalVideo, videoTitle } from './local-video.js';
 import { pickCovers, coverPanel, previewCovers, exportCovers } from './video-covers.js';
 import { canExportMaterials } from '../shared/draft-materials.mjs';
 import { showDraftMaterials } from './planner-materials.js';
-import { videoAttachment, videoLabel } from '../shared/local-video.mjs';
+import { pictureInterval, videoAttachment, videoLabel } from '../shared/local-video.mjs';
 import { draftPublishCopy, matchingLocalVideo } from '../shared/automation-model.mjs';
 
-import { blank, changedChecks, copyNeedsNewVideo, editDraft, indexDraftQueue, plannerRows, saveDraft, statuses } from './planner-model.js';
+import { studioVersions } from '../shared/studio-versions.mjs';
+import { revisionCopy, versionPanel } from './studio-versions.js';
+import { filmButton, filmComparison, previousFilm } from './film-comparison.js';
+import { pendingFilmReviews } from './film-notes.js';
+import { suggestVideoCopy, untouchedCopy } from './planner-suggestions.js';
+import { blank, declarationInfo, changedChecks, copyNeedsNewVideo, editDraft, indexDraftQueue, plannerRows, saveDraft, statuses } from './planner-model.js';
 import { oldPlannerKey, plannerKey, plannerCache, readPlannerCache } from './planner-cache.js';
 
-export function createPublishPlanner({ getState, save, render, notify, go, remove, track, savedRevision, active = () => true }) {
+export function createPublishPlanner({ getState, save, render, notify, go, remove, track, openStudio, studioEdits, savedRevision, active = () => true }) {
   let selected = null, values = blank(), baseline = null, dirty = false;
-  let upload = null, coverRequest, coverPreview, materials;
+  let upload = null, coverRequest, coverPreview, materials, pendingTiming;
+  let suggested, filmViewer, inherited = '';
   let month = new Date(new Date().getFullYear(), new Date().getMonth(), 1), mode = 'list', query = '', status = '', day = '';
   let editorAccount, recovery = null, restored = false, storageFailed = false, legacyLoaded = false;
   const account = () => getState().account || '';
@@ -43,6 +49,8 @@ export function createPublishPlanner({ getState, save, render, notify, go, remov
     coverRequest?.abort(); coverRequest = null;
     if (upload) { upload.controller.abort(); upload = null; }
     selected = null; values = blank(); baseline = null; dirty = false; previewOpen = false;
+    suggested = pendingTiming = undefined;
+    inherited = '';
     if (!keepCache) clear();
   }
   function syncAccount() {
@@ -79,6 +87,21 @@ export function createPublishPlanner({ getState, save, render, notify, go, remov
   const sending = new Set();
   const currentQueue = () => queueAccount === getState().account ? queue : new Map();
   const filtered = () => plannerRows(getState(), { status, query, day, queue: currentQueue(), platforms: shopPlatforms });
+  // Only rebuild the index on render / queue refresh, never per keystroke.
+  // Recheck against live data on the two actions that use ancestry.
+  let versionIndex=new Map(),reviewIndex=new Map();
+  const refreshVersions=()=>{
+    versionIndex=studioVersions(getState(),currentQueue());
+    reviewIndex=pendingFilmReviews(getState(),studioEdits?.());
+  };
+  function reviewNotice(id,links) {
+    const review=reviewIndex.get(id);
+    if (!review) return '';
+    const action=(key,label)=>'<button type="button" class="text-link" data-plan="'+key+'" data-id="'+esc(id)+'">'+label+'</button>';
+    return '<div class="plan-review-pending" role="status"><span>'+esc(review.notice)+'</span>'+
+      (links && review.count ? action('resume-review','继续核对标记'):'')+
+      (review.shotId && openStudio ? action('resume-rework','回到返工分镜'):'')+'</div>';
+  }
   const inQueue = () => selected && currentQueue().has(selected);
   function identityLock() {
     const state=getState();
@@ -104,6 +127,7 @@ export function createPublishPlanner({ getState, save, render, notify, go, remov
     refreshMedia();
   }
   function unmount() {
+    filmViewer?.close(); filmViewer=null;
     materials?.close(); materials=null;
     coverPreview?.abort();
     coverRequest?.abort(); coverRequest = null;
@@ -139,10 +163,13 @@ export function createPublishPlanner({ getState, save, render, notify, go, remov
     } finally {
       if (valid()) {
         reading = null;
+        refreshVersions();
         updateResults();
         refreshCopy();
         const info = document.querySelector('#plan-linked');
         if (info) info.innerHTML = linkedNotice();
+        const version=document.querySelector('#plan-version');
+        if (version) version.innerHTML=versionPanel(versionIndex.get(selected));
         syncLock();
       }
     }
@@ -205,6 +232,11 @@ export function createPublishPlanner({ getState, save, render, notify, go, remov
         locate(duplicate); return;
       }
       if (!unchanged()) throw new Error('当前草稿、页面或账号已变化，未送审。');
+      const known=new Map(snap.items.filter(item=>item.sourceDraftId).map(item=>[item.sourceDraftId,item]));
+      const versionInfo=studioVersions(getState(),known).get(id);
+      const review=pendingFilmReviews(getState(),studioEdits?.()).get(id);
+      const warning=[review?.notice,versionInfo?.notice].filter(Boolean).join('\n');
+      if (warning && !confirm(warning+'\n当前选择《'+(versionInfo?.title || draft.pubTitle || draft.title)+'》。仍要将这一版送至本机待审批队列吗？')) return;
       button.textContent = '正在送审…';
       posted = true;
       const res = await fetch('/api/automation/import-draft', { method: 'POST', signal: AbortSignal.timeout(15 * 60000),
@@ -252,7 +284,7 @@ export function createPublishPlanner({ getState, save, render, notify, go, remov
       return '<div class="empty"><b>保存后的草稿会显示在这里</b><p>也可以从视频制作台转入成片。</p><button class="button button-light" type="button" data-go="video">打开视频制作台</button></div>';
     }
     const shown = items.slice(0, listLimit).map(({ draft:d, stamp, late, evidence, receipt, platform, duplicate, requiredDeclaration }) => {
-      const id = esc(d.id);
+      const id = esc(d.id), version=versionIndex.get(d.id);
       const label = { platform:'已关联平台作品', submission:'已有提交记录', manual:'本机发布记录' }[evidence];
       const canSend = d.asset && isDouyinVideoDraft(d) && !evidence && !duplicate;
       const copy = canSend && !receipt && !d.sourceProductionId && draftPublishCopy(d);
@@ -263,10 +295,13 @@ export function createPublishPlanner({ getState, save, render, notify, go, remov
         <div><div class="chip-list">
           <span class="pill blue">${esc(platform)}</span>
           <span class="pill ${late ? 'orange' : ''}">${esc(d.status || '待人工准备')}</span>
+          ${version ? '<span class="pill '+(version.notice?'orange':'green')+'">'+esc(version.label)+'</span>' : ''}
           ${late ? '<span class="pill orange">计划已逾期</span>' : ''}
           ${label ? '<span class="pill">' + label + '</span>' : ''}
           ${canSend && requiredDeclaration ? '<span class="pill">' + (requiredDeclaration === 'ai-generated' ? 'AI 生成' : '站外来源') + '</span>' : ''}
         </div><h3>${esc(d.pubTitle || d.title)}</h3>
+        ${version?.notice ? '<p class="plan-queue-label attention">'+esc(version.notice)+'</p>' : ''}
+        ${reviewNotice(d.id,true)}
         ${receipt ? `<p class="plan-queue-label${receipt.attention ? ' attention' : ''}">队列 · ${esc(receipt.label)}</p>` : ''}
         ${duplicate ? '<p class="plan-queue-label attention">相同视频已有抖音投稿记录。' + (duplicate.id ? '请核对原稿。' : '请核对回收站。') + '</p>' : ''}
         ${tooLong ? '<p class="plan-queue-label attention">文案和话题超出 ' + (copy.captionLength - 1000) + ' 字，请编辑后送审。</p>'
@@ -316,7 +351,16 @@ export function createPublishPlanner({ getState, save, render, notify, go, remov
     const el = document.querySelector('#plan-results');
     if (!el) return;
     const focused = el.contains(document.activeElement) && document.activeElement?.dataset;
-    el.innerHTML = results();
+    // A late queue response often changes only the time in the header.
+    // Keep unchanged cards mounted between pointerdown and click, including
+    // when the user starts reviewing as soon as the draft list appears.
+    const template=document.createElement('template');
+    template.innerHTML=results();
+    const before=[...el.children],after=[...template.content.children];
+    if (before.length!==after.length) el.replaceChildren(template.content);
+    else for (const [index,next] of after.entries()) {
+      if (!before[index].isEqualNode(next)) before[index].replaceWith(next);
+    }
     if (focused?.plan) {
       const match = [...el.querySelectorAll('[data-plan]')].find(button =>
         button.dataset.plan === focused.plan && button.dataset.id === focused.id && button.dataset.day === focused.day);
@@ -324,6 +368,74 @@ export function createPublishPlanner({ getState, save, render, notify, go, remov
     }
   }
   function refilter() { listLimit = 40; updateResults(); }
+  function planDeclaration() {
+    inherited = localVideoHash(values) && workspaceVideoIndex(getState()).declarations.get(localVideoHash(values)) || '';
+    const { source, effective, conflict } = declarationInfo(values,inherited);
+    if (conflict) return '<p class="form-hint danger-text">相同视频的内容声明存在冲突，请核对原稿。</p>';
+    if (source) {
+      const label = source === 'ai-generated' ? '<span data-ai-label>AI 生成</span>' : '转载信息（站外来源）';
+      return '<p class="form-hint">' + label + (inherited ? ' · 本机相同视频已声明' : ' · 草稿已声明') + '，送审时保留。</p>';
+    }
+    if (upload || !localVideoHash(values) || !canAttach()) return '';
+    return `<div class="plan-source">
+      <label for="plan-declaration">内容声明</label>
+      <select id="plan-declaration">
+        <option value="">未标注</option>
+        <option value="ai-generated" ${effective==='ai-generated'?'selected':''}>AI 生成</option>
+        <option value="external-source" ${effective==='external-source'?'selected':''}>转载信息（站外来源）</option>
+      </select>
+      <small>如适用请标注，保存后同一视频沿用声明。</small>
+    </div>`;
+  }
+  function allowSuggestions() {
+    return !upload && canAttach() && editorAccount === account();
+  }
+  function previousCopy(recheck=false) {
+    if (!selected) return {};
+    if (recheck) refreshVersions();
+    const info=versionIndex.get(selected);
+    if (!info?.original) return {};
+    return revisionCopy(values,info,getState().drafts.find(row=>row.id===info.original));
+  }
+  function suggestionsMarkup() {
+    if (!allowSuggestions()) return '';
+    const undo = untouchedCopy(values, suggested);
+    if (Object.keys(undo).length) return `<span>${suggested.revision?'已带入上一版文字，请核对':'已补齐空白项，请核对'}</span>
+      ${!suggested.revision && 'caption' in undo ? '<button type="button" class="text-link" data-plan="next-copy">换一句</button>' : ''}
+      <button type="button" class="text-link" data-plan="undo-copy">撤销补齐</button>`;
+    const fields = { pubTitle:'标题', caption:'文案', hashtags:'话题' };
+    const copy=previousCopy();
+    if (Object.keys(copy).length) return '<button type="button" class="text-link" data-plan="revision-copy">沿用上一版'+
+      Object.keys(copy).map(key=>fields[key]).join('和')+'</button><span>仅带入文字，请重新核对</span>';
+    const patch = suggestVideoCopy(values);
+    if (!Object.keys(patch).length) return '';
+    const label = Object.keys(patch).map(key=>fields[key]).join('和');
+    return '<button type="button" class="text-link" data-plan="suggest-copy">补齐' + label + '</button><span>本地建议 · 只填空白项</span>';
+  }
+  function applySuggestion(form,action) {
+    if (!form || !allowSuggestions()) return;
+    const before = untouchedCopy(values,suggested);
+    let patch;
+    if (action === 'undo-copy') {
+      patch = before; suggested = undefined;
+    } else if (action === 'next-copy') {
+      if (!('caption' in before)) return;
+      const next = suggestVideoCopy({...values,caption:''},suggested.variant + 1);
+      if (!next.caption) { notify('当前内容没有其他建议。'); return; }
+      patch = {caption:next.caption};
+      suggested.applied.caption = next.caption; suggested.variant++;
+    } else {
+      const revision=action==='revision-copy';
+      patch = revision?previousCopy(true):suggestVideoCopy(values);
+      suggested = {revision,variant:0, applied:patch, before:Object.fromEntries(Object.keys(patch).map(key=>[key,values[key]]))};
+    }
+    if (!Object.keys(patch).length) return;
+    for (const [key, value] of Object.entries(patch)) form.elements[key].value = value;
+    capture(form);
+    const next=action==='undo-copy' ? '[data-plan=suggest-copy], [data-plan=revision-copy]' :
+      action==='next-copy' ? '[data-plan=next-copy]' : '[data-plan=undo-copy]';
+    form.querySelector(next)?.focus({preventScroll:true});
+  }
   function copyMarkup() {
     const hint = values.sourceProductId || values.sourceProductIds?.length ? productCopyWarning(values.caption) : '';
     const note = hint ? `<p class="form-hint danger-text" role="status" data-product-copy-warning>${esc(hint)}</p>` : '';
@@ -337,7 +449,7 @@ export function createPublishPlanner({ getState, save, render, notify, go, remov
     const combined = copy.captionLength + [...copy.title].length + Number(!!copy.title && !!copy.caption);
     const overflow = copy.captionLength - 1000;
     const warning = overflow > 0 ? '文案和话题需再减少 ' + overflow + ' 字才能送审。'
-      : officialMode && (values.aiGenerated || values.contentDeclaration)
+      : officialMode && declarationInfo(values,inherited).effective
         ? '当前官方通道无法核实内容声明。可保留草稿或送审，暂时无法批准排期。'
       : officialMode && combined > 1000 ? '官方通道合计超出 ' + (combined - 1000) + ' 字，请在排期前精简。' : '';
     return `<div class="plan-copy${warning ? ' warning' : ''}">
@@ -353,6 +465,9 @@ export function createPublishPlanner({ getState, save, render, notify, go, remov
     if (!panel) return;
     previewOpen = !!panel.querySelector('details')?.open;
     panel.innerHTML = copyMarkup();
+    const tools = document.querySelector('#plan-suggestions');
+    const markup = suggestionsMarkup();
+    if (tools && tools.innerHTML !== markup) tools.innerHTML = markup;
   }
   const input = (label, name, type = 'text', full = false) => `<div class="field ${full ? 'full' : ''}"><label for="plan-${name}">${label}</label>${type === 'textarea' ? `<textarea name="${name}" id="plan-${name}" maxlength="5000">${esc(values[name])}</textarea>` : `<input name="${name}" id="plan-${name}" type="${type}" value="${esc(values[name])}" ${name === 'pubTitle' ? 'required maxlength="120"' : 'maxlength="5000"'}>`}</div>`;
   function canEditImages() {
@@ -410,24 +525,26 @@ export function createPublishPlanner({ getState, save, render, notify, go, remov
     document.querySelector('#plan-dirty').textContent = dirtyLabel();
     notify(group ? '三张封面已保存到本机，请保存草稿以保留关联。' : '已取消封面关联，原文件保留。请保存草稿。');
   }
-  function selectCovers(form) {
+  function selectCovers(form,position,viewer) {
     if (!canAttach() || upload || !form?.isConnected || editorAccount!==account()) return;
     const original = values, accountAtStart=account(), id=selected;
     const valid=()=>!upload && active() && form.isConnected && original===values && canAttach() &&
+      (!viewer || viewer.open && viewer===filmViewer) &&
       accountAtStart===account() && id===selected &&
       (!id || JSON.stringify(getState().drafts.find(d=>d.id===id))===baseline);
     if (!valid()) throw new Error('草稿已更新，请重新打开后再选择封面。');
     coverRequest?.abort();
     coverRequest = new AbortController();
     form.querySelector('#plan-media video')?.pause();
-    const modal = pickCovers(values,{signal:coverRequest.signal,current:valid,apply:group=>{
+    const modal = pickCovers(values,{signal:coverRequest.signal,current:valid,position,apply:group=>{
       if (!valid()) throw new Error('草稿已更新，未更改封面。');
       updateCovers(form,group);
     }});
     const request=coverRequest;
     modal.addEventListener('close',()=>{
       if (coverRequest===request) coverRequest=null;
-      if (form.isConnected) form.querySelector('[data-plan=pick-cover]')?.focus({preventScroll:true});
+      if (viewer?.open) viewer.querySelector('[data-film-cover]')?.focus({preventScroll:true});
+      else if (form.isConnected) form.querySelector(position?'[data-plan=cover-now]':'[data-plan=pick-cover]')?.focus({preventScroll:true});
     });
   }
   async function downloadCovers(button) {
@@ -458,11 +575,14 @@ export function createPublishPlanner({ getState, save, render, notify, go, remov
         <span role="status">${esc(upload.message)}</span><button type="button" class="text-link" data-plan="abort-video">取消复制</button></div>` : ''}
       ${preview ? `<video controls playsinline preload="metadata" src="/api/media?path=${esc(encodeURIComponent(asset))}" aria-label="成片预览"></video>
         <small role="status" data-plan-info>读取视频信息…</small>` : ''}
+      ${upload?'':filmButton(getState(),values)}
+      <div data-film-pending>${upload?'':reviewNotice(selected,false)}</div>
     </div>`;
   }
   function refreshMedia() {
     const form = document.querySelector('#planner-form');
     if (!form) return;
+    form.querySelector('#plan-source').innerHTML = planDeclaration();
     refreshCopy();
     form.querySelector('#plan-media').innerHTML = mediaMarkup();
     refreshCovers();
@@ -499,6 +619,9 @@ export function createPublishPlanner({ getState, save, render, notify, go, remov
           getState().account !== attachment.account || identityLock() || !canAttach())
         throw new Error('草稿、账号或制作阶段已变化，原素材未更改。');
       if (values.localCovers?.videoSha256 !== result.sha256) delete values.localCovers;
+      if (localVideoHash(values) !== result.sha256) delete values.proposedDeclaration;
+      pendingTiming = result.timing && {path:result.path, sha256:result.sha256, timing:result.timing};
+      suggested = undefined;
       values.asset = result.path;
       values.localVideo = videoAttachment(values.asset,result);
       if (!values.pubTitle?.trim()) values.pubTitle = videoTitle(file.name);
@@ -544,13 +667,13 @@ export function createPublishPlanner({ getState, save, render, notify, go, remov
       <form id="planner-form" data-lock="${lock}">
         ${editorMessage()}
         <div id="plan-linked">${linkedNotice()}</div>
+        <div id="plan-version">${selected?versionPanel(versionIndex.get(selected)):''}</div>
         <p class="form-hint" data-plan-lock>${lockNotice(lock)}</p>
         ${notice ? `<div class="plan-receipt" role="status">${notice}
           ${original.previousSubmission?.status ? '<small>原提交状态 · ' + esc(original.previousSubmission.status) + '</small>' : ''}
           ${original.publishedAt ? '<small>原发布记录 · ' + esc(dateTime(original.publishedAt)) + '</small>' : ''}
           ${original.priorPublishedUrl ? '<small>上次链接 · ' + esc(original.priorPublishedUrl) + '</small>' : ''}
         </div>` : ''}
-        ${original?.aiGenerated || original?.contentDeclaration === 'ai-generated' ? '<p class="form-hint" data-ai-label>AI 生成 · 送审时会保留此声明。</p>' : ''}
         ${!lock && original?.sourceVideoId ? '<p class="form-hint">更换原片并保存会解除草稿与原制作项目的关联，保留项目和文件。</p>' : ''}
         ${imageReview()}
         <div class="form-grid">
@@ -566,6 +689,7 @@ export function createPublishPlanner({ getState, save, render, notify, go, remov
           </div>
           <div class="field full">
             <div id="plan-media">${mediaMarkup()}</div>
+            <div id="plan-source">${planDeclaration()}</div>
             <div id="plan-covers">${upload ? '' : coverPanel(values,canAttach())}</div>
             <details class="plan-path" ${!media || !canAttach() || values.asset && !/\.(mp4|webm|mov)$/i.test(values.asset) ? 'open' : ''}>
               <summary>素材路径或备注</summary>
@@ -574,6 +698,7 @@ export function createPublishPlanner({ getState, save, render, notify, go, remov
             </details>
           </div>
           ${input('内容标题', 'pubTitle', 'text', true)}
+          <div id="plan-suggestions" class="full" aria-live="polite">${suggestionsMarkup()}</div>
           ${input('发布文案', 'caption', 'textarea', true)}
           ${input('话题标签', 'hashtags', 'text', true)}
           <div id="plan-copy" class="full">${copyMarkup()}</div>
@@ -608,6 +733,7 @@ export function createPublishPlanner({ getState, save, render, notify, go, remov
   }
   function view() {
     syncAccount();
+    refreshVersions();
     return `<div class="page-head"><div><p class="eyebrow">PUBLISH PLANNER</p><h1>发布计划</h1>
       <p>在本机准备素材和文案。保存草稿不会自动投稿。</p></div>
       <div class="page-actions"><button class="button button-light" data-plan="export">导出排期 CSV</button>
@@ -623,11 +749,18 @@ export function createPublishPlanner({ getState, save, render, notify, go, remov
   function capture(form) {
     const data = Object.fromEntries(new FormData(form));
     for (const key of ['platform','format']) if (form.elements[key].disabled) data[key]=form.elements[key].value;
+    const declaration = form.querySelector('#plan-declaration');
+    if (declaration || values.proposedDeclaration)
+      data.proposedDeclaration = declaration ? declaration.value : values.proposedDeclaration;
     const checks = changedChecks(values, data);
     if (values.asset !== data.asset || values.format !== data.format) {
       coverRequest?.abort();
       delete values.localCovers;
       delete values.localVideo;
+      delete values.proposedDeclaration; delete data.proposedDeclaration;
+      suggested = pendingTiming = undefined;
+      inherited = '';
+      form.querySelector('#plan-source').innerHTML = '';
     }
     if (checks.length) {
       const recheck = checks.some(key => values[key]);
@@ -660,8 +793,10 @@ export function createPublishPlanner({ getState, save, render, notify, go, remov
     if (values.publishedUrl && !/^https?:\/\//i.test(values.publishedUrl)) throw new Error('作品链接需要使用 HTTP 或 HTTPS。');
     const now = new Date().toISOString();
     const fresh = asNew && copyNeedsNewVideo(current, values, getState().metrics, inQueue());
-    const draft = saveDraft({ current, values, metrics: getState().metrics, asNew, now, queued: inQueue(),
+    const declarations = localVideoHash(values) ? workspaceVideoIndex(getState()).declarations : undefined;
+    const draft = saveDraft({ current, values, declarations, metrics: getState().metrics, asNew, now, queued: inQueue(),
       id: asNew || !selected ? crypto.randomUUID() : selected });
+    suggested = pendingTiming = undefined;
     values = editDraft(draft);
     if (current && !asNew) getState().drafts[getState().drafts.indexOf(current)] = draft;
     else getState().drafts.push(draft);
@@ -692,7 +827,11 @@ export function createPublishPlanner({ getState, save, render, notify, go, remov
     const readable = event.type !== 'error' && video.videoWidth && video.videoHeight && Number.isFinite(video.duration) && video.duration > 0;
     if (readable && dirty && video.isConnected && values.localVideo?.path === values.asset &&
         video.getAttribute('src') === '/api/media?path=' + encodeURIComponent(values.asset)) {
-      Object.assign(values.localVideo, { width:video.videoWidth, height:video.videoHeight, duration:video.duration });
+      const timing = pendingTiming?.path === values.asset && pendingTiming.sha256 === values.localVideo.sha256
+        ? pendingTiming.timing : values.localVideo;
+      Object.assign(values.localVideo, { width:video.videoWidth, height:video.videoHeight, duration:video.duration },
+        pictureInterval(video.duration,timing));
+      pendingTiming = undefined;
       persist();
     }
     info.textContent = !readable
@@ -727,6 +866,54 @@ export function createPublishPlanner({ getState, save, render, notify, go, remov
     const button = event.target.closest('[data-plan]'); if (!button) return;
     const action = button.dataset.plan; const id = button.dataset.id;
     try {
+      if (action==='resume-review' || action==='resume-rework') {
+        const live=pendingFilmReviews(getState(),studioEdits?.()).get(id);
+        if (!button.isConnected || !live || !(action==='resume-review' ? live.count : live.shotId))
+          throw new Error('这份返工记录已变化，重新打开草稿后再核对。');
+        if (action==='resume-rework') { openStudio(live.projectId,live.shotId); return; }
+        if (selected!==id && !open(id)) return;
+        const compare=document.querySelector('#planner-form [data-plan="compare-film"]');
+        if (!compare || upload || selected!==id) throw new Error('草稿中的视频已变化，请先核对。');
+        compare.click();
+        return;
+      }
+      if (action === 'compare-film') {
+        const draft=values, state=getState();
+        const ready=()=>button.isConnected && editorAccount===account() && values===draft && state===getState() && !upload;
+        if (!ready() || filmViewer?.open) return;
+        button.disabled=true;
+        import('./video-compare.js').then(({openVideoComparison})=>{
+          if (!ready()) return;
+          const film=filmComparison(state,draft);
+          if (!film || film.issue) throw new Error(film?.issue || '草稿已变化，请重新打开核对。');
+          document.querySelector('#plan-media video')?.pause();
+          const openCover=canAttach() ? seconds=>{
+            if (!ready() || !canAttach()) throw new Error('草稿已更新，请返回原稿核对。');
+            selectCovers(button.closest('form'),{seconds,rate:film.rate,comparison:true},filmViewer);
+          } : undefined;
+          filmViewer=openVideoComparison({film,previous:previousFilm(state,draft,film),openCover,openShot: openStudio && ((row,notes)=>{
+            const latest=ready() && filmComparison(getState(),values);
+            if (!latest || latest.issue || latest.projectId!==film.projectId ||
+                latest.file.sha256!==film.file.sha256 || !row?.shotId ||
+                latest.segments[row.index]?.shotId!==row.shotId) {
+              throw new Error('成片或分镜已变化，请重新打开对照。');
+            }
+            if (film.account!==latest.account || JSON.stringify(film.segments)!==JSON.stringify(latest.segments))
+              throw new Error('对照依据已更新，请重新打开草稿。');
+            return openStudio(film.projectId,row.shotId,{film,notes});
+          })});
+          filmViewer.addEventListener('close',()=>{
+            if (!ready()) return;
+            reviewIndex=pendingFilmReviews(getState(),studioEdits?.());
+            const status=document.querySelector('#planner-form [data-film-pending]');
+            if (status) status.innerHTML=reviewNotice(selected,false);
+            updateResults();
+            button.focus({preventScroll:true});
+          },{once:true});
+        }).catch(error=>notify(error.message)).finally(()=>{ button.disabled=false; });
+        return;
+      }
+      if (['revision-copy','suggest-copy','next-copy','undo-copy'].includes(action)) { applySuggestion(button.closest('form'),action); return; }
       if (action === 'materials') {
         const draft = getState().drafts.find(d=>d.id===id), owner=account(), snapshot=JSON.stringify(draft);
         if (!canExportMaterials(draft)) { notify('请刷新后核对已保存的视频。'); return; }
@@ -736,6 +923,15 @@ export function createPublishPlanner({ getState, save, render, notify, go, remov
         materials?.close();
         materials=showDraftMaterials({draft,savedRevision,current});
         return;
+      }
+      if (action==='cover-now') {
+        const form=button.closest('form'),video=form.querySelector('#plan-media video');
+        if (!video || video.readyState<2 || video.seeking || video.error ||
+            video.getAttribute('src')!=='/api/media?path='+encodeURIComponent(values.asset))
+          throw new Error('请先播放或定位到想用的画面，再选择封面。');
+        video.pause();
+        const plan=filmComparison(getState(),values);
+        selectCovers(form,{seconds:video.currentTime,rate:plan?.rate}); return;
       }
       if (action === 'pick-cover') { selectCovers(button.closest('form')); return; }
       if (action === 'export-covers') { void downloadCovers(button); return; }

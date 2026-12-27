@@ -11,7 +11,11 @@ export function plannerCache(account, id, baseline, values) {
   const fields = {};
   for (const key of Object.keys(blank())) fields[key] = values[key];
   const upload = videoAttachment(fields.asset,values.localVideo);
-  if (upload && fields.format==='视频') fields.localVideo = upload;
+  if (upload && fields.format==='视频') {
+    fields.localVideo = upload;
+    if (['ai-generated','external-source'].includes(values.proposedDeclaration))
+      fields.proposedDeclaration = values.proposedDeclaration;
+  }
   fields.localCovers = linkedCovers(values);
   if (values.localCovers && fields.format==='视频' && !fields.localCovers)
     throw new Error('封面记录不完整，请重新选择或取消关联。');
@@ -52,6 +56,12 @@ export function readPlannerCache(state, storage) {
       if (!upload) return unrecovered;
       values.localVideo = upload;
     }
+  }
+  if (cache.values.proposedDeclaration) {
+    const upload = videoAttachment(values.asset,values.localVideo);
+    if (!upload || upload.sha256 !== cache.values.localVideo?.sha256 ||
+        !['ai-generated','external-source'].includes(cache.values.proposedDeclaration)) return unrecovered;
+    values.proposedDeclaration = cache.values.proposedDeclaration;
   }
   if (Object.hasOwn(cache.values,'localCovers')) {
     const covers = linkedCovers({ ...values, localCovers:cache.values.localCovers });

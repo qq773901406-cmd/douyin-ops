@@ -25,7 +25,7 @@ import { workLink, recordInterruptedUpload, conflictingReceipt } from './douyin-
 import { reviewWorkDecision, withReconciliation } from './douyin-reconciliation.mjs';
 import { hashFile, isInside } from '../lib/fs-utils.mjs';
 import { verifyPublicationFile } from '../lib/publication-file.mjs';
-import { checkPublicationSource, projectPublicationSources } from './edition-publication.mjs';
+import { checkPublicationSource, projectPublicationSources, reviewPublicationSource } from './edition-publication.mjs';
 import { deskReader } from './desk-reads.mjs';
 import { importLocalVideo, importedVideo, localVideoDirectory } from './automation-import.mjs';
 import { addScannedVideos, checkInbox, draftInbox, maxVideoBytes, scanVideoFolder, videoExtensions } from './automation-scan.mjs';
@@ -397,7 +397,7 @@ export class AutomationService {
     if (this.workspace && !await this.matchesWorkspace(config))
       throw error('工作区账号已变化，请切回发布队列绑定的工作区后再操作。', 409);
   }
-  async reviewAsset(id, revision, signal, { suggestDeclaration = false } = {}) {
+  async reviewAsset(id, revision, signal, { suggestDeclaration = false, includeDraft = false } = {}) {
     if (!revision) throw error('请重新打开预览，核对视频版本。', 428);
     const current = await this.store.read();
     if (current.revision !== revision) throw error('队列已变化，请刷新后重新预览。', 409);
@@ -413,14 +413,19 @@ export class AutomationService {
       throw error('本机副本与导入时的视频不一致，已阻止审批。', 409);
     if (path !== await this.sourceFile(item, config.folder) || (await this.store.read()).revision !== revision)
       throw error('视频或队列已变化，请刷新后重新预览。', 409);
-    const requiredDeclaration = await checkPublicationSource(this, item, sha256, { suggestDeclaration });
+    const {required:requiredDeclaration,review} = await reviewPublicationSource(this,item,sha256,{
+      suggestDeclaration,queue:includeDraft ? items : undefined
+    });
     const match = items.find(row => row.id !== id && reservesPublication(row) &&
       row.approval?.accountId === config.accountId && row.approval?.sha256 === sha256);
     const daily = await this.dailyConstraints(config.accountId);
     const duplicate = !!match || daily.hashes.has(sha256);
     const record = match ? match.id : daily.hashes.get(sha256);
     // The UI can jump to the matching receipt without returning any file path.
-    return { sha256, duplicate, ...(requiredDeclaration ? { requiredDeclaration } : {}),
+    signal?.throwIfAborted();
+    if (review && (!await this.matchesWorkspace(config) || (await this.store.read()).revision!==revision))
+      throw error('工作区或队列已变化，请刷新后重新核对草稿。',409);
+    return { sha256, duplicate, ...(!duplicate && review ? {draftReview:review}:{}), ...(requiredDeclaration ? { requiredDeclaration } : {}),
       ...(record ? { record, page: match ? 'automation' : 'production' } : {}) };
   }
   async approve(id, input, revision, fromWorkbench = false) {

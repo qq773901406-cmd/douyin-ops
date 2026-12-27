@@ -25,8 +25,19 @@ const description=value=>{
   return value;
 };
 
-export function planMotionPack({file,shots,subject,visualIdentity},analyzed) {
+export function planMotionPack({file,shots,subject,visualIdentity,selection},analyzed) {
   if(!Array.isArray(shots) || !shots.length || shots.length>12) throw motionFailure('请选择 1–12 段原动作。');
+  const selected=new Map();
+  if (selection!==undefined) {
+    if (!Array.isArray(selection) || !selection.length || selection.length>shots.length)
+      throw motionFailure('请选择本次需要的镜头。');
+    for (const [i,item] of selection.entries()) {
+      if (!Number.isSafeInteger(item?.index) || item.index<0 || item.index>=shots.length ||
+          i && item.index<=selection[i-1].index || Object.keys(item).some(key=>!['index','fixes'].includes(key)))
+        throw motionFailure('请选择有效的不重复分镜，按原片顺序导出。');
+      selected.set(item.index,item);
+    }
+  }
   const {timesUs,width,height,estimatedEnd}=analyzed;
   const durationUs=timesUs.at(-1);
   const motionReference=referenceFile({...file,path:file.name,fileName:'reference.mp4',
@@ -47,13 +58,18 @@ export function planMotionPack({file,shots,subject,visualIdentity},analyzed) {
     const {beats,frameRate,...range}=motion;
     project.shots.push({motion,camera:description(shot.camera),action:description(shot.action),
       startState:description(shot.startState),endState:description(shot.endState)});
+    if (selected.size && !selected.has(index)) return;
+    const fixes=selected.get(index)?.fixes;
     const number=String(index+1).padStart(2,'0');
     let prompt;
-    try { prompt=motionPrompt(project,index); }
-    catch { throw motionFailure('请检查分镜描述，不要在提示词中放入路径或链接。'); }
-    return {number,range,beats:beats.map(mark=>({...mark,offsetUs:mark.us-range.startUs})),prompt,character,
+    try { prompt=motionPrompt(project,index,{fixes}); }
+    catch (error) {
+      if (fixes!==undefined && /修正/.test(error.message)) throw motionFailure(error.message);
+      throw motionFailure('请检查分镜描述，不要在提示词中放入路径或链接。');
+    }
+    return {number,range,...(fixes?.length?{fixes}:{}),beats:beats.map(mark=>({...mark,offsetUs:mark.us-range.startUs})),prompt,character,
       video:'shot-'+number+'.mp4',guide:'shot-'+number+'.txt'};
-  });
+  }).filter(Boolean);
 }
 
 export async function readCharacterCopy(folder,name,signal) {
@@ -118,7 +134,8 @@ export async function exportMotionPack(source,input,res,signal) {
       const name='character-'+String(images.size+1).padStart(2,'0')+'.png';
       images.set(ref.sha256,name);entries.push([name,png]);
     }
-    for(const {number,range,video,guide,beats,prompt,character} of plan) {
+    if(input.selection) list.push('仅含所选镜头。文件名沿用原片编号，请逐镜替换并重新验收。','');
+    for(const {number,range,video,guide,beats,prompt,character,fixes} of plan) {
       signal.throwIfAborted();
       const path=join(temp,video);
       if (resolve(temp,video)===resolve(source.path)) throw motionFailure('临时路径冲突。');
@@ -132,14 +149,18 @@ export async function exportMotionPack(source,input,res,signal) {
       const {startFrame,endFrame,startUs,endUs}=range;
       const image=images.get(character?.sha256);
       rows.push({video,guide,startFrame,endFrame,startUs,endUs,...result,beats,
+        ...(input.selection?{shotNumber:Number(number),fixes:fixes || []}:{}),
         ...(image?{image,imageSha256:character.sha256}:{})});
       list.push(number+'　原片 '+secondsText(startUs)+'–'+secondsText(endUs)+' 秒　'+result.frames+
         ' 帧　'+secondsText(result.durationUs)+' 秒'+(result.estimatedEnd?'（末帧时长估算）':'')+
         '　'+(image?'角色图 '+image:'请另选角色图'));
       for(const mark of beats) list.push('    片段内 '+secondsText(mark.offsetUs)+' 秒　'+(mark.note||'匹配原动作'));
+      for (const {flag,offsetUs} of fixes || []) {
+        list.push('    复核 '+(offsetUs===undefined?'全段':'片段内 '+secondsText(offsetUs)+' 秒')+'　'+flag);
+      }
       entries.push([guide,text(prompt)]);
     }
-    const summary={version:1,sourceSha256:input.file.sha256,timeUnit:'microseconds',endExclusive:true,frameBase:0,silent:true,shots:rows};
+    const summary={version:1,sourceSha256:input.file.sha256,timeUnit:'microseconds',endExclusive:true,frameBase:0,silent:true,...(input.selection?{totalShots:input.shots.length}:{}),shots:rows};
     entries.unshift(['分镜表.txt',text(list.join('\r\n'))],['timeline.json',textJson(summary)]);
     const zip=storedZipWithFiles(entries,files,checksum);
     if(zip.length>limit) throw motionFailure('分镜包超过 512 MB，请分段导出。',413);

@@ -1,4 +1,5 @@
 import { esc } from './workspace-ui.js';
+import { resumePanel } from './studio-resume.js';
 import { icon } from './icons.js';
 import { quickPlan } from './advisor.js';
 import { publicationState, seriesHandoff, creationState } from './editorial-model.js';
@@ -134,7 +135,7 @@ export function calendarPanel(pulse, selected, agendaPage = 1) {
       ${list(current?.items).length ? `<div class="pulse-agenda">${visible.map(item => `<button type="button" class="pulse-agenda-row" ${nav(item)}><time datetime="${esc(item.at)}">${clock(item.at)}</time><span class="pulse-agenda-copy"><strong>${esc(item.title)}</strong><small>${esc(calendarSource(item))}${item.projected && item.status!=='projected' ? ' · 预计执行' : ''}</small></span><span class="df-tag ${tone(item.status)}">${esc(item.statusLabel || '查看状态')}</span></button>`).join('')}</div>${navigation}` : `<div class="pulse-day-empty"><span>${icon('publish', 25)}</span><b>${pulse.complete===false?'当天尚未读到排期':'当天暂无排期'}</b><button type="button" class="pulse-text-button" data-go="publish">打开发布计划 ${icon('arrow', 14)}</button></div>`}</div><div class="pulse-card-foot"><span class="pulse-muted">本地计划须在平台核实发布状态。</span></div></section>`;
 }
 
-export function dashboard({pulse={},automation=null,production=null,autopilot=null,dayIndex=0,expanded=false,bucket='all',reviewPage=1,agendaPage=1,today=null,selected=''}={}){
+export function dashboard({pulse={},automation=null,production=null,studio=[],autopilot=null,dayIndex=0,expanded=false,bucket='all',reviewPage=1,agendaPage=1,today=null,selected=''}={}){
   const unavailable=list(pulse.attention).find(item=>item.kind==='unavailable');
   const publication=publicationState(automation,production,autopilot?.account);
   const handoff=seriesHandoff(autopilot,automation);
@@ -148,6 +149,7 @@ export function dashboard({pulse={},automation=null,production=null,autopilot=nu
   return `<div class="pulse-home">
     ${pulse.complete===false?`<div class="pulse-partial" role="status">${icon('refresh',16)}<span>${esc(unavailable?.title||'部分来源未读取')}，以下仅展示已读取的记录。</span><button type="button" class="pulse-text-button" data-go="${page(unavailable?.page)}">查看来源 ${icon('right',14)}</button></div>`:''}
     ${desk||focusPanel(autopilot,publication,handoff,today)}
+    ${resumePanel(studio)}
     ${today?.plan&&today.automatic?`<button class="td-warning" data-go="advisor" data-section="plans">今日计划等你确认 · ${esc(today.plan)} ${icon('right',15)}</button>`:''}
     ${compact?`<div class="td-secondary">
       ${critical}

@@ -1,7 +1,8 @@
 import { dialog, esc } from './workspace-ui.js';
-import { checkedCut, clipFrames, clipRate as defaultRate, shotRate, videoAttachment } from '../shared/local-video.mjs';
+import { checkedCut, clipFrames, clipRate as defaultRate, shotRate, videoAttachment, pictureSeconds } from '../shared/local-video.mjs';
 import { referenceDuration } from '../workbuddy/connector/lib/motion-reference.mjs';
-import { verifyLocalVideo } from './local-video.js';
+import { decoderTime, verifyLocalVideo } from './local-video.js';
+import { canEstimateOffset, offsetSuggestion } from './motion-offset.js';
 
 export const secondsAt = (frame,clipRate=defaultRate) => Number((frame/clipRate).toFixed(3));
 
@@ -28,11 +29,12 @@ export function matchMotionLength(shot,startFrame) {
   return {first:startFrame,last:startFrame+frames};
 }
 
-export function trimShot({index,shot,apply}) {
+export function trimShot({index,shot,apply,separate=false,reference}) {
   const clipRate=shotRate(shot), stamp=frame=>secondsAt(frame,clipRate);
   const file=videoAttachment(shot.asset,shot.localVideo);
-  const count=clipFrames(file,clipRate);
+  const count=clipFrames(file,clipRate), origin=(file?.videoStartUs||0)/1e6;
   const target=motionLength(shot);
+  const canEstimate=reference && shot.motion && canEstimateOffset(file,target,clipRate);
   if (count<2 || count>120*clipRate) throw new Error('此片段缺少可截取的画面，请重新选择。');
   const fields=(key,name)=>`<div class="trim-point">
     <label>${name}（秒）<input type="number" inputmode="decimal" min="0" max="${stamp(count)}" step="0.001" data-point="${key}"></label>
@@ -42,7 +44,7 @@ export function trimShot({index,shot,apply}) {
   const title='截取镜头 '+(index+1);
   const modal=dialog(title,`<section class="studio-trim">
     <video controls playsinline preload="auto" aria-label="原片定位"></video>
-    <span>${esc(file.fileName)} · 原片 ${Number(file.duration.toFixed(3))} 秒</span>
+    <span>${esc(file.fileName)} · 画面 ${Number(pictureSeconds(file).toFixed(3))} 秒${origin?` · 已跳过片头 ${Number(origin.toFixed(3))} 秒无画面部分`:''}</span>
     <div class="trim-timeline" aria-hidden="true"><div></div></div>
     <div class="trim-points">${fields('in','入点')}${fields('out','出点')}</div>
     <output></output><p role="alert" class="form-error"></p>
@@ -51,12 +53,17 @@ export function trimShot({index,shot,apply}) {
       ${target>0 && count>=target?'<button type="button" class="button button-light" data-trim-match disabled>从入点取原动作时长</button>':
         '<span>画面不足，无法按原动作时长截取。</span>'}
       <span data-trim-delta></span>
+      ${canEstimate?`<div class="trim-offset">
+        <button type="button" class="text-link" data-estimate disabled>按画面变化估算入点</button>
+        <span data-offset-status role="status">只在本机比较节奏，结果需预览核对。</span>
+        <button type="button" class="button button-light" data-offset-use hidden>试用建议</button>
+      </div>`:''}
     </div>`:''}
-    <p class="form-hint">按每秒 ${clipRate} 帧选取，出点为下一段的开始。原文件和计划秒数保持不变。更改后请重新验收本镜和下一镜衔接。</p>
+    <p class="form-hint">按每秒 ${clipRate} 帧选取，出点为下一段的开始。${separate?'选段会打开为新剪辑，原片和原草稿保留。':'原文件和计划秒数保持不变。更改后请重新验收本镜及其衔接。'}</p>
     <div class="form-actions">
       <button type="button" data-reset-cut class="button button-light">使用整段</button>
       <button type="button" data-play-cut class="button button-light" disabled>预览选段</button>
-      <button type="button" data-save-cut class="button button-green" disabled>应用选段</button>
+      <button type="button" data-save-cut class="button button-green" disabled>${separate?'用选段新建剪辑':'应用选段'}</button>
     </div></section>`);
   modal.setAttribute('aria-label',title);
   const $=selector=>modal.querySelector(selector);
@@ -80,7 +87,8 @@ export function trimShot({index,shot,apply}) {
       }
       timeline.style.marginLeft=first/count*100+'%';
       timeline.style.width=(last-first)/count*100+'%';
-      play.disabled=save.disabled=!ready;
+      play.disabled=!ready;
+      save.disabled=!ready || separate && !cut;
       if (ready) problem.textContent='';
       return {first,last,cut};
     } catch (e) {
@@ -101,7 +109,8 @@ export function trimShot({index,shot,apply}) {
   function time(t) {
     if (!ready) return;
     stop();
-    video.currentTime=Math.min(Math.max(0,t),Math.max(0,video.duration-0.001));
+    const length=pictureSeconds(file);
+    video.currentTime=decoderTime(origin+Math.min(Math.max(0,t),Math.max(0,length-0.001)),origin+length);
   }
   function points(first,last) {
     start.value=stamp(first); end.value=stamp(last);
@@ -121,7 +130,7 @@ export function trimShot({index,shot,apply}) {
         set(Math.round(field.valueAsNumber*clipRate));
     };
     group.querySelector('[data-mark]').onclick=()=>{
-      if (ready) set(Math.round(video.currentTime*clipRate));
+      if (ready) set(Math.round((video.currentTime-origin)*clipRate));
     };
     for (const button of group.querySelectorAll('[data-step]')) button.onclick=()=>{
       const old=field.valueAsNumber;
@@ -136,9 +145,48 @@ export function trimShot({index,shot,apply}) {
       points(first,last);time(first/clipRate);
     } catch(error) { problem.textContent=error.message; }
   };
+  const estimate=$('[data-estimate]'),use=$('[data-offset-use]'),hint=$('[data-offset-status]');
+  let checking,suggestion,previous;
+  if(estimate) estimate.onclick=async()=>{
+    if(!ready) return;
+    if(checking) { checking.abort();return; }
+    const work=checking=new AbortController();
+    const signal=AbortSignal.any([controller.signal,work.signal]);
+    estimate.textContent='取消估算';use.hidden=true;
+    hint.textContent='正在本机读取两段视频的画面变化…';
+    suggestion=previous=undefined;
+    try {
+      signal.throwIfAborted();
+      const result=await offsetSuggestion(reference,shot,signal);
+      if (!ready || !modal.open || signal.aborted) return;
+      if (result.issue) { hint.textContent=result.issue;return; }
+      const {first,lead,tail}=result;
+      suggestion=result;
+      hint.textContent='建议从 '+stamp(first)+' 秒开始，去掉开头 '+lead+' 帧、结尾 '+tail+' 帧。请检查动作与方向。';
+      use.textContent='试用建议';use.hidden=false;
+    } catch (error) {
+      if(modal.open && ready) hint.textContent=signal.aborted?'已停止，原选段保留。':error.message;
+    } finally {
+      checking=undefined;estimate.textContent='重新估算入点';
+    }
+  };
+  if(use) use.onclick=()=>{
+    if(!ready || !suggestion) return;
+    if (previous) {
+      start.value=previous.start;end.value=previous.end;
+      const value=show();
+      if(value) time(value.first/clipRate);
+      previous=undefined;use.textContent='试用建议';
+    } else {
+      previous={start:start.value,end:end.value};
+      points(suggestion.first,suggestion.last);
+      time(suggestion.first/clipRate);
+      use.textContent='恢复试用前选段';
+    }
+  };
   function follow() {
     if (previewEnd===null || !modal.open) return;
-    if (video.ended || video.currentTime>=previewEnd || document.hidden) {
+    if (video.ended || video.currentTime>=origin+previewEnd || document.hidden) {
       const last=previewEnd-1/clipRate;
       stop();
       if (!document.hidden) time(last);
@@ -166,6 +214,7 @@ export function trimShot({index,shot,apply}) {
   function failure(message) {
     ready=false;
     if(match)match.disabled=true;
+    if(estimate)estimate.disabled=true;
     clearTimeout(loading);
     stop();
     play.disabled=save.disabled=true;
@@ -184,6 +233,7 @@ export function trimShot({index,shot,apply}) {
       return failure('视频与原记录不符，请重新选择文件并验收。');
     ready=true;
     if(match)match.disabled=false;
+    if(estimate)estimate.disabled=false;
     const range=show();
     if (range) time(range.first/clipRate);
   };

@@ -5,7 +5,7 @@ import { maxWorkspaceBytes, workspaceBytes } from './workspace-backup.mjs';
 
 const keyFor=(collection,id)=>JSON.stringify([collection,id]);
 const conflicts=message=>Object.assign(new Error(message),{status:409});
-const recordLinks={draftId:'drafts',sourceDraftId:'drafts',videoId:'videos',sourceVideoId:'videos',
+const recordLinks={draftId:'drafts',sourceDraftId:'drafts',videoId:'videos',sourceVideoId:'videos',revisionOf:'videos',
   sourceProductId:'products',sourceIdeaId:'ideas',metricId:'metrics',sourceMetricId:'metrics',
   sourceRecordId:'records',sourceResearchId:'research',sourceCommentId:'comments'};
 const managed=['sourceProductionId','sourceEditionId','sourceMediaTaskId','taskId','jobId','runId',
@@ -19,6 +19,7 @@ function index(state) {
     for(const [key,target] of Object.entries(recordLinks)) {
       if(row[key]) linked.add(keyFor(target,row[key]));
     }
+    if (collection==='videos' && row.editVerification?.projectId) linked.add(keyFor('videos',row.editVerification.projectId));
     if(Array.isArray(row.sourceProductIds)) for(const id of row.sourceProductIds) linked.add(keyFor('products',id));
   }
   for(const group of collections) for(const row of state[group]) add(group,row,active);

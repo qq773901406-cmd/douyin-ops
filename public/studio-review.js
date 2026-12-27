@@ -1,10 +1,11 @@
-import { verifyLocalVideo as verify } from './local-video.js';
+import { decoderTime, verifyLocalVideo as verify } from './local-video.js';
 import { dialog, esc } from './workspace-ui.js';
 import { checkedCut, clipFrames, clipRate as defaultRate, shotRate, videoAttachment } from '../shared/local-video.mjs';
+import { motionFlags as choices } from '../workbuddy/connector/lib/motion-reference.mjs';
 
 const timeAt = (n,clipRate) => Number((n / clipRate).toFixed(3)) + ' 秒';
 const number = n => String(n + 1).padStart(2, '0');
-const choices = ['动作不符','衔接跳变','角色变化','画面异常','声音异常'];
+const atFrame=({origin,rate,end,video},n)=>decoderTime(origin+n/rate,Math.min(video.duration,origin+end/rate));
 
 export function reviewWindow(shot) {
   if (!shot) return null;
@@ -17,10 +18,26 @@ export function reviewWindow(shot) {
   return { file, start, end, tail:Math.max(start,end-half), head:Math.min(start+half,end) };
 }
 
+function available(shot) {
+  try { return !!reviewWindow(shot); }
+  catch { return false; }
+}
+
+// A clip can be checked before its predecessor arrives. Only an adjacent
+// pair can settle the incoming cut, and empty slots must never be bridged.
+export function reviewPlan(shots) {
+  const present=shots.map(available);
+  return shots.map((shot,i)=>{
+    const missing=!present[i], standalone=!missing && i>0 && !present[i-1];
+    const waiting=standalone && shot.reviewStatus==='clipChecked';
+    return {missing,standalone,pending:!missing && !waiting && shot.reviewStatus!=='approved'};
+  });
+}
+
 export function reviewStart(shots) {
-  const available = shot => !!videoAttachment(shot.asset,shot.localVideo)?.duration;
-  const pending = shots.findIndex(s=>available(s) && s.reviewStatus !== 'approved');
-  return pending >= 0 ? pending : shots.findIndex(available);
+  const plan=reviewPlan(shots);
+  const pending=plan.findIndex(s=>s.pending);
+  return pending>=0 ? pending : plan.findIndex(s=>!s.missing);
 }
 
 export function reviewNote(text,flag,frame,clipRate=defaultRate) {
@@ -34,9 +51,12 @@ export function reviewNote(text,flag,frame,clipRate=defaultRate) {
 
 export function openShotReview({project,isCurrent,record,notify}) {
   const shots=project.shots;
-  const clipRate=shotRate(shots[0]),stamp=n=>timeAt(n,clipRate);
+  let clipRate=defaultRate;
+  const stamp=n=>timeAt(n,clipRate);
   let index=reviewStart(shots), controller, sequence=0, frameId, timer, current, previous, ready=false;
   if (index<0) throw new Error('先从本机选择镜头视频，再逐镜验收。');
+  const plan=reviewPlan(shots),replay=!plan.some(s=>s.pending);
+  const following=()=>plan.findIndex((s,i)=>i>index && (replay?!s.missing:s.pending && shots[i].reviewStatus!=='approved' && !(s.standalone && shots[i].reviewStatus==='clipChecked')));
   const dirty=()=>note.value!==(shots[index].reviewNotes || '');
   const discard=()=>!dirty() || confirm('这条备注尚未记入分镜，放弃修改？');
   const modal=dialog('逐镜验收',`<section class="studio-review">
@@ -75,7 +95,7 @@ export function openShotReview({project,isCurrent,record,notify}) {
   const playClip=$('[data-play=clip]'), playCut=$('[data-play=cut]'), pass=$('[data-review=approved]');
   let playing='', resumeClip=false;
 
-  const frame = () => Math.max(current.start, Math.min(current.end-1, Math.floor(current.video.currentTime*clipRate + 0.0001)));
+  const frame = () => Math.max(current.start, Math.min(current.end-1, Math.floor((current.video.currentTime-current.origin)*clipRate + 0.0001)));
   function updateTime() {
     if (!current) return;
     slider.value=frame();
@@ -100,8 +120,8 @@ export function openShotReview({project,isCurrent,record,notify}) {
   }
   function boundary() {
     stop();
-    if (previous) previous.video.currentTime=(previous.end-1)/clipRate;
-    if (current) current.video.currentTime=current.start/clipRate;
+    if (previous) previous.video.currentTime=atFrame(previous,previous.end-1);
+    if (current) current.video.currentTime=atFrame(current,current.start);
     updateTime();
   }
   function controls(enabled) {
@@ -122,22 +142,24 @@ export function openShotReview({project,isCurrent,record,notify}) {
     $('.clip-progress b').textContent='镜头 '+number(index)+' / '+shots.length;
     $('.clip-progress span').textContent='已通过 '+count+' 镜 · 保存项目后归档';
     nav.innerHTML=shots.map((s,i)=>{
-      const label={approved:'已通过',rejected:'需返工',pending:'待验收'}[s.reviewStatus] || '待验收';
-      return `<button type="button" data-index="${i}" aria-current="${index===i?'step':'false'}" data-state="${esc(s.reviewStatus)}" aria-label="镜头 ${i+1}，${label}">${number(i)}</button>`;
+      const state=plan[i].missing ? 'missing' : s.reviewStatus;
+      const label={approved:'已通过',rejected:'需返工',pending:'待验收',clipChecked:'本镜已看，待核衔接',missing:'暂无可验收的本机视频'}[state] || '待验收';
+      return `<button type="button" data-index="${i}" aria-current="${index===i?'step':'false'}" data-state="${esc(state)}" aria-label="镜头 ${i+1}，${label}" title="${label}" ${plan[i].missing?'disabled':''}>${number(i)}</button>`;
     }).join('');
     nav.querySelector('[aria-current=step]')?.scrollIntoView({block:'nearest',inline:'nearest'});
-    const last=index===shots.length-1;
-    pass.textContent=last?'通过并结束':'通过并下一镜';
+    const last=following()<0;
+    pass.textContent=plan[index].standalone ? (last?'本镜已看，结束':'本镜已看，下一镜') :
+      (last?'通过并结束':'通过并下一镜');
     $('[data-skip]').textContent=last?'结束':'跳过';
   }
   function track(i,prior,signal) {
     const range=reviewWindow(shots[i]);
     if (!range) throw new Error('镜头 '+(i+1)+' 缺少本机素材，请回到分镜选择视频。');
-    const {file,start,end}=range;
+    const {file,start,end}=range,rate=shotRate(shots[i]),origin=(file.videoStartUs||0)/1e6;
     const url='/api/media?path='+encodeURIComponent(file.path);
     const box=document.createElement('figure');
     const label=(prior?'上一镜结尾':'本镜')+' · '+number(i);
-    const text=prior ? '尾帧 '+stamp(end-1) : '选用 '+stamp(start)+' – '+stamp(end);
+    const text=prior ? '尾帧 '+timeAt(end-1,rate) : '选用 '+stamp(start)+' – '+stamp(end);
     box.innerHTML=`<figcaption><b>${label}</b><span>${text}</span></figcaption>
       <video playsinline preload="auto" aria-label="${esc(label)}"></video>
       <small title="${esc(file.fileName)}">${esc(file.fileName)}</small>`;
@@ -146,10 +168,10 @@ export function openShotReview({project,isCurrent,record,notify}) {
     const decoded=new Promise((resolve,reject)=>{
       video.addEventListener('loadeddata',()=>{
         if (video.videoWidth!==file.width || video.videoHeight!==file.height ||
-          !Number.isFinite(video.duration) || Math.abs(video.duration-file.duration)>1/clipRate) {
+          !Number.isFinite(video.duration) || Math.abs(video.duration-file.duration)>1/rate) {
           reject(new Error('画幅或时长与记录不符，请重新选择视频。')); return;
         }
-        const at=(prior?end-1:start)/clipRate;
+        const at=atFrame({origin,rate,end,video},prior?end-1:start);
         if (Math.abs(video.currentTime-at)<.0001) resolve();
         else {
           video.addEventListener('seeked',resolve,{once:true,signal});
@@ -165,12 +187,13 @@ export function openShotReview({project,isCurrent,record,notify}) {
       signal.addEventListener('abort',()=>reject(signal.reason),{once:true});
     });
     video.src=url;
-    return {...range,video,checked:Promise.all([decoded,verify(file,url,signal)])};
+    return {...range,origin,rate,video,checked:Promise.all([decoded,verify(file,url,signal)])};
   }
 
   async function show(i) {
     dispose();
     index=i;
+    clipRate=shotRate(shots[i]);
     controller=new AbortController();
     const {signal}=controller;
     pair.replaceChildren();
@@ -184,9 +207,7 @@ export function openShotReview({project,isCurrent,record,notify}) {
     progress();
     try {
       if (!isCurrent()) throw new Error('当前项目已变化，请重新打开。');
-      for (const j of i?[i-1,i]:[i]) if (!reviewWindow(shots[j]))
-        throw new Error('镜头 '+(j+1)+' 缺少本机素材，请回到分镜选择视频。');
-      if (i) previous=track(i-1,true,signal);
+      if (i && !plan[i].standalone) previous=track(i-1,true,signal);
       current=track(i,false,signal);
       controls(false);
       slider.min=current.start;
@@ -201,6 +222,7 @@ export function openShotReview({project,isCurrent,record,notify}) {
       if (!isCurrent()) throw new Error('项目已更新，请重新打开。');
       controls(true); updateTime();
       info.textContent=previous ? '连看切点按原速播放前后各半秒，短段取实际时长。画面定位按 '+clipRate+' 帧/秒估算。'
+        : i ? '上一镜暂无可用素材。可以先看本镜，补齐镜头 '+number(i-1)+' 后还要核对衔接。'
         : '视频已核对。请检查选段动作、画面和声音。';
     } catch (error) {
       if (!signal.aborted && modal.open) fail(error.message);
@@ -221,13 +243,13 @@ export function openShotReview({project,isCurrent,record,notify}) {
     const run=async(clip,first,end,next)=>{
       if (id!==sequence) return;
       const video=clip.video;
-      video.currentTime=first/clipRate;
+      video.currentTime=atFrame(clip,first);
       const tick=()=>{
         if (id!==sequence || !modal.open) return;
         if (document.hidden) { stop(); return; }
         if (clip===current) updateTime();
-        if (video.ended || video.currentTime>=end/clipRate) {
-          video.pause(); video.currentTime=(end-1)/clipRate;
+        if (video.ended || video.currentTime>=clip.origin+end/clip.rate) {
+          video.pause(); video.currentTime=atFrame(clip,end-1);
           updateTime();
           if (next) next(); else stop();
           return;
@@ -239,23 +261,26 @@ export function openShotReview({project,isCurrent,record,notify}) {
       catch { if (id===sequence) fail('播放已中断，请重新打开镜头核对。'); }
     };
     if (mode==='cut') {
-      current.video.currentTime=current.start/clipRate;
+      current.video.currentTime=atFrame(current,current.start);
       void run(previous,previous.tail,previous.end,()=>void run(current,current.start,current.head));
     } else void run(current,resume?frame():current.start,current.end);
   }
   function seek(n) {
     if (!ready) return;
     stop();
-    current.video.currentTime=Math.max(current.start,Math.min(n,current.end-1))/clipRate;
+    current.video.currentTime=atFrame(current,Math.max(current.start,Math.min(n,current.end-1)));
     if (n>current.start) { resumeClip=true; playClip.textContent='从这里播放'; }
     updateTime();
   }
   function next() {
-    if (index<shots.length-1) void show(index+1);
+    const upcoming=following();
+    if (upcoming>=0) void show(upcoming);
     else {
       const left=shots.filter(s=>s.reviewStatus!=='approved').length;
       modal.close();
-      notify(left ? '还有 '+left+' 镜未通过。验收记录已写入编辑区。' : '已逐镜通过。请保存项目后核对拼接。');
+      const waiting=shots.filter(s=>s.reviewStatus==='clipChecked').length;
+      notify(left ? '还有 '+left+' 镜未通过。'+(waiting?'其中 '+waiting+' 镜还需核对衔接。':'')+'验收记录已写入编辑区。' :
+        shots.length===1?'本镜已通过。保存项目后生效。':'已逐镜通过。请保存项目后核对拼接。');
     }
   }
   function commit(status) {
@@ -264,6 +289,7 @@ export function openShotReview({project,isCurrent,record,notify}) {
     if (status==='approved' && !ready) return;
     try {
       stop();
+      if(status==='approved' && plan[index].standalone) status='clipChecked';
       record(index,status || shots[index].reviewStatus,note.value);
       if (status) next();
       else { info.textContent='备注已记入分镜，验收状态不变。'; }
@@ -271,7 +297,7 @@ export function openShotReview({project,isCurrent,record,notify}) {
   }
   nav.onclick=event=>{
     const btn=event.target.closest('button');
-    if (btn && discard()) void show(Number(btn.dataset.index));
+    if (btn && !btn.disabled && discard()) void show(Number(btn.dataset.index));
   };
   playClip.onclick=()=>play('clip');
   playCut.onclick=()=>play('cut');

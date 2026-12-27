@@ -82,6 +82,7 @@ function track(id) {
 const studio = createVideoStudio({ getState: () => state, save, go, openDraft: id => planner.open(id), notify, esc,
   savedRevision:()=>sync.savedRevision(), refreshWorkspace:()=>sync.refreshSaved() });
 const planner = createPublishPlanner({ getState: () => state, save, render, notify, go, remove, track,
+  openStudio: (...args) => studio.open(...args), studioEdits: studio.currentEdits,
   savedRevision: () => sync.savedRevision(), active: () => page === 'publish' });
 const shopCache = shopCacheStore();
 const shop = deferredPanel(async () => {
@@ -102,7 +103,7 @@ async function openProduct(id) {
     if (version === productRequest && route === routeVersion) notify('商品编辑组件暂时不可用，请检查本地服务后刷新。');
   }
 }
-const editorial = createEditorial({ getState: () => state, notify, refreshWorkspace: () => sync.refreshSaved() });
+const editorial = createEditorial({ getState: () => state, studioRows: studio.pending, notify, refreshWorkspace: () => sync.refreshSaved() });
 const autopilot = deferredPanel(async () => (await import('./autopilot.js')).createAutopilot({notify,refreshWorkspace:()=>sync.refreshSaved()}));
 const advisor=createAdvisor({notify,getAccount:()=>state.account});
 const library = createContentLibrary({ getState: () => state, save, render, notify, openVideo: id => studio.open(id), openDraft: id => planner.open(id), openProduct, openPost: editorial.edit, remove,

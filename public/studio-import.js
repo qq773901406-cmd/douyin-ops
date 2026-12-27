@@ -1,7 +1,8 @@
 import { dialog, esc } from './workspace-ui.js';
+import { editableClip, pictureInterval, pictureSeconds } from '../shared/local-video.mjs';
 import { fileIssue, uploadLocalVideo, videoTitle } from './local-video.js';
 import { isDouyinVideoDraft, localVideoHash, workspaceVideoIndex } from '../shared/publish-target.mjs';
-import { newShot, newVideo, studioDraft, validateVideo } from '../workbuddy/connector/lib/video-projects.mjs';
+import { bindFinishedClip, newShot, newVideo, saveVideoEdit, studioDraft, validateVideo } from '../workbuddy/connector/lib/video-projects.mjs';
 
 export function projectDetails(media) {
   const { videoWidth:width, videoHeight:height, duration } = media;
@@ -19,6 +20,7 @@ export function finishedVideo({ details, title, result, aiGenerated, contentDecl
   if (!title || [...title].length > 120) throw new Error('请填写不超过 120 字的视频标题。');
   const { width, height, duration, ratio, studio } = details;
   const localVideo = { width, height, duration, sha256:result.sha256, size:result.size, path:result.path,
+    ...pictureInterval(duration,result.timing),
     ...(result.fileName ? { fileName:result.fileName } : {}) };
   const fields = {
     status:'待检查', format:'视频', platform:'douyin', pubTitle:title, caption:'', hashtags:'', cover:'',
@@ -30,10 +32,10 @@ export function finishedVideo({ details, title, result, aiGenerated, contentDecl
   const project = validateVideo({
     ...newVideo(), ...fields, title, ratio, status:'completed', id:crypto.randomUUID(), provider:'本机成片导入',
     notes:`本机成片 · ${width} × ${height} · ${Number(duration.toFixed(3))} 秒。按整片登记，未拆分镜头。`,
-    shots:[newShot({ action:title, camera:'按原片保留画面', asset:result.path, seconds:Math.max(1, Math.round(duration)) })]
+    shots:[newShot({ action:title, camera:'按原片保留画面', asset:result.path, seconds:Math.max(1, Math.round(pictureSeconds(localVideo))) })]
   });
   const { draft } = studioDraft(project, { drafts:[] });
-  return { project, draft:{ ...draft, ...fields } };
+  return { project:bindFinishedClip(project), draft:{ ...draft, ...fields } };
 }
 
 export function priorVideoImport(state, result) {
@@ -44,6 +46,41 @@ export function priorVideoImport(state, result) {
   const recycled = state.trash?.some(e => e.collection === 'drafts' && (!e.account || e.account === state.account) && same(e.item));
   const contentDeclaration = workspaceVideoIndex(state).declarations.get(result.sha256);
   return { drafts, recycled:!!recycled, contentDeclaration };
+}
+
+export function approvedWholeClip(project) {
+  const shot = project.shots?.[0];
+  if (project.shots?.length !== 1 || project.motionReference || project.sourceProductionId || shot?.motion ||
+      shot?.cut || shot?.reviewStatus !== 'approved' || project.status === 'blocked') return null;
+  const file = editableClip(shot.asset,shot.localVideo);
+  if (!file || project.asset && (project.asset !== file.path || localVideoHash(project) !== file.sha256)) return null;
+  return file;
+}
+
+// Saving an approved, uncut take as a film is an identity operation. Preserve
+// an existing draft and never transfer an old receipt to a different file.
+export function wholeClipDraft(input,state,now = new Date().toISOString()) {
+  const file = approvedWholeClip(input);
+  if (!file) throw new Error('请核对整段素材和验收状态。');
+  const original = input.id && state.videos.find(v=>v.id===input.id);
+  if (input.id && (!original || original.updatedAt !== input.updatedAt || original.sourceProductionId ||
+      original.asset && (original.asset !== file.path || localVideoHash(original) !== file.sha256)))
+    throw new Error('项目或成片已有变化，请打开原项目核对。');
+  const {drafts,recycled,contentDeclaration} = priorVideoImport(state,file);
+  if (drafts.length>1) throw new Error('相同视频已有多份抖音草稿，请在发布计划中核对原稿。');
+  if (!drafts.length && recycled) throw new Error('相同视频的草稿已在回收站，请先恢复原稿。');
+  const project = saveVideoEdit({...input,asset:file.path,status:'completed',
+    id:input.id || crypto.randomUUID(),createdAt:original?.createdAt || now,updatedAt:now},original);
+  project.localVideo = file;
+  if (contentDeclaration==='ai-generated') {
+    project.aiGenerated=true; project.contentDeclaration=contentDeclaration;
+  } else if (contentDeclaration && !project.contentDeclaration) project.contentDeclaration=contentDeclaration;
+  const result = studioDraft(project,state);
+  if (result.existing && (result.changed || localVideoHash(result.draft)!==file.sha256))
+    throw new Error('关联草稿的素材不同，请先核对原稿。');
+  if (drafts.length && !result.existing) return {draft:drafts[0],existing:true};
+  if (!result.existing) Object.assign(result.draft,{createdAt:now,updatedAt:now,status:'待检查'});
+  return {project, draft:result.draft, existing:result.existing};
 }
 
 export function importFinishedVideo({ getState, save, openDraft, notify, refresh, shot }) {
@@ -178,7 +215,7 @@ export function importFinishedVideo({ getState, save, openDraft, notify, refresh
       }
       if (!details) throw new Error('视频无法播放，请核对成片。');
       if (shot) {
-        shot.attach({ ...options,result });
+        shot.attach({ ...options,result:{...result,...pictureInterval(details.duration,result.timing)} });
         transfer = null; modal.close();
         notify(result.warning || '视频已放入镜头 ' + (shot.index+1) + '。请核对画面与声音，再记录验收结果。');
         return;

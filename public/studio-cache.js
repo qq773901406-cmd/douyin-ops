@@ -17,7 +17,7 @@ function editorValues(p) {
     try { project.motionReference=referenceFile(p.motionReference); }
     catch { return null; }
   }
-  for (const key of [...studioFields, 'id', 'createdAt', 'updatedAt', 'sourceProductId']) {
+  for (const key of [...studioFields, 'id', 'createdAt', 'updatedAt', 'sourceProductId', 'revisionOf']) {
     if (p[key] == null) continue;
     if (typeof p[key] !== 'string') return null;
     project[key] = p[key];
@@ -83,6 +83,10 @@ export function readStudioCache(state, storage) {
   const original = project.id && state.videos.find(p => p.id === project.id);
   if (legacy && (!original || !project.updatedAt || original.updatedAt !== project.updatedAt))
     return { source, problem:'旧版暂存无法确认所属工作区，已保留原文。' };
+  if (original) {
+    if (original.revisionOf) project.revisionOf=original.revisionOf;
+    else delete project.revisionOf;
+  }
   if (original?.aiGenerated || original?.contentDeclaration === 'ai-generated') {
     project.aiGenerated = true;
     project.contentDeclaration = 'ai-generated';
@@ -98,6 +102,7 @@ export function readStudioCache(state, storage) {
   if (original && original.asset === project.asset) {
     delete project.localVideo;
     if (original.localVideo) project.localVideo = structuredClone(original.localVideo);
+    if (original.sourceProductionId) project.sourceProductionId=original.sourceProductionId;
   } else if (cache.project.localVideo && !project.localVideo) return problem;
   return { project, source };
 }

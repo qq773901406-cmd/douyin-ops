@@ -10,6 +10,8 @@ import { inspectJimengWorkflow } from '../lib/jimeng-workflow-status.mjs';
 import { jimengProgress } from '../public/daily-production.js';
 import { handoff, readJson, verifyArtifacts } from '../lib/jimeng-publish-handoff.mjs';
 import { hashFile } from '../lib/fs-utils.mjs';
+import { mediaEncoder } from '../lib/media-encoder.mjs';
+import { resolveMediaPython } from '../lib/python-runtime.mjs';
 import { AutomationService } from '../server/automation-service.mjs';
 import { start, stop } from './workbench-http.fixture.mjs';
 import { indexWorkflow } from './fixtures/jimeng-index.mjs';
@@ -726,9 +728,31 @@ test('撤销过期排期响应丢失后只核实 pending，不重复撤销', asy
 
 test('报告即使自称通过，实际 FFmpeg 无法解码仍阻止', async t => {
   const f = await fixture(t);
-  f.manifest.tools.python = resolve(project, 'runtime/python/Scripts/python.exe');
-  f.manifest.tools.ffmpeg = resolve(project, 'runtime/python/Lib/site-packages/imageio_ffmpeg/binaries/ffmpeg-win-x86_64-v7.1.exe');
-  try { await access(f.manifest.tools.python); await access(f.manifest.tools.ffmpeg); } catch { t.skip('没有本地项目 Python/FFmpeg'); return; }
-  await assert.rejects(verifyArtifacts(f.manifest), /真实媒体解码未通过/);
+  // A clean checkout can use the configured runtime or PATH. Expand both
+  // launchers to absolute paths, as required by the handoff manifest.
+  const python = resolveMediaPython({projectRoot:project});
+  const ffmpeg = await mediaEncoder();
+  const probe = 'import json,shutil,sys;print(json.dumps([sys.executable,shutil.which(sys.argv[1])]))';
+  const run = promisify(execFile);
+  const options = { windowsHide:true, timeout:15000 };
+  try {
+    const {stdout} = await run(python,['-X','utf8','-B','-c',probe,ffmpeg],options);
+    const [exe,encoder] = JSON.parse(stdout);
+    if (!encoder && !process.env.DOUFENG_FFMPEG) return t.skip('本机未安装 FFmpeg');
+    assert.ok(encoder,'配置的 FFmpeg 不可用');
+    const version = await run(encoder,['-version'],options);
+    assert.match(version.stdout,/ffmpeg version/i);
+    f.manifest.tools = {python:exe,ffmpeg:encoder};
+  } catch (error) {
+    if (error.code==='ENOENT' && !process.env.DOUFENG_PYTHON && !process.env.DOUFENG_FFMPEG)
+      return t.skip('本机未安装 Python 或 FFmpeg');
+    throw error;
+  }
+  await assert.rejects(verifyArtifacts(f.manifest), error=>{
+    assert.equal(error.code,'HANDOFF_BLOCKED');
+    assert.match(error.message,/真实媒体解码未通过/);
+    assert.match(error.message,/FFmpeg failed|Cannot verify video stream and complete frame decode/);
+    return true;
+  });
   assert.deepEqual(f.calls, []);
 });

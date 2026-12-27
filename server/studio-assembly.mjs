@@ -52,7 +52,9 @@ export function studioHandler(media,workspace) {
       return media.execute('edit',{
         title:project.title,ratio:project.ratio,platform:'douyin',clipPaths:project.shots.map(s=>s.asset)
       },{...context,studio:{ref:input,expected:project.shots.map(s=>s.localVideo?.sha256),
-        ...(project.motionReference ? {referenceSha256:project.motionReference.sha256,rate:shotRate(project.shots[0])} : {}),
+        ...(project.motionReference ? {referenceSha256:project.motionReference.sha256,rate:shotRate(project.shots[0]),
+          sourceTimeline:{sha256:project.motionReference.sha256,videoStartUs:project.motionReference.videoStartUs || 0,
+            ranges:project.shots.map(({motion:m})=>[m.startFrame,m.endFrame,m.startUs,m.endUs])}} : {}),
         cuts:project.shots.map(s=>s.cut),
         declaration:project.aiGenerated?'ai-generated':project.contentDeclaration}});
     }

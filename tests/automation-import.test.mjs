@@ -180,6 +180,37 @@ test('队列送审文字和草稿预览一致，保留完整表情，清空话�
   assert.equal(row.caption,copy.caption);
 });
 
+test('待审批只返回同账号同文件的文案差异，按实际送审核对字数和话题，读取不改队列',async t=>{
+  const f=await fixture(t),asset=join(f.dir,file.name);
+  await writeFile(asset,bytes);
+  const d={id:'manual-1',account:'甲',asset,format:'视频',platform:'douyin',localVideo:{path:asset,sha256:digest,size:bytes.length},
+    pubTitle:'旧标题',aiGenerated:true,caption:'第一版',privateNotes:'不返回',localCovers:{path:'test'}};
+  const wb={account:'甲',drafts:[d]};
+  f.service.workspace={read:async()=>({value:structuredClone(wb)})};
+  const {id}=await f.service.importDraft({...d,draftId:d.id},(await f.read()).revision);
+  const snap=await f.read();
+  const inspect=async(includeDraft=true)=>(await f.service.reviewAsset(id,snap.revision,undefined,{includeDraft})).draftReview;
+  assert.equal(await inspect(),undefined);
+  d.pubTitle='猫'.repeat(34); d.caption='第二版 #猫'; d.hashtags='#猫 #布偶';
+  assert.equal(await inspect(false),undefined);
+  const changes=await inspect();
+  assert.deepEqual(changes,{title:'猫'.repeat(30),shortened:true,caption:'第二版 #猫\n\n#布偶'});
+  d.caption='长'.repeat(1001);
+  assert.deepEqual(Object.keys(await inspect()),['issue']);
+  d.pubTitle='旧标题';d.caption='';d.hashtags='';
+  assert.deepEqual(await inspect(),{caption:''});
+  d.sourceProductId='no-product-copy';
+  assert.equal(await inspect(),undefined);
+  delete d.sourceProductId;
+  for (const patch of [{account:'乙'},{asset:'renamed.mp4'},{platform:'bilibili'},{status:'待核实'}]) {
+    wb.drafts=[{...d,...patch}];
+    await assert.rejects(inspect(),{status:409});
+  }
+  wb.drafts=[d,d]; await assert.rejects(inspect(),{status:409});
+  wb.drafts=[d];
+  assert.deepEqual((await f.read()).items,snap.items);
+});
+
 test('无扫描文件夹时送审使用独立副本和内容摘要，重复选择同一个成片不会丢失原声明', async t => {
   const f = await fixture(t), asset = join(f.dir, file.name);
   await writeFile(asset, bytes);

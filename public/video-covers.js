@@ -2,7 +2,7 @@ import { dialog } from './workspace-ui.js';
 import { videoAttachment } from '../shared/local-video.mjs';
 import { verifyLocalVideo } from './local-video.js';
 import { storedZip } from '../shared/stored-zip.mjs';
-import { coverName, coverSizes, frameChoices, frameFit, frameQuality, linkedCovers, maxCoverSize } from '../shared/video-covers.mjs';
+import { coverName, coverSizes, coverSpan, coverPosition, frameChoices, frameFit, frameQuality, linkedCovers, maxCoverSize } from '../shared/video-covers.mjs';
 
 const stamp = ms => Number((ms/1000).toFixed(3)) + ' 秒';
 const mediaUrl = path => '/api/media?path=' + encodeURIComponent(path);
@@ -23,6 +23,7 @@ export function coverPanel(draft,editable) {
   return '<section class="plan-covers" aria-label="本机封面"><div>' +
     (editable && available ? '<button class="button button-light" type="button" data-plan="pick-cover">' +
       (group?'重新选帧':'从视频选封面')+'</button>' : '') +
+    (editable && available ? '<button class="text-link" type="button" data-plan="cover-now">用预览画面选封面</button>' : '') +
     (group ? '<button class="text-link" type="button" data-plan="export-covers">下载三张封面</button>' : '') +
     (draft.localCovers && editable ? '<button type="button" class="text-link" data-plan="detach-covers">取消关联</button>' : '') +
     '</div>' + (group ? '<div class="cover-saved" aria-busy="true">' +
@@ -162,7 +163,7 @@ export async function exportCovers(draft,signal) {
   try { link.click(); } finally { setTimeout(()=>URL.revokeObjectURL(link.href),30000); }
 }
 
-export function pickCovers(draft, { signal, current, apply }) {
+export function pickCovers(draft, { signal, current, apply, position }) {
   const file=videoAttachment(draft.asset,draft.localVideo), old=linkedCovers(draft);
   if (!file) throw new Error('请重新选择本机视频，核对后再选封面。');
   signal.throwIfAborted();
@@ -174,6 +175,8 @@ export function pickCovers(draft, { signal, current, apply }) {
     '<button type="button" data-step="-100" aria-label="向前 0.1 秒">−0.1</button>' +
     '<input id="cover-time" type="range" min="0" step="1" value="0" disabled>' +
     '<button type="button" data-step="100" aria-label="向后 0.1 秒">+0.1</button></div>' +
+    '<div class="cover-recall" hidden><button class="text-link" type="button" data-current-frame disabled></button>'+
+    '<button class="text-link" type="button" data-old-frame hidden disabled></button></div>'+
     '<div class="cover-preview">'+coverSizes.map(({ratio})=>'<figure><canvas aria-label="'+ratio+' 封面预览"></canvas>'+
       '<figcaption><b>'+ratio+'</b> '+hint(ratio)+'</figcaption></figure>').join('')+'</div>' +
     '<footer><p role="status" aria-live="polite">正在核对本机视频…</p>'+
@@ -197,7 +200,7 @@ export function pickCovers(draft, { signal, current, apply }) {
   },{once:true});
   const update=()=>{
     slider.disabled=busy || !canSeek;
-    for(const button of modal.querySelectorAll('[data-at],[data-step]')) {
+    for(const button of modal.querySelectorAll('[data-at],[data-step],[data-current-frame],[data-old-frame]')) {
       button.disabled=busy || !canSeek;
       if (button.dataset.at) button.setAttribute('aria-pressed',String(Number(button.dataset.at)===selected));
     }
@@ -230,8 +233,9 @@ export function pickCovers(draft, { signal, current, apply }) {
   }
   function choose(ms) {
     if (!canSeek || busy) return;
-    selected=Math.max(0,Math.min(durationMs-1,Math.round(ms)));
+    selected=Math.max(Number(slider.min),Math.min(Number(slider.max),Math.round(ms)));
     slider.value=String(selected);
+    slider.setAttribute('aria-valuetext',stamp(selected));
     output.textContent=stamp(selected)+' / '+stamp(durationMs);
     update(); void draw();
   }
@@ -245,10 +249,32 @@ export function pickCovers(draft, { signal, current, apply }) {
     ]);
     if (!available()) return;
     durationMs=Math.round(video.duration*1000);
-    const positions=frameChoices(durationMs);
+    const positions=frameChoices(durationMs,file);
     if (!positions.length || file.duration && Math.abs(Math.round(file.duration*1000)-durationMs)>100)
       throw new Error('时长与视频记录不一致，请重新选择视频。');
-    slider.max=String(durationMs-1);
+    const {start,end}=coverSpan(durationMs,file);
+    slider.min=String(start);
+    slider.max=String(end-1);
+    if (start || end<durationMs)
+      find('.cover-editor > p').textContent='已跳过仅有声音的部分。画面范围 '+stamp(start)+' 至 '+stamp(end)+'，按原文件时间选帧。';
+    const chosen=position && coverPosition(position.seconds,durationMs,file,position.rate);
+    if (position && chosen==null) throw new Error('当前位置没有可用画面，请先暂停在视频有效范围内。');
+    const previous=old?.atMs>=start && old.atMs<end ? old.atMs : undefined;
+    if (position || previous!==undefined) {
+      find('.cover-recall').hidden=false;
+      const recall=find('[data-current-frame]');
+      recall.hidden=!position;
+      if (position) {
+        recall.textContent=(position.comparison?'回到对照画面':'回到预览画面')+' · '+stamp(chosen);
+        recall.onclick=()=>choose(chosen);
+      }
+      const restore=find('[data-old-frame]');
+      if (previous!==undefined) {
+        restore.hidden=false;
+        restore.textContent='回到原封面 · '+stamp(previous);
+        restore.onclick=()=>choose(previous);
+      }
+    }
     let best;
     for (const [i,ms] of positions.entries()) {
       status.textContent='正在比较候选画面 '+(i+1)+' / '+positions.length;
@@ -264,7 +290,7 @@ export function pickCovers(draft, { signal, current, apply }) {
     }
     best.button.classList.add('recommended');
     const badge=document.createElement('small'); badge.textContent='推荐'; best.button.append(badge);
-    canSeek=true; choose(old?.atMs ?? best.ms);
+    canSeek=true; choose(chosen ?? previous ?? best.ms);
   }
   applyButton.onclick=async()=>{
     if (applyButton.disabled || !available()) return;

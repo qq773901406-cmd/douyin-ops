@@ -82,6 +82,7 @@ test('拼接检查使用已有的视频和真实验收，提示词缺项不阻�
   assert.match(testChange({asset:project.shots[0].asset}).message,/重复/);
   assert.match(testChange({reviewStatus:'rejected'}).message,/退回/);
   assert.match(testChange({reviewStatus:'pending'}).message,/验收/);
+  assert.match(testChange({reviewStatus:'clipChecked'}).message,/衔接/);
   assert.match(testChange({localVideo:{...project.shots[1].localVideo,sha256:project.shots[0].localVideo.sha256}}).message,/重复/);
   assert.match(assemblyIssue({...project,sourceProductionId:'owned'}).message,/每日生产/);
   const changed = structuredClone(project);

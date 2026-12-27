@@ -109,8 +109,10 @@ async function callToolWithState(name, args, state) {
       const changed = (a, b, fields) => fields.some(key => a[key] !== b[key]);
       const visual = changed(existing,project,['subject','setting','style','characterReference','visualIdentity','ratio']);
       const byId = new Map(existing.shots.map(shot => [shot.id,shot]));
-      for (const shot of project.shots) if (shot.reviewStatus === 'approved' &&
-        (visual || !byId.has(shot.id) || changed(byId.get(shot.id),shot,['seconds','action','camera','referenceImage','startState','endState','asset'])))
+      for (const shot of project.shots) if (['approved','clipChecked'].includes(shot.reviewStatus) &&
+        (visual || !byId.has(shot.id) || changed(byId.get(shot.id),shot,['seconds','action','camera','referenceImage','startState','endState','asset']) ||
+          changed(byId.get(shot.id)?.localVideo||{},shot.localVideo||{},['sha256','videoStartUs','videoDurationUs']) ||
+          JSON.stringify(byId.get(shot.id)?.cut) !== JSON.stringify(shot.cut)))
         shot.reviewStatus='pending';
       resetChangedCuts(existing.shots,project.shots);
     }

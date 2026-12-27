@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { mediaSummary, openVideoComparison, sharedWindow, referenceStart } from '../public/video-compare.js';
+import { comparePosition, mediaSummary, openVideoComparison, sharedWindow, referenceStart } from '../public/video-compare.js';
 
 test('comparison constrains the shared timeline on both sides of independently chosen cues', () => {
   const recording = { duration: 23.57, cue: 5.67 };
@@ -15,6 +15,28 @@ test('comparison constrains the shared timeline on both sides of independently c
     [take, { duration: 5, cue: NaN }], [{ duration: 5, cue: 5 }, { duration: 5, cue: 0 }]]) {
     assert.equal(sharedWindow(invalid), null);
   }
+});
+
+test('bounded comparisons exclude the next cut and allow arbitrary cues within a variable-rate selection',()=>{
+  const shot={duration:6,from:1,to:3,cue:3,exclusive:true};
+  assert.equal(sharedWindow([shot,shot]),null);
+  const span={start:-1.5,end:172/30,exclusive:true};
+  assert.ok(Math.abs(comparePosition(span.end,span,30)-5.7)<.000001);
+  assert.equal(comparePosition(1.23456,span,30),1.23456);
+  assert.equal(comparePosition(-10,span,30),-1.5);
+  assert.equal(comparePosition(6,{...span,exclusive:false}),span.end);
+  assert.equal(comparePosition(9,{start:8.5,end:8.533333,exclusive:true},30),8.5);
+  assert.ok(comparePosition(9,span)>span.end-.002 && comparePosition(9,span)<span.end);
+});
+
+test('a 120 fps frame and a short cue overlap still allow comparison within the cut',()=>{
+  const frame={duration:5,cue:4,from:4,to:4+1/120,exclusive:true};
+  const span=sharedWindow([frame,{duration:8,cue:3}]);
+  assert.equal(span.start,0);
+  assert.ok(Math.abs(span.end-1/120)<1e-10);
+  assert.equal(comparePosition(span.end,{...span,exclusive:true},120),0);
+  assert.equal(sharedWindow([frame,{duration:8,cue:8}]),null);
+  assert.equal(sharedWindow([frame,{duration:8,cue:8-1e-10}]),null);
 });
 
 test('saved source offsets follow selected windows, never a nominal storyboard duration',()=>{
@@ -114,7 +136,8 @@ test('independent cues support stepping, restoring, bounded seeks and explicit n
   const shot = select(1);
   position(0, 1.55); position(1, .74);
   rows[0].querySelector('[data-cue]').fire('click');
-  assert.equal(shot.currentTime, .74);
+  assert.ok(Math.abs(shot.currentTime-.74)<.000005);
+  assert.equal(rows[1].querySelector('[data-position]').value,'0.74');
   rows[1].querySelector('[data-cue]').fire('click');
   assert.equal(field('[data-range]').textContent, '共同范围 4.19 秒');
   steps[1].fire('click');
@@ -136,6 +159,21 @@ test('independent cues support stepping, restoring, bounded seeks and explicit n
   assert.equal(dialog.removed, true);
   assert.deepEqual(revocations, ['blob:mock-1', 'blob:mock-2']);
   assert.ok(recording.released && shot.released);
+});
+
+test('manual cues can narrow the shared window to a few milliseconds and restore the full range',t=>{
+  const { select,position,rows,field }=fixture(t);
+  select(0);select(1);
+  const firstCue=rows[0].querySelector('[data-cue]');
+  position(0,4.997);firstCue.fire('click');
+  assert.equal(field('[data-range]').textContent,'共同范围 0.003 秒');
+  assert.equal(field('[data-play]').disabled,false);
+  position(0,5);firstCue.fire('click');
+  assert.equal(field('[data-play]').disabled,true);
+  position(0,0);firstCue.fire('click');
+  assert.equal(field('[data-range]').textContent,'共同范围 4.94 秒');
+  assert.equal(field('[data-play]').disabled,false);
+  field('[data-close]').fire('click');
 });
 
 test('visible playback follows the shot clock, corrects drift and stops on hidden or page exit', async t => {

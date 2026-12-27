@@ -40,7 +40,9 @@ export function frameTimeline(lines, differences) {
     throw fail('原片时间基准异常，无法逐帧选择。');
   if (timesUs.at(-1)>maxUs || lines.length>maxFrames) throw fail('参考片最长 120 秒，最多 14400 帧。',413);
   const {width,height}=lines[0];
-  return {timesUs,differences,estimatedEnd,width,height};
+  const videoStartUs=Math.max(0,us(pts));
+  if (!Number.isSafeInteger(videoStartUs) || videoStartUs>maxUs) throw fail('参考片的音画起点相差过大，请先检查录屏。');
+  return {timesUs,differences,estimatedEnd,width,height,...(videoStartUs?{videoStartUs}:{})};
 }
 
 export async function scanMotion(path,{signal,encoder=mediaEncoder}={}) {

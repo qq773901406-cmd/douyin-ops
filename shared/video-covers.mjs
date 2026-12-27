@@ -1,4 +1,4 @@
-import { videoAttachment } from './local-video.mjs';
+import { pictureInterval, videoAttachment } from './local-video.mjs';
 
 // Output sizes chosen for the local export. The original picture is always
 // contained in full, including any source marks or captions along its edges.
@@ -66,7 +66,38 @@ export function frameQuality(rgba,width,height) {
   return (Math.min(contrast,65)+edges/n)*(1-0.85*clipped/n);
 }
 
-export function frameChoices(durationMs) {
-  if (!Number.isSafeInteger(durationMs) || durationMs<1 || durationMs>86400000) return [];
-  return [...new Set([0.08,0.26,0.45,0.64,0.86].map(k=>Math.floor(durationMs*k)))];
+// Preserve file timestamps for exported cover metadata. The slider and
+// candidates can only reach milliseconds inside the picture's half-open span.
+export function coverSpan(durationMs,file) {
+  if (!Number.isSafeInteger(durationMs) || durationMs<1 || durationMs>86400000) return null;
+  const {videoStartUs,videoDurationUs}=pictureInterval(durationMs/1000,file);
+  const start=videoDurationUs ? Math.ceil(videoStartUs/1000) : 0;
+  const end=videoDurationUs ? Math.min(durationMs,Math.ceil((videoStartUs+videoDurationUs)/1000)) : durationMs;
+  return start<end ? {start,end} : null;
+}
+
+// The cover slider and archive store integer milliseconds. Use the first
+// millisecond inside the selected CFR frame, never one in the previous shot.
+// For an imported video of unknown frame rate, use its actual player position.
+export function coverPosition(seconds,durationMs,file,rate) {
+  const span=coverSpan(durationMs,file);
+  if (!span || !Number.isFinite(seconds) || seconds<0 || seconds>durationMs/1000+.001) return null;
+  const ms=seconds*1000;
+  const {videoStartUs=0,videoDurationUs}=pictureInterval(durationMs/1000,file);
+  const start=videoStartUs/1000;
+  if (ms<start-.001 || videoDurationUs && ms>=start+videoDurationUs/1000) return null;
+  if (rate!==undefined) {
+    if (!Number.isSafeInteger(rate) || rate<1 || rate>120) return null;
+    const frame=Math.max(0,Math.floor((ms-start+.001)*rate/1000));
+    const last=Math.max(0,Math.round((span.end-start)*rate/1000)-1);
+    return Math.min(span.end-1,Math.ceil(start+Math.min(frame,last)*1000/rate));
+  }
+  return Math.min(span.end-1,Math.max(span.start,Math.round(ms)));
+}
+
+export function frameChoices(durationMs,file) {
+  const span=coverSpan(durationMs,file);
+  if (!span) return [];
+  const {start,end}=span;
+  return [...new Set([0.08,0.26,0.45,0.64,0.86].map(k=>start+Math.floor((end-start)*k)))];
 }

@@ -1,6 +1,13 @@
 import { queueTitle } from '../shared/automation-model.mjs';
 import { videoFileName } from '../shared/local-video.mjs';
 
+// A microsecond timestamp rounded down at a cut can decode the preceding
+// picture. Nudge the player only, never the edit, the clock or saved notes.
+export function decoderTime(seconds,limit) {
+  if (!(seconds>0 && limit>seconds)) return seconds;
+  return seconds+Math.min(.000004,(limit-seconds)/2);
+}
+
 // Read-only proof. Neither the review state nor the user's reference files
 // are sent. Only the same-origin media service can confirm an uploaded file.
 export async function verifyLocalVideo(file,url,signal) {
@@ -55,7 +62,7 @@ export async function uploadLocalVideo(file, signal, progress, { finishedVideo =
   const issue = fileIssue(file);
   if (issue) throw new Error(issue);
   const result = await postLocalVideo(file, '/api/uploads', {
-    ...(motionSource && finishedVideo ? { 'X-Doufeng-Motion-Source':'1' } : {}),
+    ...(motionSource && finishedVideo ? { 'X-Doufeng-Motion-Source':'1' } : finishedVideo ? {'X-Doufeng-Clip-Timing':'1'} : {}),
     'X-Doufeng-Video': '1', ...(finishedVideo ? { 'X-Doufeng-Finished':'1' } : {})
   }, signal, progress);
   if (typeof result.path !== 'string' || !result.path || result.size !== file.size ||

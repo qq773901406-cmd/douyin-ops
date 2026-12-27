@@ -21,10 +21,12 @@ export function referenceFile(input) {
       || !match || match[1] && match[1]!==file.sha256 || file.width*file.height>3840*2160
       || input.frames>input.durationUs)
     throw new Error('无法确认动作参考片，请重新选择本机视频。');
-  const {frameRate}=input;
+  const {frameRate,videoStartUs=0}=input;
+  if(!natural(videoStartUs) || videoStartUs>120000000) throw new Error('参考片画面起点无效，请重新分析。');
   if(frameRate!==undefined && (!editRates.includes(frameRate) || input.estimatedEnd || input.frames<2 ||
      constantTime(input.frames,frameRate)!==input.durationUs)) throw new Error('原片帧率与时长不匹配。');
   return {...file,frames:input.frames,durationUs:input.durationUs,estimatedEnd:input.estimatedEnd===true,
+    ...(videoStartUs?{videoStartUs}:{}),
     ...(frameRate?{frameRate}:{})};
 }
 
@@ -82,7 +84,40 @@ export function sameAsReference(reference,item) {
 
 // Never send file names, SHA values, local paths or submission receipts in
 // generator copy. Reference placeholders are instructions, not platform IDs.
-export function motionPrompt(project,index) {
+// Corrections come from an explicit selection of review labels. Do not
+// include private review text, file names or previous results in a prompt.
+const corrections=Object.freeze({
+  '动作不符':'逐帧对准原片的身体朝向、关节位置和运动方向，保留每次伸出、接触与收回。',
+  '节奏偏移':'对齐开始、停顿和结束的每个时刻，全程按原速完成动作。',
+  '画面停滞':'按参考片连续完成中间动作，原片运动时不要停在同一姿势，保留原有停顿。',
+  '衔接跳变':'严格复现首尾帧的姿势、视线、主体位置和大小，前后帧自然衔接。',
+  '角色变化':'按参考图锁定每个角色的外形、颜色与相对位置，交叠和转身后仍保持原身份。',
+  '画面异常':'保持轮廓完整、身体结构自然、遮挡关系连续，避免闪烁、重影或多余肢体。',
+  '声音异常':'仅输出无声画面。'
+});
+export const motionFlags=Object.freeze(Object.keys(corrections));
+// The reference timestamp survives a revised take with a new in-point.
+// Accept only whole, machine-formatted lines. No free-form text is carried.
+export function filmReviewMark(line,motion) {
+  const tag=/^\[成片 \d+(?:\.\d+)? 秒 \/ 参考 (\d+(?:\.\d+)?) 秒 \/ 本镜素材 \d+(?:\.\d+)? 秒\] (\S+)$/u.exec(line);
+  if (!tag || !motionFlags.includes(tag[2])) return;
+  const us=Math.round(Number(tag[1])*1e6);
+  return {flag:tag[2],offsetUs:us>=motion.startUs && us<motion.endUs?us-motion.startUs:undefined};
+}
+
+export function correctionPrompt(range,fixes=[]) {
+  if (!Array.isArray(fixes) || fixes.length>24) throw new Error('每镜最多选择 24 处修正。');
+  return fixes.map(item=>{
+    if (!item || typeof item!=='object' || !motionFlags.includes(item.flag) ||
+        Object.keys(item).some(key=>!['flag','offsetUs'].includes(key)) ||
+        item.offsetUs!==undefined && (!natural(item.offsetUs) || item.offsetUs>=range.endUs-range.startUs))
+      throw new Error('问题标签或修正时间超出本镜范围。');
+    const when=item.offsetUs===undefined?'全段':'片段内 '+secondsText(item.offsetUs)+' 秒';
+    return when+'，'+corrections[item.flag];
+  }).join('');
+}
+
+export function motionPrompt(project,index,{fixes}={}) {
   const shot=project.shots?.[index];
   const ref=referenceFile(project.motionReference);
   const range=referenceRange(shot?.motion,ref);
@@ -108,6 +143,7 @@ export function motionPrompt(project,index) {
       clean(mark.note):'匹配原片此时的姿势和运动方向。')),
     shot.endState?.trim() && '结束姿势为'+clean(shot.endState),
     clean(shot.camera),
+    correctionPrompt(range,fixes),
     '不添加动作、道具、肢体、字幕或转场。保留原有镜头运动，避免变速、循环与定格。',
   ].filter(Boolean).join('');
 }

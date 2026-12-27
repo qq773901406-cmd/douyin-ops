@@ -1,4 +1,4 @@
-import { checkedCut, selectedDuration, shotRate } from './local-video.mjs';
+import { checkedCut, selectedDuration, shotRate, editableClip } from './local-video.mjs';
 import { referenceIssue, sameAsReference } from '../workbuddy/connector/lib/motion-reference.mjs';
 
 // Editorial guidance (prompt completeness and matching scene descriptions)
@@ -7,8 +7,8 @@ const local = path => typeof path === 'string' && /^(?:[a-z]:[\\/]|\/(?!\/))/iu.
   /\.(mp4|webm|mov|mkv)$/iu.test(path) && !/[\u0000-\u001f\u007f]/u.test(path);
 
 export function assemblyIssue(project) {
-  if (!Array.isArray(project?.shots) || project.shots.length < 2 || project.shots.length > 12)
-    return { message:'连续拼接需要 2–12 个镜头。已有整片可直接导入。' };
+  if (!Array.isArray(project?.shots) || !project.shots.length || project.shots.length > 12)
+    return { message:'可截取单个镜头，或连续拼接 2–12 个镜头。' };
   if (project.sourceProductionId) return { message:'此项目由每日生产管理，请在原生产任务中核对。' };
   const issue=referenceIssue(project);
   if(issue) return {message:issue};
@@ -28,9 +28,16 @@ export function assemblyIssue(project) {
     if (earlier) return issue('与镜头 ' + earlier + ' 的素材重复，请更换后再验收。');
     paths.set(normal,index+1);
     if (hash) hashes.set(hash,index+1);
+    if (shot.reviewStatus === 'clipChecked') return issue(index?'还需核对与上一镜的衔接。':'还需核对开场。');
     if (shot.reviewStatus === 'rejected') return issue('已退回，请更换素材或重新核对。');
     if (shot.reviewStatus !== 'approved') return issue('尚未通过验收，请先检查实际画面和声音。');
-    try { checkedCut(shot.cut,hash && shot.localVideo,shotRate(shot)); }
+    try {
+      const cut=checkedCut(shot.cut,hash && shot.localVideo,shotRate(shot));
+      if (project.shots.length===1) {
+        if (!editableClip(path,shot.localVideo)) return issue('请先选择有时长记录且不超过 1 GB 的本机视频。');
+        if (!cut && !(project.motionReference && shot.motion)) return issue('请先截取片段。整片可直接导入，无需重复合成。');
+      }
+    }
     catch (error) { return issue('的'+error.message); }
     if (hash && Number.isFinite(shot.localVideo.duration)) seconds += selectedDuration(shot);
   }

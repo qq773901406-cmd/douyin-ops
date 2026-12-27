@@ -1,7 +1,9 @@
 import { test, before, after } from 'node:test';
 import assert from 'node:assert/strict';
 import { start, stop } from './workbench-http.fixture.mjs';
-import { request } from 'node:http';
+import { createServer, request } from 'node:http';
+import { execFile } from 'node:child_process';
+import { promisify } from 'node:util';
 import { mkdir, mkdtemp, readFile, writeFile, rm } from 'node:fs/promises';
 import { basename, join, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -20,6 +22,35 @@ after(async () => {
   if (dir) { assert.ok(resolve(dir).startsWith(resolve(temporaryRoot) + sep)); await rm(dir, { recursive: true, force: true }); }
 });
 async function json(path, options = {}) { const response = await fetch(base + path, options); return { status: response.status, data: await response.json() }; }
+test('启动器只复用同版本的工作台，遇到旧版不再另开服务，页面和锁文件与服务标识一致', async t => {
+  const {version}=JSON.parse(await readFile(join(root,'package.json'),'utf8'));
+  const lock=JSON.parse(await readFile(join(root,'package-lock.json'),'utf8'));
+  assert.equal(lock.version,version);
+  assert.equal(lock.packages[''].version,version);
+  const info=(await json('/api/system')).data;
+  assert.equal(info.version,version);
+  const main=await fetch(base+'/');
+  assert.ok((await main.text()).includes('豆蜂工作台 · v'+version));
+  const launch=port=>promisify(execFile)(process.execPath,[join(root,'scripts','start.mjs'),'--no-open'],{
+    windowsHide:true,timeout:12000,env:{...process.env,PORT:String(port),DOUFENG_DATA_DIR:dir}
+  });
+  assert.ok((await launch(port)).stdout.includes(base+'/#home'));
+  const requests=[];
+  const old=createServer((req,res)=>{
+    requests.push([req.method,req.url]);
+    res.writeHead(200,{'Content-Type':'application/json'});
+    res.end(JSON.stringify({...info,version:'0.0.1'}));
+  });
+  await new Promise((resolve,reject)=>old.once('error',reject).listen(0,'127.0.0.1',resolve));
+  t.after(()=>new Promise(resolve=>old.close(resolve)));
+  await assert.rejects(launch(old.address().port),error=>{
+    assert.equal(error.code,1);
+    assert.ok(error.stderr.includes('仍在运行 v0.0.1') && error.stderr.includes('源码为 v'+version));
+    assert.match(error.stderr,/保存页面内容.*重新启动/);
+    return true;
+  });
+  assert.deepEqual(requests,[['GET','/api/system']]);
+});
 test('video studio loads the local action comparison module from the workbench', async () => {
   const studio = await fetch(base + '/video-studio.js');
   assert.equal(studio.status, 200);

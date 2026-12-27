@@ -8,7 +8,7 @@ import { isDeepStrictEqual } from 'node:util';
 import { join, resolve, extname, isAbsolute, relative, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { JsonStore } from '../workbuddy/connector/lib/json-store.mjs';
-import { newVideo, newShot } from '../workbuddy/connector/lib/video-projects.mjs';
+import { bindFinishedClip, newVideo, newShot, studioPublishTitle } from '../workbuddy/connector/lib/video-projects.mjs';
 import { buildNewsVideoMetadata, selectNewsForVideo } from './news-video.mjs';
 import { collectNews, validateNewsSettings } from './news-source.mjs';
 import { checkLocalEdit, frameCount, localInput, progressOptions, renderLocalEdit, sourceDeclaration } from './local-edit.mjs';
@@ -398,7 +398,8 @@ export class MediaAutomation {
     await this.workspace.update(state => {
       if (record.workspaceAccount!==undefined && record.workspaceAccount!==state.account)
         throw fail('工作区账号已变化，成片已保留，未归档到其他账号。');
-      if (record.studioRef) checkedProject(state,record.studioRef);
+      const project=record.studioRef && checkedProject(state,record.studioRef);
+      const pubTitle=project?.revisionOf ? studioPublishTitle(project) : record.title;
       if (state.trash?.some(entry=>entry.collection==='videos' && entry.item.id===videoId ||
         entry.collection==='drafts' && entry.item.id===draftId))
         throw fail('原制作项目或草稿在回收站，请先核对原记录，未重复建稿。');
@@ -411,7 +412,7 @@ export class MediaAutomation {
         throw fail('原草稿的平台或视频关联已变化，请核对原记录。');
       if (!!previous!==!!prior)
         throw fail('原成片或关联草稿已被移除，请先核对记录。');
-      if (!state.videos.some(v => v.id === videoId)) state.videos.push({
+      if (!state.videos.some(v => v.id === videoId)) state.videos.push(bindFinishedClip({
         ...newVideo(), ...file, id:videoId, title:record.title, subject:record.title, status:'completed', ratio:record.ratio || '9:16',
         provider:wan ? '免费 Wan2.2 公共 Space' : record.kind === 'edit' ? '本地镜头拼接与规格统一' : '本地静音图卡字幕',
         budget:'free', cost:'0', notes:'已通过媒体轨道与完整解码检查。画面质量、版权和发布内容仍待检查。',
@@ -419,11 +420,11 @@ export class MediaAutomation {
         ...(record.originalTaskId ? { originalTaskId:record.originalTaskId, originalMediaId:record.originalMediaId, downloadRecovery:true } : {}),
         createdAt:at, updatedAt:at, shots:[newShot({ seconds:Math.max(1,Math.round(duration)), action:record.caption || record.title,
           asset:record.asset, reviewStatus:'pending' })]
-      });
+      }));
       if (!state.drafts.some(d => d.id === draftId)) state.drafts.push({
         ...file, id:draftId, sourceVideoId:videoId,
         ...(record.originalTaskId ? { originalWanTaskId:record.originalTaskId, originalMediaId:record.originalMediaId, downloadRecovery:true } : {}),
-        platform:record.platform, pubTitle:record.title, title:record.title, caption:record.caption, format:'视频',
+        platform:record.platform, pubTitle, title:pubTitle, caption:record.caption, format:'视频',
         status:'待检查', aiGenerated, createdAt:at, updatedAt:at
       });
     },revision);
@@ -676,6 +677,7 @@ export class MediaAutomation {
         if (context.studio) {
           extra.studioRef = context.studio.ref;
           extra.editVerification.projectId = context.studio.ref.projectId;
+          if (context.studio.sourceTimeline) extra.editVerification.sourceTimeline = context.studio.sourceTimeline;
         }
         if (declaration) extra.contentDeclaration = declaration;
         media.seconds = edit.frames/edit.rate;

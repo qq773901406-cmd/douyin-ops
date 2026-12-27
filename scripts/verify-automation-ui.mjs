@@ -25,7 +25,9 @@ const evidence = process.env.DOUFENG_TEST_EVIDENCE_DIR;
 const intake = process.argv.includes('--intake');
 const covers = process.argv.includes('--covers');
 const planner = process.argv.includes('--planner') || covers;
-const studio = process.argv.includes('--studio');
+const single=process.argv.includes('--single');
+const whole = process.argv.includes('--whole');
+const studio = process.argv.includes('--studio') || single || whole;
 const clips = process.argv.includes('--clips');
 const trim = process.argv.includes('--trim');
 const retry = process.argv.includes('--retry');
@@ -347,12 +349,15 @@ async function verifyAssembly() {
     await compare.locator('#compare-reference').setInputFiles(original);
     await compare.locator('[data-range]').filter({hasText:'共同范围 1.00 秒'}).waitFor();
     await compare.locator('[data-step]').filter({hasText:'＋ 1 帧'}).click();
-    await compare.locator('[data-times]').filter({hasText:'0.54 秒'}).waitFor();
+    await compare.locator('[data-times]').filter({hasText:/录屏 0\.042 秒\s+原片 0\.542 秒/}).waitFor();
+    const actual=await compare.locator('video').evaluateAll(players=>players.map(video=>video.currentTime));
+    assert.equal(actual.length,2);
+    for(const [i,t] of actual.entries()) assert.ok(Math.abs(t-(i*0.5+1/24))<0.001);
     await compare.locator('#compare-note').fill('核对入点');
     await compare.locator('[data-add]').click();
     await screenshot('motion-first');
     await compare.locator('[data-close]').click();
-    assert.match(await page.locator('#shot-reviewNotes-0').inputValue(),/原片|本镜 0\.54 秒/);
+    assert.match(await page.locator('#shot-reviewNotes-0').inputValue(),/\[录屏 0\.042 秒 \/ 本镜 0\.542 秒\] 核对入点/);
     await show(1);
     await compare.getByText('按前镜时长估算 1.00 秒').waitFor();
     assert.ok(await compare.locator('[data-reuse]').isChecked());
@@ -467,6 +472,177 @@ async function verifyAssembly() {
   console.log('PASS · 分镜导入、改名重复拦截、逐镜验收和刷新恢复。真实本机合成 ' + (trim?'60 帧（首镜截取）':'84 帧') + '，响应丢失后只读恢复，核对草稿和历史任务，未入队。');
 }
 
+async function verifyWhole() {
+  const bar=page.locator('#studio-assembly-bar');
+  const use=bar.locator('[data-video=whole-draft]');
+  const state=async()=>JSON.parse(await readFile(join(folder,'workbench.json'),'utf8'));
+  const plan=page.locator('#planner-form');
+  async function prepare(file) {
+    await page.locator('[data-video=clips]').click();
+    const modal=page.locator('.studio-clips');
+    await modal.locator('input[type=file]').setInputFiles(file);
+    if (file===original) await modal.locator('[data-clip-ai]').check();
+    await modal.locator('[data-clip-apply]:enabled').click();
+    await modal.waitFor({state:'hidden'});
+    assert.equal(await use.count(),0);
+    await bar.locator('[data-video=review-shots]').click();
+    const review=page.locator('.studio-review');
+    await review.locator('[data-review=approved]:enabled').click();
+    await review.waitFor({state:'hidden'});
+    await use.waitFor();
+  }
+  await prepare(original);
+  const proof='**/api/media?*';
+  const mismatch=route=>route.request().method()==='HEAD' ? route.fulfill({status:409,body:''}):route.fallback();
+  await page.route(proof,mismatch);
+  await use.click();
+  await page.locator('#video-error').filter({hasText:'与导入时不同'}).waitFor();
+  assert.equal((await state()).drafts.length,0);
+  assert.equal((await state()).videos.length,0);
+  await page.unroute(proof,mismatch);
+  await use.scrollIntoViewIfNeeded();
+  await screenshot('whole-checked');
+  const saved=page.waitForResponse(r=>r.request().method()==='PUT' && r.url().endsWith('/api/state'));
+  await use.click();
+  await plan.locator('[data-ai-label]').waitFor();
+  assert.equal((await saved).ok(),true);
+  const first=await state();
+  assert.equal(first.videos.length,1);
+  assert.equal(first.drafts.length,1);
+  assert.equal(first.drafts[0].sourceVideoId,first.videos[0].id);
+  assert.equal(first.drafts[0].status,'待检查');
+  assert.equal(first.drafts[0].localVideo.sha256,await sha256(original));
+  assert.equal(first.videos[0].shots[0].reviewStatus,'approved');
+  assert.equal(writes.filter(w=>w.path==='/api/uploads').length,1);
+  await page.goBack();
+  await page.locator('[data-video=new]').click();
+  await prepare(join(inbox,'02 改名后.mp4'));
+  await use.click();
+  await plan.locator('[data-ai-label]').waitFor();
+  assert.equal(await plan.locator('#plan-pubTitle').inputValue(),first.drafts[0].pubTitle);
+  assert.equal(writes.filter(w=>w.path==='/api/state').length,1);
+  assert.deepEqual((await state()).drafts,first.drafts);
+  assert.equal((await queue()).items.length,0);
+  assert.deepEqual(errors,[]);
+  console.log('PASS · 整片验收后核对原件，文件变化时未写入。原样建稿不转码，另一项目用同片改名稿打开原有草稿。');
+}
+
+async function verifySingle(initial) {
+  const file=initial.videos[0].localVideo;
+  assert.deepEqual(initial.videos[0].shots[0].localVideo,file);
+  const bar=page.locator('#studio-assembly-bar');
+  const assemble=bar.locator('[data-video=assemble]');
+  assert.equal(await assemble.count(),0);
+  const before=writes.filter(w=>w.path==='/api/uploads').length;
+  await bar.locator('[data-video=trim-single]').click();
+  const editor=page.locator('.studio-trim');
+  await editor.locator('[data-play-cut]:enabled').waitFor();
+  assert.ok(await editor.locator('[data-save-cut]').isDisabled());
+  await editor.locator('[data-point=in]').fill('0.25');
+  await editor.locator('[data-point=out]').fill('1.5');
+  await editor.locator('output').filter({hasText:'30 帧'}).waitFor();
+  await editor.locator('[data-save-cut]').click();
+  await editor.waitFor({state:'hidden'});
+  await page.reload();
+  await page.locator('#video-form').waitFor();
+  assert.equal(await page.locator('#video-title').inputValue(),initial.videos[0].title+'（剪辑）');
+  assert.equal(await page.locator('#video-asset').inputValue(),'');
+  assert.equal(await assemble.count(),0);
+  await bar.locator('[data-video=review-shots]').click();
+  const review=page.locator('.studio-review');
+  await review.locator('[data-review=approved]:enabled').waitFor();
+  assert.match(await review.innerText(),/0\.25 秒 . 1\.5 秒/);
+  await review.locator('[data-review=approved]').click();
+  await review.waitFor({state:'hidden'});
+  await assemble.click();
+  const modal=page.locator('.studio-assembly');
+  await modal.locator('[data-assembly=start]').waitFor();
+  assert.match(await modal.innerText(),/1\.25 秒/);
+  await page.setViewportSize({width:360,height:780});
+  await screenshot('single-edit');
+  await modal.locator('[data-assembly=start]').click();
+  const draft=modal.locator('[data-assembly=draft]');
+  await draft.waitFor({timeout:60000});
+  await page.waitForFunction(()=>document.querySelector('.studio-assembly video')?.readyState>=2);
+  await screenshot('single-result');
+  assert.match(await modal.innerText(),/1\.25 秒 · 30 帧/);
+  assert.ok(await modal.evaluate(e=>e.scrollWidth<=e.clientWidth+1));
+  const final=JSON.parse(await readFile(join(folder,'workbench.json'),'utf8'));
+  assert.equal(final.videos.length,3);
+  assert.equal(final.drafts.length,2);
+  assert.deepEqual(final.drafts.find(x=>x.id===initial.drafts[0].id),initial.drafts[0]);
+  assert.deepEqual(final.videos.find(x=>x.id===initial.videos[0].id),initial.videos[0]);
+  const created=final.drafts.find(x=>x.id!==initial.drafts[0].id);
+  const output=final.videos.find(x=>x.id===created.sourceVideoId);
+  assert.equal(output.editVerification.frames,30);
+  assert.deepEqual(output.editVerification.shots[0].cut,{startFrame:6,endFrame:36});
+  assert.deepEqual(output.shots[0].localVideo,output.localVideo);
+  assert.equal(created.contentDeclaration,'ai-generated');
+  assert.equal(created.status,'待检查');
+  assert.notEqual(created.localVideo.sha256,file.sha256);
+  assert.equal(await sha256(file.path),file.sha256);
+  assert.equal(await sha256(created.asset),created.localVideo.sha256);
+  assert.equal(writes.filter(w=>w.path==='/api/uploads').length,before);
+  assert.equal(writes.filter(w=>w.path==='/api/operations/assembly').length,1);
+  assert.equal((await queue()).items.length,0);
+  assert.deepEqual(errors,[]);
+  await draft.click();
+  await page.locator('#planner-form [data-ai-label]').waitFor();
+  assert.equal(await page.locator('#plan-pubTitle').inputValue(),created.pubTitle);
+  console.log('PASS · 整片无需重复上传，截取与刷新恢复，单镜验收后生成独立 30 帧短片与新草稿，原稿不变。');
+  await page.goBack();
+  const newProject=page.locator('[data-video=new]');
+  await newProject.click();
+  const library=page.locator('dialog[open] .studio-clips:has(.clip-library)');
+  const open=page.locator('[data-video=library]');
+  await open.click();
+  const entries=library.locator('[data-library-id]');
+  await entries.first().waitFor();
+  assert.equal(await entries.count(),2);
+  const find=library.getByRole('searchbox');
+  await find.fill('橘猫跳舞');
+  assert.equal(await entries.count(),1);
+  await entries.locator('[data-preview]').click();
+  await page.waitForFunction(()=>document.querySelector('.studio-clips video')?.readyState>=1);
+  await entries.locator('[data-preview]').click();
+  await entries.locator('[data-toggle]').click();
+  const ai=library.locator('[data-clip-ai]');
+  assert.ok(await ai.isChecked() && await ai.isDisabled());
+  await find.fill('');
+  await entries.locator('[data-toggle][aria-pressed=false]').click();
+  const selected=library.locator('.clip-line');
+  assert.equal(await selected.count(),2);
+  await selected.nth(1).locator('[data-clip-op=up]').click();
+  assert.match(await selected.first().innerText(),/1\.25 秒/);
+  assert.ok(await library.evaluate(e=>e.scrollWidth<=e.clientWidth+1));
+  await screenshot('library-mobile');
+  const proof='**/api/media?*';
+  const mismatch=route=>route.request().method()==='HEAD' && new URL(route.request().url()).searchParams.get('path')===file.path ?
+    route.fulfill({status:409,body:''}):route.fallback();
+  await page.route(proof,mismatch);
+  const apply=library.locator('[data-clip-apply]');
+  await apply.click();
+  await library.locator('[role=alert]').filter({hasText:'与导入时不同'}).waitFor();
+  assert.equal(await page.locator('[data-shot]').count(),1);
+  assert.equal(await page.locator('#shot-asset-0').inputValue(),'');
+  await page.unroute(proof,mismatch);
+  await apply.click();
+  await library.waitFor({state:'hidden'});
+  await page.reload();
+  await page.locator('[data-shot="1"]').waitFor();
+  for(const [i,path] of [created.asset,file.path].entries()) {
+    assert.equal(await page.locator('#shot-asset-'+i).inputValue(),path);
+    assert.equal(await page.locator('#shot-reviewStatus-'+i).inputValue(),'pending');
+  }
+  await open.click();
+  assert.equal(await entries.locator('[data-toggle]:disabled').count(),2);
+  assert.equal(writes.filter(w=>w.path==='/api/uploads').length,before);
+  assert.equal(writes.filter(w=>w.path==='/api/operations/assembly').length,1);
+  assert.equal((await queue()).items.length,0);
+  assert.deepEqual(errors,[]);
+  console.log('PASS · 从已导入和已归档两条视频复用，改名去重、核验失败原子保留、排序、刷新恢复与 AI 声明。');
+}
+
 async function verifyStudio() {
   const trigger = page.locator('[data-video=import-finished]');
   const modal = page.locator('#finished-video-form'), file = modal.locator('#finished-file');
@@ -538,6 +714,7 @@ async function verifyStudio() {
   await page.locator('#video-search').fill('橘猫跳舞.mp4');
   await page.locator('.project-card').filter({hasText:'成片 2 秒'}).waitFor();
   await page.locator('.project-card [data-video=edit]').click();
+  if (single) return verifySingle(initial);
   await page.locator('#video-title').fill('刷新后保留');
   const asset = page.locator('#video-asset');
   await page.locator('#video-media-file').setInputFiles(join(inbox,'02 改名后.mp4'));
@@ -727,6 +904,25 @@ async function verifyCovers() {
   await form.locator('[data-plan=export-covers]').click();
   await page.locator('#toast').filter({hasText:'封面已变化'}).waitFor();
   await writeFile(image.path,imageBody);
+  const now=form.locator('[data-plan=cover-now]');
+  const currentVideo=form.locator('#plan-media video');
+  const previewAt=async seconds=>{
+    await currentVideo.evaluate((video,seconds)=>new Promise(resolve=>{
+      video.addEventListener('seeked',()=>resolve(),{once:true});
+      video.currentTime=seconds;
+    }),seconds);
+  };
+  await previewAt(1.245);
+  await now.click();
+  await box.locator('[data-cover-apply]:enabled').waitFor();
+  assert.equal(await box.locator('#cover-time').inputValue(),'1245');
+  await box.locator('[data-old-frame]').click();
+  assert.equal(await box.locator('#cover-time').inputValue(),'1000');
+  await box.locator('[data-current-frame]').click();
+  assert.equal(await box.locator('#cover-time').inputValue(),'1245');
+  await screenshot('cover-return-mobile');
+  await box.locator('[data-dialog-close]').click();
+  await box.waitFor({state:'hidden'});
   const body=await readFile(originalPath);
   await writeFile(originalPath,Buffer.alloc(body.length,11));
   await form.locator('[data-plan=export-covers]').click();
@@ -742,6 +938,18 @@ async function verifyCovers() {
   assert.equal(await group.count(),0);
   await open.click();
   await box.locator('[data-cover-apply]:enabled').waitFor();
+  assert.deepEqual(await samples.evaluateAll(nodes=>nodes.map(el=>Number(el.dataset.at))),[620,890,1175,1460,1790]);
+  const scrub=box.locator('#cover-time');
+  assert.equal(await scrub.getAttribute('min'),'500');
+  assert.equal(await scrub.getAttribute('max'),'1999');
+  await scrub.press('Home');
+  await box.getByRole('button',{name:'向前 0.1 秒'}).click();
+  assert.equal(await scrub.inputValue(),'500');
+  await scrub.press('End');
+  await box.getByRole('button',{name:'向后 0.1 秒'}).click();
+  assert.equal(await scrub.inputValue(),'1999');
+  await box.locator('[data-cover-apply]:enabled').waitFor();
+  await screenshot('cover-audio-boundaries');
   await page.evaluate(()=>{ location.hash='ideas'; });
   await box.waitFor({state:'hidden'});
   assert.equal((await queue()).items.length,0);
@@ -767,6 +975,20 @@ async function verifyPlanner() {
   const firstAsset = await asset.inputValue();
   assert.equal(await sha256(original), await sha256(firstAsset));
   const copy = form.locator('#plan-copy');
+  const suggestions = form.locator('#plan-suggestions');
+  await suggestions.locator('[data-plan=suggest-copy]').click();
+  const offered = await form.locator('#plan-caption').inputValue();
+  assert.match(offered,/小爪子/);
+  assert.match(await form.locator('#plan-hashtags').inputValue(), /#橘猫/);
+  assert.equal(await title.inputValue(),'01 橘猫跳舞');
+  await suggestions.locator('[data-plan=next-copy]').click();
+  assert.notEqual(await form.locator('#plan-caption').inputValue(),offered);
+  await form.locator('#plan-caption').fill('手动修改的舞步文案');
+  await suggestions.locator('[data-plan=undo-copy]').click();
+  assert.equal(await form.locator('#plan-hashtags').inputValue(),'');
+  assert.equal(await form.locator('#plan-caption').inputValue(),'手动修改的舞步文案');
+  await form.locator('#plan-caption').fill('');
+  assert.equal(writes.filter(w=>w.path==='/api/state').length,0);
   await title.fill('橘'.repeat(29) + '🐈‍⬛猫');
   assert.equal(await copy.locator('strong').innerText(),'橘'.repeat(29));
   await title.fill('橘'.repeat(29) + '🐈尾');
@@ -796,6 +1018,13 @@ async function verifyPlanner() {
   assert.equal(await form.locator('#plan-status').inputValue(),'待检查');
   await form.locator('#plan-caption').fill('预览通过后由我确认');
   await form.locator('[name=ck2]').check();
+  await form.locator('#plan-status').selectOption('可发布');
+  await form.locator('#plan-declaration').selectOption('ai-generated');
+  assert.equal(await form.locator('[name=ck1]').isChecked(),false);
+  assert.equal(await form.locator('[name=ck2]').isChecked(),false);
+  assert.equal(await form.locator('[name=ck3]').isChecked(),true);
+  assert.equal(await form.locator('#plan-status').inputValue(),'待检查');
+  for (const box of await form.locator('[type=checkbox]').all()) await box.check();
   await form.locator('#plan-status').selectOption('可发布');
   await upload.setInputFiles(join(inbox, '02 改名后.mp4'));
   await details.filter({hasText:'02 改名后.mp4'}).waitFor();
@@ -835,6 +1064,9 @@ async function verifyPlanner() {
   assert.equal(item.title,'保留我写的标题');
   assert.equal(item.fileName,'02 改名后.mp4');
   const savedDraft = JSON.parse(await readFile(join(folder,'workbench.json'),'utf8')).drafts[0];
+  assert.equal(item.contentDeclaration,'ai-generated');
+  assert.equal(savedDraft.contentDeclaration,'ai-generated');
+  assert.equal(savedDraft.aiGenerated,true);
   assert.equal(savedDraft.localVideo.fileName,item.fileName);
   assert.equal(savedDraft.localVideo.duration,2);
   assert.equal(savedDraft.localVideo.sha256,item.localDraftSha256);
@@ -857,6 +1089,7 @@ async function verifyPlanner() {
   assert.equal(await row.locator('[data-plan=enqueue]').count(), 0);
   await row.locator('[data-plan=edit]').click();
   await form.locator('#plan-linked').filter({ hasText:'不会同步到已送审的副本' }).waitFor();
+  await form.locator('[data-ai-label]').waitFor();
   assert.equal(await form.locator('#plan-platform').isDisabled(),true);
   assert.equal(await form.locator('#plan-format').isDisabled(),true);
   assert.equal(await form.locator('#plan-asset').isEditable(),false);
@@ -897,6 +1130,69 @@ async function verifyPlanner() {
   assert.deepEqual((await queue()).items, saved.items);
   assert.deepEqual(errors, []);
   console.log('PASS · 刷新恢复未保存编辑，放弃后载入当前稿件，已送审视频另存只带文案。');
+  await page.locator('[data-plan=new]').click();
+  await upload.setInputFiles(original);
+  await details.filter({ hasText:'360 × 640' }).waitFor();
+  await form.locator('[data-ai-label]').waitFor();
+  assert.match(await form.locator('#plan-source').innerText(),/本机相同视频/);
+  assert.equal(await form.locator('#plan-declaration').count(),0);
+  await form.locator('[data-plan=suggest-copy]').click();
+  await page.setViewportSize({ width:390,height:844 });
+  await form.locator('#plan-suggestions').scrollIntoViewIfNeeded();
+  await screenshot('planner-copy-mobile');
+  assert.ok(await page.evaluate(()=>document.documentElement.scrollWidth<=innerWidth+1));
+  assert.deepEqual((await queue()).items,saved.items);
+  assert.deepEqual(errors,[]);
+  console.log('PASS · 从标题补齐空白文案和话题，换句和撤销保留人工改动。重新导入识别同一视频的 AI 声明。');
+  await row.locator('[data-plan=edit]').click();
+  await form.locator('#plan-linked').filter({hasText:'已送审'}).waitFor();
+  assert.equal(await form.locator('[data-plan=cover-now]').count(),0);
+  await title.fill('更新后的草稿标题');
+  await form.locator('#plan-caption').fill('发稿前确认 <双猫> #伸爪');
+  await form.locator('#plan-hashtags').fill('#伸爪 #萌猫');
+  const updated=page.waitForResponse(r=>r.request().method()==='PUT' && r.url().endsWith('/api/state'));
+  await page.evaluate(()=>window.releaseFixtureSave());
+  await save.click();
+  assert.equal((await updated).status(),200);
+  await row.locator('[data-plan=locate]').click();
+  await page.locator('.automation-item.df-located [data-auto=review]').click();
+  const panel=page.locator('#automation-review'), change=panel.locator('.auto-review-copy');
+  const pull=change.locator('[data-load-copy]'), undo=change.locator('[data-undo-copy]');
+  await pull.waitFor();
+  await change.locator('summary').click();
+  const combined='发稿前确认 <双猫> #伸爪\n\n#萌猫';
+  assert.ok((await change.textContent()).includes(combined));
+  assert.equal(await change.locator('双猫').count(),0);
+  await panel.locator('[name=reviewed]').check();
+  await screenshot('review-text-mobile');
+  assert.ok(await change.evaluate(e=>e.scrollWidth<=e.clientWidth+1));
+  await pull.click();
+  assert.equal(await panel.locator('[name=reviewed]').isChecked(),false);
+  assert.equal(await panel.locator('#auto-title').inputValue(),'更新后的草稿标题');
+  assert.equal(await panel.locator('#auto-caption').inputValue(),combined);
+  await panel.locator('#auto-title').fill('我在审批页改的标题');
+  await undo.click();
+  assert.equal(await panel.locator('#auto-title').inputValue(),'我在审批页改的标题');
+  assert.equal(await panel.locator('#auto-caption').inputValue(),item.caption);
+  assert.match(await pull.innerText(),/带入文案与话题/);
+  await pull.click();
+  assert.deepEqual((await queue()).items,saved.items);
+  await panel.locator('[value=save]').click();
+  await panel.waitFor({state:'hidden'});
+  const synchronized=await queue();
+  assert.equal(synchronized.items.length,1);
+  assert.equal(synchronized.config.enabled,false);
+  const queued=synchronized.items[0];
+  assert.equal(queued.status,'pending');
+  assert.equal(queued.approval,null);
+  assert.equal(queued.scheduledAt,'');
+  assert.equal(queued.title,'我在审批页改的标题');
+  assert.equal(queued.caption,combined);
+  assert.equal(queued.localDraftSha256,item.localDraftSha256);
+  assert.equal(queued.contentDeclaration,'ai-generated');
+  assert.equal(writes.filter(w=>w.path.endsWith('/approve')).length,0);
+  assert.deepEqual(errors,[]);
+  console.log('PASS · 核对更新后的原稿，选择性带入与撤销、清除确认、保留手改内容和 AI 声明。队列仍待审批。');
 }
 
 try {
@@ -918,7 +1214,10 @@ try {
     '-pix_fmt', 'yuv420p', '-movflags', '+faststart', original], { windowsHide: true, timeout: 20000 });
   if (assembly || covers) execFileSync(ffmpeg, ['-nostdin','-loglevel','error','-f','lavfi','-i',
     'testsrc2=duration=1.5:size=400x240:rate=30','-c:v','libx264','-preset','ultrafast',
-    '-pix_fmt','yuv420p','-movflags','+faststart',secondClip],{windowsHide:true,timeout:20000});
+    '-pix_fmt','yuv420p','-movflags','+faststart',covers ? join(folder,'video-only.mp4') : secondClip],{windowsHide:true,timeout:20000});
+  if (covers) execFileSync(ffmpeg,['-nostdin','-v','error','-itsoffset','0.5','-i',join(folder,'video-only.mp4'),
+    '-f','lavfi','-i','anullsrc=r=48000:cl=stereo:d=2.5','-map','0:v','-map','1:a','-c:v','copy','-c:a','aac',secondClip],
+    {windowsHide:true,timeout:20000});
   await copyFile(original, join(inbox, '02 改名后.mp4'));
   if (intake) await writeFile(join(folder, 'workbench.json'), JSON.stringify(normalizeState({
     account:'仅本机测试',drafts:[{id:'elsewhere',platform:'bilibili',status:'已发布',asset:'original.mp4',
@@ -938,7 +1237,7 @@ try {
     const req = route.request(), { origin, pathname } = new URL(req.url());
     if (origin !== app.base) return route.abort();
     if (!['GET', 'HEAD'].includes(req.method())) {
-      if (assembly) {
+      if (assembly || single) {
         if (req.method() === 'PUT' && pathname === '/api/state' ||
             req.method() === 'POST' && ['/api/uploads','/api/operations/assembly'].includes(pathname)) {
           writes.push({path:pathname});
@@ -1015,6 +1314,7 @@ try {
   await page.goto(app.base + (studio || assembly ? '/#video' : planner ? '/#publish' : '/#automation'), { waitUntil: 'domcontentloaded' });
   if (clips) await verifyClipBatch();
   else if (assembly) await verifyAssembly();
+  else if (whole) await verifyWhole();
   else if (studio) await verifyStudio();
   else if (covers) await verifyCovers();
   else if (planner) await verifyPlanner();
@@ -1048,6 +1348,28 @@ try {
     const copy = await form.boundingBox();
     assert.ok(preview.x + preview.width <= copy.x, 'desktop portrait and copy should sit side by side');
     await screenshot('review-desktop');
+    const offer=form.locator('[data-suggest-caption]'),undo=form.locator('[data-undo-caption]');
+    const body=form.locator('[name=caption]');
+    await consent.check();
+    await offer.filter({hasText:'补文案和话题'}).click();
+    const suggested=await body.inputValue();
+    assert.match(suggested,/#橘猫/);
+    assert.equal(await consent.isChecked(),false);
+    await consent.check();
+    await offer.filter({hasText:'换一句'}).click();
+    assert.notEqual(await body.inputValue(),suggested);
+    assert.equal(await consent.isChecked(),false);
+    await undo.click();
+    assert.equal(await body.inputValue(),'');
+    await body.fill('手写正文 #猫咪');
+    await offer.filter({hasText:'补充话题'}).click();
+    assert.ok((await body.inputValue()).startsWith('手写正文 #猫咪\n'));
+    assert.equal((await body.inputValue()).match(/#猫咪/g).length,1);
+    await screenshot('review-copy');
+    await body.fill('手写保留');
+    assert.ok(await undo.isHidden());
+    assert.equal(await body.inputValue(),'手写保留');
+    assert.equal(await declaration.inputValue(),'');
     await consent.check();
     await form.locator('[name=caption]').fill('本地演示 🐈');
     assert.equal(await consent.isChecked(), false);

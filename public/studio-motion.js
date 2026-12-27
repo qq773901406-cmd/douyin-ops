@@ -1,7 +1,7 @@
 import { dialog, esc } from './workspace-ui.js';
 import { fileIssue, uploadLocalVideo, videoTitle } from './local-video.js';
 import { motionTime, secondsText, motionPrompt } from '../workbuddy/connector/lib/motion-reference.mjs';
-import { suggestCuts, nearestFrame, frameAt, motionRanges, savedTimeline, canReviseMotion, reviseMotion, canFillBrief } from './motion-timeline.js';
+import { suggestCuts, suggestBeats, nearestFrame, frameAt, motionRanges, savedTimeline, canReviseMotion, reviseMotion, canFillBrief } from './motion-timeline.js';
 import { analyzeMotion, saveMotionClip, saveMotionPack } from './motion-io.js';
 import { characterForShot } from '../workbuddy/connector/lib/character-image.mjs';
 
@@ -42,6 +42,12 @@ function layout(project) {
           <div class="motion-row motion-tags">${faces.map(note=>'<button type="button" data-quick-note="'+note+'">'+note+'</button>').join('')}</div>
         </div>
         <div class="motion-tags motion-marks" data-motion-marks></div>
+        <details class="motion-hints">
+          <summary data-motion-advice></summary>
+          <span>点时间回看原片。加入后，提示词会要求对齐这些帧。画面变化也可能来自运镜，具体动作请看过后补充。</span>
+          <div class="motion-row motion-tags" data-motion-hints></div>
+          <div class="motion-row">${b('accept','加入建议时间点')}${b('undo','撤销未改写的建议')}</div>
+        </details>
       </div>
       <div class="motion-right">
         <div class="motion-row"><strong>角色替换</strong>${b('duet','套用双猫示例')}</div>
@@ -94,6 +100,7 @@ export function openMotionEditor({project,isCurrent,apply,index}) {
   const control=key=>$('[data-motion="'+key+'"]');
   const video=$('video'), file=$('[data-motion-file]'), seconds=$('[data-motion-seconds]'), slider=$('[data-motion-slider]');
   const note=$('[data-motion-note]'), marks=$('[data-motion-marks]'), list=$('[data-motion-ranges]');
+  let suggestions=[],added=new Set();
   const subject=$('[data-motion-subject]'), identity=$('[data-motion-identity]');
   const progress=$('[data-motion-progress]'), error=$('[data-motion-error]'), copy=$('[data-motion-copy]');
   function check(){
@@ -140,8 +147,22 @@ export function openMotionEditor({project,isCurrent,apply,index}) {
     }
     drawWave($('canvas'),scan,points,notes,current);
   }
+  function showHints(clips) {
+    // Only undo the exact entries inserted here. Manually re-marked frames
+    // are different entries, even if the new note is blank.
+    added=new Set(notes.filter(row=>added.has(row)));
+    suggestions=added.size?[]:suggestBeats(scan,clips);
+    const count=suggestions.length;
+    $('[data-motion-advice]').textContent=added.size?'已加入 '+added.size+' 个建议时间点':
+      count?'可回看 '+count+' 处画面变化':notes.length>=12?'已标记 12 处或更多，单镜可继续手动标记':'暂未找到其他明显变化';
+    $('[data-motion-hints]').innerHTML=suggestions.map(({frame,index})=>
+      '<button type="button" data-jump="'+frame+'">第 '+(index+1)+' 段 · '+stamp(scan.timesUs[frame])+' 秒</button>').join('');
+    control('accept').hidden=!count;
+    control('undo').hidden=!added.size;
+  }
   function refresh() {
     const clips=ranges();
+    showHints(clips);
     hidePrompt();
     $('[data-motion-total]').textContent=clips.length+' 段 · '+motionTime(scan.timesUs[points.at(-1)]-scan.timesUs[points[0]]);
     const revise=canReviseMotion(project,scan,points);
@@ -171,21 +192,24 @@ export function openMotionEditor({project,isCurrent,apply,index}) {
   }
 
   function stop() {stopAt=undefined;cancelAnimationFrame(animation);video.pause();}
+  const relativeTime=()=>Math.max(0,Math.round(video.currentTime*1e6)-(scan.reference.videoStartUs||0));
+  function positionPreview() {
+    const start=scan.timesUs[current], span=scan.timesUs[current+1]-start;
+    // Seek just inside the requested frame, not across a rounding boundary.
+    video.currentTime=((scan.reference.videoStartUs||0)+start+Math.min(1000,span/4))/1e6;
+  }
   function seek(frame) {
     stop();
     current=Math.max(0,Math.min(scan.reference.frames-1,frame));
-    if(ready) {
-      const start=scan.timesUs[current], span=scan.timesUs[current+1]-start;
-      // Seek just inside the requested frame, not across a rounding boundary.
-      video.currentTime=(start+Math.min(1000,span/4))/1e6;
-    }
+    if(ready) positionPreview();
     seconds.value=secondsText(scan.timesUs[current]);
     updatePosition();
   }
   function tick() {
     if(!modal.open || !scan || video.paused) return;
-    const us=Math.round(video.currentTime*1e6);
-    if(stopAt!==undefined && us>=scan.timesUs[stopAt]) { seek(stopAt-1); return; }
+    const us=relativeTime();
+    const end=stopAt??scan.reference.frames;
+    if(us>=scan.timesUs[end]) { seek(end-1); return; }
     const frame=frameAt(scan.timesUs,us);
     if(frame!==current) {current=frame;updatePosition();}
     animation=requestAnimationFrame(tick);
@@ -194,13 +218,15 @@ export function openMotionEditor({project,isCurrent,apply,index}) {
   video.addEventListener('pause',()=>{stopAt=undefined;cancelAnimationFrame(animation);});
   video.addEventListener('seeked',()=>{
     if(!modal.open || !scan || !ready || !video.paused) return;
-    const frame=frameAt(scan.timesUs,Math.round(video.currentTime*1e6));
+    const frame=frameAt(scan.timesUs,relativeTime());
     if(current!==frame) {current=frame;updatePosition();}
   });
   video.addEventListener('ended',()=>{if(scan && modal.open) seek(scan.reference.frames-1);});
   video.addEventListener('loadedmetadata',()=>{
     if(!modal.open || !scan) return;
-    ready=true;seek(current);
+    // The editor is usable as soon as the scan finishes. A late preview
+    // follows the selected frame without replacing a time still being typed.
+    ready=true;positionPreview();
   });
   video.addEventListener('error',()=>{
     if(!modal.open) return;
@@ -233,7 +259,8 @@ export function openMotionEditor({project,isCurrent,apply,index}) {
       const {reference}=scan;
       slider.max=reference.frames-1;seconds.max=secondsText(reference.durationUs);
       $('[data-motion-info]').textContent=reference.fileName+' · '+reference.width+' × '+reference.height+' · '+
-        reference.frames+' 帧 · '+(reference.frameRate?reference.frameRate+' 帧/秒 · ':'')+motionTime(reference.durationUs)+(reference.estimatedEnd?'（末帧时长估算）':'');
+        reference.frames+' 帧 · '+(reference.frameRate?reference.frameRate+' 帧/秒 · ':'')+motionTime(reference.durationUs)+(reference.estimatedEnd?'（末帧时长估算）':'')+
+        (reference.videoStartUs?' · 已跳过画面前的 '+motionTime(reference.videoStartUs):'');
       $('[data-motion-playback]').textContent='';
       $('.motion-body').hidden=false;$('.motion-footer').hidden=false;$('.motion-empty').hidden=true;
       control('choose').textContent='更换原片';
@@ -289,6 +316,15 @@ export function openMotionEditor({project,isCurrent,apply,index}) {
       case 'prev':seek(current-1);break;
       case 'next':seek(current+1);break;
       case 'mark':mark(note.value);break;
+      case 'accept': {
+        if(note.value.trim()) throw new Error('请先把输入中的动作标记到当前帧，再加入建议。');
+        if(!suggestions.length) return;
+        added=new Set(suggestions.map(({frame})=>({frame,note:''})));
+        edit(points,[...notes,...added].sort((a,b)=>a.frame-b.frame));
+        progress.textContent='已加入 '+added.size+' 个时间点。点标记回看，可补充动作名称。';
+        break;
+      }
+      case 'undo':edit(points,notes.filter(row=>!added.has(row)));break;
       case 'start':edit([current,...points.filter(n=>n>current)]);break;
       case 'end':edit([...points.filter(n=>n<=current),current+1]);break;
       case 'all':edit([0,...points.slice(1,-1),scan.reference.frames]);break;

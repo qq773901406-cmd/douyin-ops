@@ -27,6 +27,25 @@ function readyVideo() {
   return project;
 }
 
+test('仅看过单镜的记录可保存，但不计为通过，换内容或帧率必须复核下一镜', () => {
+  const project=readyVideo();
+  project.shots[1].reviewStatus='clipChecked';
+  const normalized=validateVideo(project);
+  const check=videoQuality(normalized);
+  assert.equal(normalized.shots[1].reviewStatus,'clipChecked');
+  assert.equal(check.approvedCount,project.shots.length-1);
+  assert.equal(check.readyForAssembly,false);
+  assert.ok(check.issues.some(issue=>issue.code==='pending-review' && issue.message.includes('衔接')));
+  for (const patch of [{localVideo:{sha256:'a'.repeat(64)}},{cut:{frameRate:30}}]) {
+    const shots=structuredClone(normalized.shots);
+    Object.assign(shots[0],patch);
+    assert.deepEqual(resetChangedCuts(normalized.shots,shots),[]);
+    shots[1].reviewStatus='approved';
+    assert.deepEqual(resetChangedCuts(normalized.shots,shots),[1]);
+    assert.equal(shots[1].reviewStatus,'pending');
+  }
+});
+
 test('legacy completed projects retain all existing fields and receive stable optional defaults', () => {
   const original = legacyVideo();
   const before = structuredClone(original);

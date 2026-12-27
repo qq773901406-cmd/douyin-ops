@@ -1,9 +1,9 @@
-import { videoAttachment, checkedCut, shotRate } from './local-video.mjs';
+import { videoAttachment, checkedCut, shotRate, editableClip } from './local-video.mjs';
 import { referenceFile, referenceRange, referenceDuration, referenceIssue, sameAsReference, motionPrompt, secondsText } from './motion-reference.mjs';
 
 export const videoStatuses = { planned: '构思中', ready: '待制作', producing: '制作中', blocked: '遇到问题', completed: '已完成' };
 export const videoRatios = ['9:16', '16:9', '1:1'];
-export const videoReviewStatuses = { pending: '待验收', approved: '已通过', rejected: '需返工' };
+export const videoReviewStatuses = { pending: '待验收', clipChecked: '本镜已看，待核对衔接', approved: '已通过', rejected: '需返工' };
 const short = (value, max = 5000) => String(value ?? '').trim().slice(0, max);
 
 function optionalText(value, maximum, label, singleLine = false) {
@@ -174,21 +174,55 @@ export function saveVideoEdit(input, original) {
   if(original?.motionReference && original.id===input.id) {
     const byId=new Map(original.shots.map(shot=>[shot.id,shot]));
     for(const shot of project.shots) {
-      if(shot.reviewStatus==='approved' && (original.motionReference.sha256!==project.motionReference?.sha256 ||
+      if(['approved','clipChecked'].includes(shot.reviewStatus) && (original.motionReference.sha256!==project.motionReference?.sha256 ||
+         (original.motionReference.videoStartUs||0)!==(project.motionReference?.videoStartUs||0) ||
          JSON.stringify(byId.get(shot.id)?.motion)!==JSON.stringify(shot.motion))) shot.reviewStatus='pending';
     }
   }
   return project;
 }
 
+// Older imports kept the upload receipt only on the finished project. Bind
+// it when editing that same file, without migrating persisted workspaces.
+export function bindFinishedClip(project) {
+  const shot=project.shots?.[0];
+  if (project.status!=='completed' || project.sourceProductionId || project.shots?.length!==1 ||
+      !shot || shot.localVideo || shot.cut || shot.motion || shot.asset!==project.asset) return project;
+  const localVideo=editableClip(project.asset,project.localVideo);
+  return localVideo ? {...project,shots:[{...shot,localVideo}]} : project;
+}
+
+export function studioPublishTitle(project) {
+  // Only the revision workflow appends this internal suffix. Ordinary
+  // titles with the same text must be preserved.
+  return project.revisionOf && project.title.replace(/（修订 \d+）$/u,'').trim() || project.title;
+}
+
 export function copyVideo(input) {
   const copy = structuredClone(input);
-  delete copy.id; delete copy.createdAt; delete copy.updatedAt;
+  delete copy.id; delete copy.createdAt; delete copy.updatedAt; delete copy.revisionOf;
   for (const key of renderFields) delete copy[key];
   copy.title = `${short(input.title, 114) || '视频项目'}（副本）`;
   copy.status = 'planned'; copy.asset = ''; copy.blocker = ''; copy.cost = '';
   copy.shots = (copy.shots || []).map(shot => newShot({ ...shot, id: undefined, asset: '', reviewStatus: 'pending', reviewNotes: '' }));
   return copy;
+}
+
+// A cut from a finished import gets a separate editable timeline. In
+// particular its draft must not point to the original full-length video.
+export function trimFinishedClip(project,cut) {
+  const shot=project.shots[0];
+  const file=editableClip(project.asset,project.localVideo);
+  if (project.sourceProductionId || project.status!=='completed' || project.shots.length!==1 ||
+      !file || shot.asset!==file.path || shot.localVideo?.sha256!==file.sha256 || shot.motion ||
+      !checkedCut(cut,file)) throw new Error('请从已登记的本机成片中选取有效片段。');
+  const next=copyVideo(project);
+  next.title=(short(project.title,114) || '本机成片')+'（剪辑）';
+  next.notes=project.notes || '从本机成片截取，原片和原草稿保留。';
+  next.provider='本机剪辑';
+  next.shots=[newShot({...next.shots[0], asset:file.path,localVideo:file,cut:{...cut},
+    seconds:Math.max(1,Math.round((cut.endFrame-cut.startFrame)/shotRate(shot)))})];
+  return next;
 }
 
 export function validateVideo(input) {
@@ -250,6 +284,8 @@ export function validateVideo(input) {
   if (project.status === 'blocked' && !project.blocker) throw new Error('请记录遇到的问题，方便下次继续。');
   if (project.status === 'completed' && !project.asset) throw new Error('标记完成前，请填写成片文件路径或链接。');
   for (const key of ['id', 'createdAt', 'updatedAt', 'sourceProductId']) if (input[key]) project[key] = short(input[key], 100);
+  const revisionOf=optionalText(input.revisionOf,100,'原制作项目编号',true);
+  if (revisionOf && revisionOf!==project.id && project.motionReference) project.revisionOf=revisionOf;
   if (aiContent(input)) {
     project.aiGenerated = true;
     project.contentDeclaration = 'ai-generated';
@@ -272,7 +308,7 @@ export function studioDraft(project, state) {
   if (video.sourceProductionId) throw new Error('此项目由每日生产管理，请在那里核对原稿与回执。');
   const draft = {
     id:crypto.randomUUID(), sourceVideoId:video.id, sourceProductId:video.sourceProductId || '',
-    platform:'douyin', pubTitle:video.title, format:'视频', asset:video.asset, caption:'', hashtags:'', cover:'',
+    platform:'douyin', pubTitle:studioPublishTitle(video), format:'视频', asset:video.asset, caption:'', hashtags:'', cover:'',
     status:'待人工准备', date:new Date().toLocaleDateString('zh-CN')
   };
   if (video.localVideo) draft.localVideo = structuredClone(video.localVideo);
@@ -296,7 +332,7 @@ export function shotBoundary(shots, index) {
 export function resetChangedCuts(previous, current) {
   const incoming = shots => new Map(shots.map((shot, i) => {
     const last = shots[i - 1];
-    return [shot.id, last && JSON.stringify([last.id, last.asset?.trim(), last.endState?.trim(), Number(last.seconds),last.cut?.startFrame,last.cut?.endFrame])];
+    return [shot.id, last && JSON.stringify([last.id, last.asset?.trim(), last.endState?.trim(), Number(last.seconds),last.cut?.startFrame,last.cut?.endFrame,last.localVideo?.sha256,last.cut?.frameRate,last.localVideo?.videoStartUs,last.localVideo?.videoDurationUs])];
   }));
   const was = incoming(previous), now = incoming(current);
   const reset = [];
@@ -336,6 +372,7 @@ export function videoQuality(input = {}) {
       else assets.set(key, shotIndex);
     }
     if (shot.reviewStatus === 'rejected') add('rejected', `镜头需返工${hasText(shot.reviewNotes) ? `：${shot.reviewNotes.trim()}` : '，请补充问题备注'}。`);
+    else if (shot.reviewStatus === 'clipChecked') add('pending-review', shotIndex ? '本镜已看，请核对与上一镜的衔接。' : '已看过本镜，请核对开场。');
     else if (shot.reviewStatus !== 'approved') add('pending-review', '镜头尚未验收通过。');
     if (shotBoundary(shots, shotIndex)?.status === 'check') {
       add('continuity-review', '起点与上一镜终点的记录不同，请核对动作、道具位置和场景衔接；文字不同不代表画面一定有误。');

@@ -1,16 +1,19 @@
-import { newVideo, newShot, copyVideo, saveVideoEdit, studioDraft, videoPrompt, shotPrompt, shotBoundary, resetChangedCuts, videoQuality, videoStatuses, videoRatios, videoReviewStatuses } from '../workbuddy/connector/lib/video-projects.mjs';
-import { fileIssue, uploadLocalVideo, videoTitle } from './local-video.js';
-import { importFinishedVideo } from './studio-import.js';
+import { bindFinishedClip, trimFinishedClip, newVideo, newShot, copyVideo, saveVideoEdit, studioDraft, videoPrompt, shotPrompt, shotBoundary, resetChangedCuts, videoQuality, videoStatuses, videoRatios, videoReviewStatuses } from '../workbuddy/connector/lib/video-projects.mjs';
+import { fileIssue, uploadLocalVideo, verifyLocalVideo, videoTitle } from './local-video.js';
+import { approvedWholeClip, importFinishedVideo, wholeClipDraft } from './studio-import.js';
 import { moveToTrash } from '../workbuddy/connector/lib/workspace-actions.mjs';
 
 import { studioFields as fields, studioCache, readStudioCache, studioKey, legacyStudioKey } from './studio-cache.js';
-import { videoAttachment, videoLabel, clipFrames, shotRate, selectedDuration } from '../shared/local-video.mjs';
+import { videoAttachment, videoLabel, clipFrames, shotRate, selectedDuration, pictureSeconds } from '../shared/local-video.mjs';
 import { clipSlots, openClipBatch } from './studio-clips.js';
 import { trimShot, secondsAt } from './studio-trim.js';
+import { openLengthCheck } from './studio-lengths.js';
 import { openShotReview, reviewStart } from './studio-review.js';
+import { studioResume } from './studio-resume.js';
 import { openAssembly } from './studio-assembly.js';
 import { referenceDuration, secondsText } from '../workbuddy/connector/lib/motion-reference.mjs';
 import { characterFile } from '../workbuddy/connector/lib/character-image.mjs';
+import { prepareFilmNotes, verifyFilmTarget } from './film-notes.js';
 import { assemblyIssue } from '../shared/studio-assembly.mjs';
 
 const visualFields = ['subject', 'setting', 'style', 'characterReference', 'visualIdentity', 'ratio'];
@@ -35,7 +38,7 @@ export function createVideoStudio({ getState, save, go, openDraft, notify, esc, 
   let sort = 'updated';
   let draftTimer;
   let upload = null;
-  let comparison, quickImport, assembly, reference;
+  let comparison, quickImport, assembly, reference, checkingClip;
   let referencesOpen = true;
   let openShotDetails = new Set();
   const $ = selector => document.querySelector(selector);
@@ -70,13 +73,14 @@ export function createVideoStudio({ getState, save, go, openDraft, notify, esc, 
   function shotStage(shot) {
     if (shot.reviewStatus === 'rejected') return { key: 'rejected', label: '退回', color: 'orange' };
     if (!String(shot.asset || '').trim()) return { key: 'unproduced', label: '待生成', color: '' };
+    if (shot.reviewStatus === 'clipChecked') return { key: 'clipChecked', label: '待核衔接', color: 'orange' };
     if (shot.reviewStatus === 'approved') return { key: 'approved', label: '通过', color: 'green' };
     return { key: 'pending', label: '待验收', color: 'blue' };
   }
 
   function shotMedia(shot,index) {
     const record = videoAttachment(shot.asset,shot.localVideo);
-    const label = record ? [record.fileName,record.duration ? Number(record.duration.toFixed(3)) + ' 秒' : ''].filter(Boolean).join(' · ') : '';
+    const label = record ? [record.fileName,record.duration ? Number(pictureSeconds(record).toFixed(3)) + ' 秒' : ''].filter(Boolean).join(' · ') : '';
     return `<div class="shot-media">
       ${button(shot.asset ? '更换视频' : '选择本机视频','attach-shot',`data-index="${index}"`)}
       ${record ? `${clipFrames(record,shotRate(shot))>=2 ? button(shot.cut?'调整截取':'截取片段','trim',`data-index="${index}"`) : ''}
@@ -90,12 +94,23 @@ export function createVideoStudio({ getState, save, go, openDraft, notify, esc, 
 
   function editCut(index) {
     if (quickImport?.open || !editing.shots[index]) return;
+    if (upload) throw new Error('请先完成或取消文件复制。');
+    if (staleMessage()) throw new Error(staleMessage());
     const project=editing, shot=project.shots[index];
-    document.querySelectorAll('.shot-media video').forEach(video=>video.pause());
-    quickImport=trimShot({index,shot,apply(cut) {
+    const separate=project.shots.length===1 && project.status==='completed' && !shot.motion && project.asset===shot.asset;
+    if(separate && project.sourceProductionId) throw new Error('请在原生产任务中核对这条成片。');
+    document.querySelectorAll('#video-form video').forEach(video=>video.pause());
+    quickImport=trimShot({index,shot,separate,reference:project.motionReference,apply(cut) {
       if (editing!==project || shot!==project.shots[index] || editorAccount!==account() || staleMessage())
         throw new Error('当前分镜已变化，请关闭窗口后再核对。');
       if (shot.cut?.startFrame===cut?.startFrame && shot.cut?.endFrame===cut?.endFrame) return;
+      if (separate && cut) {
+        setEditor(trimFinishedClip(project,cut),true);
+        repaint();
+        quickImport.addEventListener('close',()=>$('#studio-assembly-bar [data-video="review-shots"]')?.focus(),{once:true});
+        notify('剪辑已暂存。请验收选段，原成片与原草稿保留。');
+        return;
+      }
       const previous=editing.shots.slice();
       const next=editing.shots[index]={...shot,reviewStatus:'pending'};
       if (cut) next.cut=cut;
@@ -104,6 +119,25 @@ export function createVideoStudio({ getState, save, go, openDraft, notify, esc, 
       markChanged(true); repaint();
       quickImport.addEventListener('close',()=>$('#shot-reviewStatus-'+index)?.focus(),{once:true});
       notify('已更新选段。请重新验收镜头 '+[index,...affected].map(i=>i+1).join('、')+'。');
+    }});
+  }
+
+  function matchLengths() {
+    if (quickImport?.open || assembly?.open || !editing.motionReference) return;
+    if (upload) throw new Error('请先完成或取消文件复制。');
+    if (staleMessage()) throw new Error(staleMessage());
+    const project=editing,shots=project.shots;
+    const isCurrent=()=>project===editing && shots===editing.shots && editorAccount===account() && !staleMessage();
+    document.querySelectorAll('#video-form video').forEach(video=>video.pause());
+    quickImport=openLengthCheck({project,isCurrent,edit(index) {
+      try { editCut(index); } catch(error) { notify(error.message); }
+    },apply({project:next,affected}) {
+      if(!isCurrent()) throw new Error('当前分镜已改变，请重新打开。');
+      editing=next;
+      markChanged(true);
+      repaint();
+      quickImport.addEventListener('close',()=>$('#studio-assembly-bar [data-video="review-shots"]')?.focus(),{once:true});
+      notify('已更新选段，原片保留。请验收镜头 '+affected.map(i=>i+1).join('、')+'。');
     }});
   }
 
@@ -126,7 +160,7 @@ export function createVideoStudio({ getState, save, go, openDraft, notify, esc, 
       if (!editing.title.trim()) editing.title = name;
       editing.shots[index] = { ...shot,asset:result.path,localVideo:attached,reviewStatus:'pending',
         action:shot.action.trim() ? shot.action : name,
-        seconds:shot.motion ? shot.seconds : Math.max(1,Math.round(details.duration)) };
+        seconds:shot.motion ? shot.seconds : Math.max(1,Math.round(pictureSeconds(attached))) };
       delete editing.shots[index].cut;
       if (aiGenerated) { editing.aiGenerated = true; editing.contentDeclaration = 'ai-generated'; }
       resetChangedCuts(previous,editing.shots);
@@ -137,16 +171,17 @@ export function createVideoStudio({ getState, save, go, openDraft, notify, esc, 
     }}});
   }
 
-  function chooseClips(files) {
+  function chooseClips(files,useLibrary=false,rework=false) {
     if (quickImport?.open || assembly?.open) return;
     if (upload) throw new Error('请等当前成片复制结束再选片。');
     if (staleMessage()) throw new Error(staleMessage());
-    if (!clipSlots(editing).length) throw new Error('分镜已满，请单独更换素材或移除镜头。');
+    if (!clipSlots(editing,rework).length) throw new Error(rework ? '请先标记需要返工的原动作镜头。' : '分镜已满，请单独更换素材或移除镜头。');
     const original=editing, originalShots=editing.shots;
     const isCurrent=()=>editorAccount===account() && editing===original && original.shots===originalShots && !staleMessage();
-    quickImport=openClipBatch({project:original,files,isCurrent,adaptRatio:!changed && !original.id,apply(next,slots) {
+    quickImport=openClipBatch({project:original,files,rework,titles:getState().videos.map(p=>p.title),library:useLibrary?getState:null,isCurrent,adaptRatio:!changed && !original.id,apply(next,slots) {
       if (!isCurrent()) throw new Error('原项目已变化，请核对后再选择。');
       editing=next;
+      if (rework && original.id) { openShotDetails.clear(); reference=undefined; }
       for (const index of slots) openShotDetails.add(editing.shots[index].id);
       markChanged(true);
       repaint();
@@ -155,7 +190,8 @@ export function createVideoStudio({ getState, save, go, openDraft, notify, esc, 
         row?.querySelector('.shot-media')?.scrollIntoView({block:'center'});
         row?.querySelector('video')?.focus({preventScroll:true});
       },{once:true});
-      notify('已放入 ' + slots.length + ' 段视频。请逐镜验收，保存后可在本机拼接。');
+      notify(rework?'已换入 '+slots.length+' 镜，请重新验收。'+(original.id?'保存时会建立修订版。':'') :
+        '已放入 ' + slots.length + ' 段视频。请逐镜验收，保存后可在本机拼接。');
     }});
   }
 
@@ -171,16 +207,35 @@ export function createVideoStudio({ getState, save, go, openDraft, notify, esc, 
   }
 
   function qualityMarkup() {
-    const counts = { unproduced: 0, pending: 0, approved: 0, rejected: 0 };
+    const counts = { unproduced: 0, pending: 0, clipChecked:0, approved: 0, rejected: 0 };
     for (const shot of editing.shots) counts[shotStage(shot).key]++;
     const quality = videoQuality(editing);
-    return `<div class="chip-list" aria-label="当前项目分镜进度"><span class="pill">待生成 ${counts.unproduced}</span><span class="pill blue">待验收 ${counts.pending}</span><span class="pill green">通过 ${counts.approved}</span><span class="pill orange">退回 ${counts.rejected}</span></div>
+    return `<div class="chip-list" aria-label="当前项目分镜进度"><span class="pill">待生成 ${counts.unproduced}</span><span class="pill blue">待验收 ${counts.pending}</span>${counts.clipChecked?'<span class="pill orange">待核衔接 '+counts.clipChecked+'</span>':''}<span class="pill green">通过 ${counts.approved}</span><span class="pill orange">退回 ${counts.rejected}</span></div>
+      ${editing.motionReference && counts.rejected ? '<div class="form-actions">'+button('导出返工镜头 · '+counts.rejected,'rework-pack')+
+        (clipSlots(editing,true).length?button('换入返工结果','rework-clips'):'')+'</div>' : ''}
       <p class="form-hint">${quality.readyForAssembly ? '制作记录已满足合成检查条件。合成前仍需打开实际素材，检查连续性、动作与声音。' : '逐镜生成、逐镜验收，通过后再合成。参考图和素材路径只作记录，填入路径不代表文件已生成或校验。'}</p>
       ${quality.issues.length ? `<details data-quality-issues><summary class="form-hint">查看 ${quality.issues.length} 项制作检查提示</summary><ul class="form-hint">${quality.issues.map(issue => `<li>${esc(issue.message)}</li>`).join('')}</ul></details>` : ''}`;
   }
 
   function assemblyBar() {
-    if (editing.shots.length < 2) return '';
+    if (editing.shots.length===1) {
+      const shot=editing.shots[0];
+      if (reviewStart(editing.shots)<0 || editing.sourceProductionId) return '';
+      const trimmed=!!shot.cut, passed=shot.reviewStatus==='approved';
+      const eligible=trimmed || !!shot.motion;
+      const whole=approvedWholeClip(editing);
+      const problem=eligible && passed ? assemblyIssue(editing) : null;
+      const label=changed || !editing.id ? '保存并核对剪辑' : '生成或查看短片';
+      const hint=problem?.message || (eligible ?
+        (passed ? '本镜已通过，可单独生成短片和待检查草稿。' : '请先验收选用的画面和声音。') :
+        whole ? '整段可直接用于草稿，保留原画面和声音。已有同片草稿时打开原稿。' :
+        (passed ? '整片已通过验收。' : '可直接验收整片。')+'截取后可另存短片，原文件保留。');
+      return `<div class="assembly-bar"><span class="form-hint">${esc(hint)}</span>
+        ${clipFrames(shot.localVideo,shotRate(shot))>=2 ? button(trimmed?'调整截取':'截取片段','trim-single') : ''}
+        ${button(passed?'回看验收':trimmed?'验收选段':'验收整片','review-shots')}
+        ${whole ? button(checkingClip?'正在核对文件…':'整段用于草稿','whole-draft',checkingClip?'disabled':'') : ''}
+        ${eligible && passed && !problem ? button(label,'assemble') : ''}</div>`;
+    }
     const problem = assemblyIssue(editing);
     const hint = problem?.message || '所有分镜已验收。可在本机拼接并生成待检查草稿。';
     const label = problem ? Number.isInteger(problem.index) ? '前往镜头 ' + (problem.index+1) : ''
@@ -209,8 +264,46 @@ export function createVideoStudio({ getState, save, go, openDraft, notify, esc, 
       markChanged(true);
     }});
     quickImport.addEventListener('close',()=>{
-      if (isCurrent()) $('#studio-assembly-bar [data-video="assemble"]')?.focus({preventScroll:true});
+      if (isCurrent()) $('#studio-assembly-bar [data-video="assemble"], #studio-assembly-bar [data-video="whole-draft"]')?.focus({preventScroll:true});
     },{once:true});
+  }
+
+  async function useWholeClip() {
+    if (checkingClip || quickImport?.open || assembly?.open) return;
+    if (upload) throw new Error('请先完成或取消文件复制。');
+    const file=approvedWholeClip(editing), form=$('#video-form');
+    if (!file || !form?.reportValidity()) return;
+    if (staleMessage()) throw new Error(staleMessage());
+    const project=editing, snapshot=JSON.stringify(project), owner=account();
+    const controller=checkingClip=new AbortController();
+    updateQuality();
+    try {
+      await verifyLocalVideo(file,'/api/media?path='+encodeURIComponent(file.path),
+        AbortSignal.any([controller.signal,AbortSignal.timeout(120000)]));
+      if (!form.isConnected || controller.signal.aborted) return;
+      if (editing!==project || account()!==owner || editorAccount!==owner || upload || quickImport?.open ||
+          assembly?.open || staleMessage() || JSON.stringify(editing)!==snapshot)
+        throw new Error('文件核对过程中项目已变化，请确认后再试。');
+      const state=getState();
+      const {project:finished,draft,existing}=wholeClipDraft(project,state);
+      if (finished) {
+        const index=state.videos.findIndex(item=>item.id===finished.id);
+        if (index<0) state.videos.push(finished); else state.videos[index]=finished;
+        if (!existing) state.drafts.push(draft);
+        setEditor(finished,false);
+        save(); repaint();
+      }
+      if (openDraft(draft.id)!==false)
+        notify(existing ? '已打开同片草稿，原文案与记录保留。' : '整段已存为待检查草稿，未转码。');
+    } catch (error) {
+      if (!controller.signal.aborted && form.isConnected)
+        throw error.name==='TimeoutError' ? new Error('文件核对超时，请检查本机视频。') : error;
+    } finally {
+      if (checkingClip===controller) {
+        checkingClip=null;
+        if ($('#video-form')) updateQuality();
+      }
+    }
   }
 
   function prepareAssembly() {
@@ -241,7 +334,10 @@ export function createVideoStudio({ getState, save, go, openDraft, notify, esc, 
 
   function updateQuality() {
     const bar = $('#studio-assembly-bar');
-    if (bar && bar.innerHTML!==assemblyBar()) bar.innerHTML = assemblyBar();
+    if (bar) {
+      const markup=assemblyBar();
+      if (bar.innerHTML!==markup) bar.innerHTML=markup;
+    }
     const panel = $('#video-quality-summary');
     if (panel) {
       const expanded = !!panel.querySelector('[data-quality-issues]')?.open;
@@ -278,7 +374,7 @@ export function createVideoStudio({ getState, save, go, openDraft, notify, esc, 
         delete shot.localVideo;
         delete shot.cut;
       }
-      if (previous.reviewStatus === 'approved' && shot.reviewStatus === 'approved' && (visualChanged || shotVisualFields.some(key => comparable(key, previous[key]) !== comparable(key, shot[key])))) {
+      if (['approved','clipChecked'].includes(previous.reviewStatus) && shot.reviewStatus === previous.reviewStatus && (visualChanged || shotVisualFields.some(key => comparable(key, previous[key]) !== comparable(key, shot[key])))) {
         shot.reviewStatus = 'pending';
         row.querySelector('[data-shot-field="reviewStatus"]').value = 'pending';
         invalidated.push(index + 1);
@@ -308,7 +404,7 @@ export function createVideoStudio({ getState, save, go, openDraft, notify, esc, 
     let stored;
     try { stored = readStudioCache(getState(), sessionStorage); } catch { editorStorageError = true; }
     if (stored?.problem) recovery = stored;
-    editing = stored?.project || newVideo();
+    editing = stored?.project ? bindFinishedClip(stored.project) : newVideo();
     legacyLoaded = !!stored?.project && stored.source === legacyStudioKey;
     changed = draftSaved = !!stored?.project;
     referencesOpen = !stored?.project || !editing.characterReference || !editing.visualIdentity;
@@ -385,7 +481,7 @@ export function createVideoStudio({ getState, save, go, openDraft, notify, esc, 
     if (assembly?.open) assembly.close();
     if (!keepReference && !(project.id && project.id===editing.id)) reference=undefined;
     comparison = null;
-    clearEditorDraft(); editing = structuredClone(project); changed = isChanged;
+    clearEditorDraft(); editing = bindFinishedClip(structuredClone(project)); changed = isChanged;
     editing.shots = editing.shots.map((shot, index) => newShot({ ...shot, id: shot.id || `legacy-shot-${index + 1}` }));
     referencesOpen = !editing.characterReference || !editing.visualIdentity;
     openShotDetails = new Set();
@@ -507,10 +603,11 @@ export function createVideoStudio({ getState, save, go, openDraft, notify, esc, 
       <div class="full">${field('全片视觉约束', 'visualIdentity', editing.visualIdentity || '', true, 'placeholder="例如：固定毛色、脸型、体型和木地板场景；发夹戴上后持续保留；只出现猫爪"')}</div></div></details>
       <div class="section-row"><h2>分镜脚本与验收</h2><span class="pill" id="video-duration">计划 ${totalSeconds(editing)} 秒 · ${editing.shots.length} 个镜头</span></div>
       <div class="motion-entry">${button(editing.motionReference?'查看原片与切点':'按原片拆镜','motion')}
+        ${editing.motionReference?button('核对原动作时长','lengths'):''}
         <span>${editing.motionReference?esc(editing.motionReference.fileName)+' · '+editing.motionReference.frames+' 帧 · 可逐帧标记动作、导出静音片段。':'从本机视频提取切点，按原动作生成角色替换提示词。'}</span>
       </div>
       <div class="clip-batch-entry" data-clip-drop>
-        ${button('批量放入分镜','clips')}<span>或将视频拖到这里。${editing.motionReference?'按镜头编号补齐替换结果，保留已有素材。':'按文件名排序，保留已有素材。'}</span>
+        ${button('批量放入分镜','clips')}${button('从本机素材库选','library')}<span>或将视频拖到这里。${editing.motionReference?'按镜头编号补齐替换结果，保留已有素材。':'保留已有素材，优先填空镜头。'}</span>
       </div>
       <div id="video-quality-summary" class="media-panel" role="status" aria-live="polite">${qualityMarkup()}</div>
       <div class="shot-list">${editing.shots.map((shot, index) => {
@@ -576,7 +673,45 @@ export function createVideoStudio({ getState, save, go, openDraft, notify, esc, 
     setEditor(project, false, { keepReference: !asNew }); save(); repaint(); notify('制作项目已记录，正在同步到本地服务');
   }
 
+  function currentEdits() {
+    if (editorAccount===account()) return changed ? editing : null;
+    try { return readStudioCache(getState(),sessionStorage)?.project; }
+    catch { return null; }
+  }
+
+  function pending() {
+    return studioResume(getState(),currentEdits());
+  }
+
+  function continueStudio(button) {
+    syncAccount();
+    const row=pending().find(item=>item.id===button.dataset.project && String(item.draft)===button.dataset.studioDraft);
+    if (!button.isConnected || !row || row.kind!==button.dataset.studioResume ||
+        (row.shotId||'')!==button.dataset.sourceShot) {
+      notify('制作进度已有变化，请刷新首页后再试。');return;
+    }
+    if (!row.draft) {
+      const project=getState().videos.find(p=>p.id===row.id && (!p.account || p.account===account()));
+      if (!project || !canReplaceEditor()) return;
+      setEditor(project,false);
+    }
+    if (row.shotId) openShotDetails.add(row.shotId);
+    go('video');
+    const region=Number.isInteger(row.index) ? $('[data-shot="'+row.index+'"]') : $('#video-form');
+    const control={
+      blocked:'#video-blocker', rework:'[data-shot-field="reviewStatus"]', attach:'[data-video="attach-shot"]',
+      assemble:'[data-video="assemble"]', whole:'[data-video="whole-draft"]', check:'[data-video="attach-shot"]',
+      conflict:'[data-video="save-as-new"]',review:'[data-shot-field="reviewStatus"]'
+    }[row.kind] || '#video-title';
+    const target=region?.querySelector(control) || $('#video-title');
+    target?.focus({preventScroll:true});
+    target?.scrollIntoView({block:'center'});
+    if (row.kind==='review') reviewShots();
+  }
+
   async function handleClick(event) {
+    const resume=event.target.closest('[data-studio-resume]');
+    if (resume) { continueStudio(resume); return true; }
     const target = event.target.closest('[data-video]');
     if (!target) return false;
     if (editorAccount !== account()) { repaint(); notify('工作区已变化，请核对后继续。'); return true; }
@@ -623,6 +758,18 @@ export function createVideoStudio({ getState, save, go, openDraft, notify, esc, 
         }});
         return true;
       }
+      if (action === 'rework-pack') {
+        if (quickImport?.open || assembly?.open) return true;
+        if (upload) throw new Error('请等待成片复制完成。');
+        const original=JSON.stringify(editing);
+        const isCurrent=()=>$('#video-form')?.isConnected && editorAccount===account() && !staleMessage() &&
+          JSON.stringify(editing)===original;
+        const {openReworkPack}=await import('./studio-rework.js');
+        if (!isCurrent() || quickImport?.open) throw new Error('制作项目已变化，请重新打开。');
+        document.querySelectorAll('#video-form video').forEach(video=>video.pause());
+        quickImport=openReworkPack({project:editing,isCurrent});
+        return true;
+      }
       if (action === 'motion') {
         if (quickImport?.open || assembly?.open) return true;
         if (upload) throw new Error('正在复制成片，请等复制完成再选择原片。');
@@ -641,8 +788,13 @@ export function createVideoStudio({ getState, save, go, openDraft, notify, esc, 
         return true;
       }
       if (action === 'trim') { editCut(Number(target.dataset.index)); return true; }
+      if (action === 'trim-single') { editCut(0); return true; }
+      if (action === 'rework-clips') { chooseClips(undefined,false,true); return true; }
       if (action === 'clips') { chooseClips(); return true; }
+      if (action === 'library') { chooseClips(undefined,true); return true; }
+      if (action === 'lengths') { matchLengths(); return true; }
       if (action === 'review-shots') { reviewShots(); return true; }
+      if (action === 'whole-draft') { await useWholeClip(); return true; }
       if (action === 'assemble') { prepareAssembly(); return true; }
       if (action === 'attach-shot') { attachShot(Number(target.dataset.index)); return true; }
       if (['new', 'kitten', 'kitten-duet', 'edit', 'duplicate'].includes(action)) {
@@ -815,8 +967,9 @@ export function createVideoStudio({ getState, save, go, openDraft, notify, esc, 
   window.addEventListener('pagehide',()=>{reference=undefined; persistEditor();});
   window.addEventListener('beforeunload', event => { persistEditor(); if (changed || upload) { event.preventDefault(); event.returnValue = ''; } });
   return {
-    render, handleClick, handleSubmit,
+    render, handleClick, handleSubmit, pending, currentEdits,
     unmount() {
+      checkingClip?.abort(); checkingClip=null;
       reference=undefined;
       if (quickImport?.open) quickImport.close();
       if (comparison?.open) comparison.close();
@@ -824,12 +977,40 @@ export function createVideoStudio({ getState, save, go, openDraft, notify, esc, 
       if (editorAccount !== undefined && editorAccount !== account()) syncAccount();
       else if (changed && draftTimer) persistEditor();
     },
-    open(id) {
+    open(id,shotId,{film,notes}={}) {
       syncAccount();
-      const project = getState().videos.find(item => item.id === id);
+      const project = getState().videos.find(item => item.id === id && (!item.account || item.account===account()));
       if (!project) { notify('视频项目不存在'); return false; }
-      if (!canReplaceEditor()) return false;
-      setEditor(project, false); go('video'); return true;
+      const resume=shotId && editing.id===project.id && changed && !upload;
+      const source=resume ? editing : project;
+      const index=shotId ? source.shots.findIndex(shot=>shot.id===shotId) : -1;
+      if (shotId && (index<0 || resume && staleMessage())) {
+        throw new Error('当前制作表单与原分镜不一致，请先到制作台核对未保存的修改。');
+      }
+      if (film) verifyFilmTarget(film,source,film.segments[index]);
+      const updates=notes && prepareFilmNotes(film,source,notes);
+      if (!resume) {
+        if (!canReplaceEditor()) return false;
+        setEditor(project, false);
+      }
+      if (updates) {
+        for (const [i,reviewNotes] of updates) {
+          Object.assign(editing.shots[i],{reviewNotes,reviewStatus:'rejected'});
+          openShotDetails.add(editing.shots[i].id);
+        }
+        markChanged(true);
+      }
+      if (shotId) openShotDetails.add(shotId);
+      go('video');
+      if (shotId) {
+        const row=$('[data-shot="'+index+'"]');
+        const target=row?.querySelector(updates ? '[data-shot-field="reviewStatus"]' : '[data-video="trim"], [data-video="compare-shot"]');
+        target?.focus({preventScroll:true});
+        (updates ? target : row?.querySelector('.shot-media'))?.scrollIntoView({block:'center'});
+        if (updates) notify(updates.size+' 镜已在表单标记为需返工。请核对后保存项目。');
+        else if (resume) notify('已回到未保存的分镜，原有修改已保留。');
+      }
+      return true;
     },
     reset({ preserveEditor = false } = {}) {
       if (editorAccount === undefined) return;

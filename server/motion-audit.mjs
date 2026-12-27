@@ -72,15 +72,26 @@ function movement(track,duration) {
   return {peak,at,values};
 }
 
-export function auditTimeline(query,source,target) {
+export function auditTimeline(query,source,target,prior) {
   const {original,trim}=auditRequest(query);
   if(source.timesUs[original.startFrame]!==original.startUs ||
       source.timesUs[original.endFrame]!==original.endUs ||
       original.beats.some(b=>source.timesUs[b.frame]!==b.us)) throw changed();
   const a=trackData(source,original.startUs,original.endUs);
   const b=trackData(target,trim?.from ?? 0,trim?.to ?? target.timesUs.at(-1));
+  let c;
+  if(prior) {
+    const {scan,cut}=prior;
+    const {startFrame:first,endFrame:end,frameRate:fps,sha256}=cut;
+    if (!editRates.includes(fps) || !Number.isSafeInteger(first) || !Number.isSafeInteger(end) ||
+        first<0 || first>=end || end>=scan.timesUs.length || sha256!==query.version?.sha256 ||
+        !sha256 || [query.file.sha256,query.result.sha256].includes(sha256) || scan.videoStartUs ||
+        scan.timesUs.some((v,i)=>Math.abs(v-Math.round(i*1e6/fps))>1)) throw changed();
+    c=trackData(scan,scan.timesUs[first],scan.timesUs[end]);
+  }
   const max=Math.max(a.durationUs,b.durationUs),min=Math.min(a.durationUs,b.durationUs);
-  const left=movement(a,max),right=movement(b,max);
+  const duration=Math.max(max,c?.durationUs || 0);
+  const left=movement(a,duration),right=movement(b,duration);
   const samples=new Map();
   function add(offsetUs,reason,index) {
     const item=samples.get(offsetUs)||{offsetUs,reasons:[]};
@@ -94,23 +105,34 @@ export function auditTimeline(query,source,target) {
   if(left.peak>=8) add(left.at,'source-peak');
   if(right.peak>=8) add(right.at,'result-peak');
   if(max-min>1000) add(min+Math.floor((max-min)/2),'extra');
+  if(c && (c.durationUs>max+1000 || c.durationUs<min-1000)) {
+    const edge=c.durationUs>max?max:min;
+    add(Math.floor((edge+c.durationUs)/2),'extra');
+  }
   original.beats.forEach(({us},i)=>add(us-a.from,'beat',i));
+  for(const {offsetUs,flags} of prior?.marks || []) {
+    add(offsetUs,'review');
+    samples.get(offsetUs).review=flags;
+  }
   const rows=[];
   for(const item of [...samples.values()].sort((x,y)=>x.offsetUs-y.offsetUs)) {
     const source=shown(a,item.offsetUs),result=shown(b,item.offsetUs);
-    const previous=rows.at(-1);
+    const previous=rows.at(-1),old=c && shown(c,item.offsetUs);
     // Keep a marked moment at its exact time, even when it shares a frame
     // pair with a regular sample in a low-frame-rate recording.
-    if(previous && previous.source?.frame===source?.frame && previous.result?.frame===result?.frame) {
+    if(previous && !previous.review && !item.review &&
+        previous.source?.frame===source?.frame && previous.result?.frame===result?.frame &&
+        previous.previous?.frame===old?.frame) {
       if(previous.beat===undefined && item.beat!==undefined) {
         previous.offsetUs=item.offsetUs;previous.beat=item.beat;
       }
       previous.reasons=[...new Set([...previous.reasons,...item.reasons])];
-    } else rows.push({...item,source,result});
+    } else rows.push({...item,source,result,...(c?{previous:old}:{})});
   }
   const describe=(track,changes,sha256)=>({sha256,from:track.from,to:track.to,estimatedEnd:!!track.estimatedEnd,
     durationUs:track.durationUs,activity:changes.values});
   return {source:describe(a,left,query.file.sha256),result:describe(b,right,query.result.sha256),
+    ...(c?{previous:describe(c,movement(c,duration),prior.cut.sha256)}:{}),
     requestedEndUs:trim?.to??b.to,rows};
 }
 
@@ -164,18 +186,23 @@ async function extract(path,frames,signal) {
   return splitFrames(data,frames);
 }
 
-export async function motionAudit(source,target,query,signal) {
+export async function motionAudit(source,target,query,signal,previous) {
   auditRequest(query);
   await requireResult(target.path,motionFailure);
+  if (previous) await requireResult(previous.path,motionFailure);
   const first=await scanMotion(source.path,{signal});
   const second=await scanMotion(target.path,{signal});
-  const report=auditTimeline(query,first,second);
-  for(const [key,file] of [['source',source],['result',target]]) {
+  const prior=previous && {scan:await scanMotion(previous.path,{signal}),cut:previous.cut,marks:previous.marks};
+  const report=auditTimeline(query,first,second,prior);
+  const tracks=[['source',source],['result',target]];
+  if(previous) tracks.push(['previous',previous]);
+  for(const [key,file] of tracks) {
     await file.unchanged();
     const frames=[...new Set(report.rows.map(row=>row[key]?.frame).filter(Number.isInteger))].sort((a,b)=>a-b);
     report[key].images=await extract(file.path,frames,signal);
   }
   await source.confirm();
   await target.confirm();
+  await previous?.confirm();
   return report;
 }

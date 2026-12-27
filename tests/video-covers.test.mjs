@@ -1,10 +1,40 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { coverSizes, frameChoices, frameQuality, frameFit, linkedCovers, maxCoverSize } from '../shared/video-covers.mjs';
+import { coverSizes, coverPosition, coverSpan, frameChoices, frameQuality, frameFit, linkedCovers, maxCoverSize } from '../shared/video-covers.mjs';
 import { blank, editDraft, saveDraft } from '../public/planner-model.js';
 import { plannerCache, plannerKey, readPlannerCache } from '../public/planner-cache.js';
 import { verifyCoverPng } from '../server/cover-image.mjs';
 import { samplePng, pngChunk } from './cover.fixture.mjs';
+
+test('从对照画面选封面落在实际帧内，不退一帧或越过视频尾部',()=>{
+  const lag={videoStartUs:500000,videoDurationUs:1500000};
+  assert.equal(coverPosition(0,2500,lag),null);
+  assert.equal(coverPosition(.5,2500,lag),500);
+  assert.equal(coverPosition(2,2500,lag),null);
+  assert.equal(coverPosition(2.45,2500,lag),null);
+  assert.equal(coverPosition(1.9999,2500,lag),1999);
+  assert.equal(coverPosition(.533333,2500,lag,30),534);
+  assert.equal(coverPosition(8.533333,21600,{},30),8534);
+  assert.equal(coverPosition(10,21600,{},30),10000);
+  assert.equal(coverPosition(21.6,21600,{},30),21567);
+  for(const rate of [20,24,25,30,48,50,60]) {
+    for (let i=0;i<rate*8;i++) {
+      const at=coverPosition(Math.round(i*1e6/rate)/1e6,8000,{},rate);
+      assert.equal(Math.floor(at*rate/1000),i);
+    }
+  }
+  for (const value of [NaN,-1,Infinity,21.8]) assert.equal(coverPosition(value,21600,{}),null);
+});
+
+test('有音频头尾时封面只在可见帧区间内选点，时间仍从原文件开头算起',()=>{
+  const timing={videoStartUs:500000,videoDurationUs:1500000};
+  assert.deepEqual(coverSpan(2500,timing),{start:500,end:2000});
+  assert.deepEqual(frameChoices(2500,timing),[620,890,1175,1460,1790]);
+  assert.deepEqual(coverSpan(2500,{videoStartUs:12,videoDurationUs:1000}),{start:1,end:2});
+  assert.deepEqual(frameChoices(2500,{videoStartUs:12,videoDurationUs:1000}),[1]);
+  assert.deepEqual(frameChoices(1000,timing),frameChoices(1000));
+  assert.equal(coverSpan(1500,{videoStartUs:999,videoDurationUs:1}),null);
+});
 
 test('PNG 按比例校验单帧、CRC、解压行数和过滤器，不信任扩展名或多余压缩数据',async()=>{
   for(const {ratio,width,height} of coverSizes) {

@@ -12,7 +12,7 @@ function clips(project) {
   const total = lengths.every(n=>Number.isFinite(n) && n>0) ? lengths.reduce((a,b)=>a+b,0) : null;
   return `<div class="assembly-title"><strong>${esc(project.title)}</strong>
     <span>${project.shots.length} 段 · ${esc(project.ratio)} · ${clipRate} 帧/秒</span></div>
-    <details open><summary>按以下顺序拼接，选段总长${seconds(total)}</summary>
+    <details open><summary>${lengths.length===1?'选用片段 · ':'按以下顺序拼接，选段总长'}${seconds(total)}</summary>
     <ol>${project.shots.map((shot,i)=>`<li><span>${esc(videoLabel(shot))}</span><small>${shot.cut ? (shot.cut.startFrame/clipRate).toFixed(3)+'–'+(shot.cut.endFrame/clipRate).toFixed(3)+' 秒 · ' : ''}${seconds(lengths[i])}</small></li>`).join('')}</ol></details>
     <p class="form-hint">保持原速和完整画面，画幅不同时留边。保留原声，无声段保持静音。最多 120 秒，实际时长以成片为准。</p>
     <p class="form-hint">本机免费合成，单独保存成片和抖音草稿。不会覆盖分镜、加入队列或发布。${project.aiGenerated || project.contentDeclaration==='ai-generated'?'草稿将保留 AI 生成声明。':''}</p>`;
@@ -31,7 +31,8 @@ function linked(state,receipt) {
 
 export function openAssembly({ project, getState, savedRevision, refreshWorkspace, refresh, go, openDraft }) {
   const account = getState().account;
-  const modal = dialog('分镜合成',`<div class="studio-assembly">${clips(project)}
+  const single=project.shots.length===1;
+  const modal = dialog(single?'核对剪辑':'分镜合成',`<div class="studio-assembly">${clips(project)}
     <div data-assembly-result></div><p role="status">正在核对项目和历史任务…</p>
     <div class="form-actions"></div></div>`);
   const result = modal.querySelector('[data-assembly-result]');
@@ -80,7 +81,7 @@ export function openAssembly({ project, getState, savedRevision, refreshWorkspac
     if (['ready','paused'].includes(next.status)) {
       if (issued) return fail('尚未查到已启动的合成任务，请稍后查询。未自动重试。');
       if (next.oldVersion) return fail('原任务对应的项目已修改，请先核对原任务。');
-      show(next.taskId?'已找到未启动的拼接计划。':'请确认素材顺序和画幅。',taskLink()+action('start','开始本机合成',true));
+      show(next.taskId?'已找到未启动的合成计划。':single?'请确认选段和画幅。':'请确认素材顺序和画幅。',taskLink()+action('start',single?'生成短片和新草稿':'开始本机合成',true));
       return;
     }
     if (next.action==='restore') {

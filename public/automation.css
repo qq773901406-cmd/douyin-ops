@@ -32,6 +32,18 @@
 .automation-match[hidden] { display:none; }
 .auto-copy-note:not([hidden]) { display:flex; flex-wrap:wrap; justify-content:space-between; align-items:center; gap:4px 8px; margin:0 0 12px; padding:8px 12px; background:#f7f5e9; color:#66511f; font-size:12px; border-radius:10px; }
 .auto-copy-note button { font-size:12px; color:#165640; padding:6px 0; background:none; text-decoration:underline; text-underline-offset:3px; border:0; }
+.auto-review-copy:not([hidden]) { margin:0 0 12px; padding:10px 12px; background:#f1f6f0; border-radius:10px; font-size:13px; overflow-wrap:anywhere; color:#34513e; }
+.auto-review-copy summary { cursor:pointer; font-weight:600; }
+.auto-review-copy p:not(:empty) { margin:5px 0; line-height:1.6; }
+.auto-review-copy details span { display:block; white-space:pre-wrap; max-height:10em; overflow:auto; }
+.auto-review-copy .text-link { min-height:38px; }
+.auto-review-copy .text-link[hidden] { display:none; }
+.auto-copy-suggestion:not([hidden]) { display:flex; flex-wrap:wrap; align-items:center; gap:2px 10px; color:#475a4b; font-size:12px; }
+.auto-copy-suggestion span { flex:1 1 170px; }
+.auto-copy-suggestion .text-link { min-height:36px; }
+.auto-copy-suggestion .text-link[hidden] { display:none; }
+#automation-review .auto-copy-suggestion + .field { margin-top:14px; }
+.auto-version-notice { padding:8px; background:#fff2d9; color:#81421c; border-radius:6px; }
 .auto-recheck { margin-bottom:14px; border-radius:10px; padding:12px 14px; background:#fff5e4; color:#6b4319; }
 .auto-recheck p { margin:0 0 8px; font-size:13px; line-height:1.65; }
 #automation-reconcile [hidden], #daily-clear-field[hidden] { display:none; }

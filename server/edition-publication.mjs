@@ -1,7 +1,8 @@
 import { join } from 'node:path';
 import { deskReader } from './desk-reads.mjs';
 import { JsonStore } from '../workbuddy/connector/lib/json-store.mjs';
-import { canEditPublication, inReviewWindow } from '../shared/automation-model.mjs';
+import { studioVersions } from '../shared/studio-versions.mjs';
+import { canEditPublication, draftPublishCopy, inReviewWindow, validatePublishText } from '../shared/automation-model.mjs';
 import { fileDeclaration, isDouyinVideoDraft, localVideoHash, workspaceVideoIndex } from '../shared/publish-target.mjs';
 
 const linked = '已有提交、发布或作品关联记录，请核对原作，避免重复投稿。';
@@ -65,7 +66,37 @@ export function publicationIndex(runtimeDir, wb, ledger) {
   };
   lookup.required = (item, sha256 = knownHash(item)) =>
     !item.approval && !item.contentDeclaration && !item.aiGenerated ? declarations.get(sha256) : undefined;
+  lookup.draftReview=(item,sha256,queue)=>draftReview(wb,item,sha256,queue);
   return lookup;
+}
+
+// Only the editor of a matched local queue copy may retrieve changed text.
+// Never send the parent draft, paths, notes, receipts or cover records.
+function draftReview(wb,item,sha256,queue) {
+  if (!item.sourceDraftId || !wb.account || !sha256 || sha256!==knownHash(item) ||
+      !canEditPublication(item) || !isDouyinVideoDraft(item)) return;
+  const matches=wb.drafts?.filter(row=>row?.id===item.sourceDraftId);
+  if (matches?.length!==1) return;
+  const [d]=matches;
+  if (d.account && d.account!==wb.account || !isDouyinVideoDraft(d) || localVideoHash(d)!==sha256 ||
+      d.sourceEditionId || d.sourceProductionId || d.handoffManifestId || d.sourceProductId ||
+      d.sourceProductIds?.length || editionId.test(d.id)) return;
+  const result={};
+  if (d.sourceMediaTaskId) {
+    const queued=new Set(queue.flatMap(row=>row.sourceDraftId ? [row.sourceDraftId]:[]));
+    const info=studioVersions(wb,queued).get(d.id);
+    if (info?.notice) result.notice=info.notice;
+  }
+  const {title,caption,shortened}=draftPublishCopy(d);
+  if (title!==item.title || caption!==item.caption) {
+    try {
+      const text=validatePublishText(title,caption);
+      if (text.title!==item.title) result.title=text.title;
+      if (text.caption!==item.caption) result.caption=text.caption;
+      if (shortened && result.title) result.shortened=true;
+    } catch { result.issue='发布计划中的文案不符合送审长度，请回到草稿检查。'; }
+  }
+  if (Object.keys(result).length) return result;
 }
 
 // The workbench supplies validated stores. Standalone recovery tools also
@@ -88,10 +119,16 @@ function inspect(lookup, item, sha256, suggest) {
   return { required, message: lookup(required ? { ...item, contentDeclaration: required } : item, sha256) };
 }
 
-export async function checkPublicationSource(service, item, sha256, { suggestDeclaration = false } = {}) {
-  const { message, required } = inspect(await readIndex(service), item, sha256, suggestDeclaration);
+export async function reviewPublicationSource(service,item,sha256,{suggestDeclaration=false,queue}={}) {
+  const lookup=await readIndex(service);
+  const {message,required}=inspect(lookup,item,sha256,suggestDeclaration);
   if (message) throw Object.assign(new Error(message), { status:409, code:'PUBLICATION_SOURCE' });
-  return required || '';
+  const review=queue && lookup.draftReview?.(item,sha256,queue);
+  return {required:required || '',review};
+}
+
+export async function checkPublicationSource(service,item,sha256,options) {
+  return (await reviewPublicationSource(service,item,sha256,options)).required;
 }
 
 export async function projectPublicationSources(service, items, config, read) {

@@ -1,4 +1,4 @@
-import { draftIdentityLock, isDouyinVideoDraft, localVideoHash, publicationEvidence, sameDraftIdentity, workspaceVideoIndex } from '../shared/publish-target.mjs';
+import { draftIdentityLock, fileDeclaration, isDouyinVideoDraft, localVideoHash, publicationEvidence, sameDraftIdentity, workspaceVideoIndex } from '../shared/publish-target.mjs';
 import { videoAttachment, videoLabel } from '../shared/local-video.mjs';
 import { linkedCovers } from '../shared/video-covers.mjs';
 import { localDay, localInput } from './workspace-ui.js';
@@ -12,6 +12,7 @@ export const blank = () => ({
 
 export function editDraft(draft) {
   const values = { ...draft, pubTitle: draft.pubTitle || draft.title, hashtags: draftTopics(draft) };
+  delete values.proposedDeclaration;
   if (draft.localCovers) values.localCovers = structuredClone(draft.localCovers);
   if (draft.localVideo) values.localVideo = structuredClone(draft.localVideo);
   for (const [key, fallback] of Object.entries(blank())) {
@@ -25,9 +26,10 @@ export function editDraft(draft) {
 export function changedChecks(previous, next) {
   const changed = (...names) => names.some(key => previous[key] !== next[key]);
   if (changed('asset','platform','format')) return ['ck1','ck2','ck3'];
+  const declaration = changed('proposedDeclaration') && (previous.proposedDeclaration || next.proposedDeclaration);
   const reset = [];
-  if (changed('cover')) reset.push('ck1');
-  if (changed('pubTitle','caption','hashtags','cover')) reset.push('ck2');
+  if (declaration || changed('cover')) reset.push('ck1');
+  if (declaration || changed('pubTitle','caption','hashtags','cover')) reset.push('ck2');
   if (changed('scheduledAt')) reset.push('ck3');
   return reset;
 }
@@ -38,9 +40,31 @@ export function copyNeedsNewVideo(current, values, metrics, queued = false) {
     (!current || !!lock || !!publicationEvidence(values,metrics));
 }
 
+export function declarationInfo(values, inherited = '') {
+  const saved = fileDeclaration(values);
+  const linked = values.format === '视频' && localVideoHash(values);
+  const proposed = linked && values.proposedDeclaration || '';
+  const known = linked && inherited || '';
+  const conflict = !!(saved && known && saved !== known || proposed && (known || saved) && proposed !== (known || saved));
+  return { source:saved || known, effective:saved || known || proposed, conflict };
+}
+
+function applyDeclaration(draft, values, declarations, lock) {
+  if (draft.format !== '视频' || !localVideoHash(draft) || lock && lock !== 'archive') return;
+  const prior = declarations?.get(localVideoHash(draft));
+  const proposed = values.proposedDeclaration;
+  if (proposed && !['ai-generated','external-source'].includes(proposed)) throw new Error('内容声明无效。');
+  const { effective, conflict } = declarationInfo({ ...draft, proposedDeclaration:proposed }, prior);
+  if (conflict) throw new Error('相同视频的内容声明存在冲突，请核对原稿。');
+  if (effective) {
+    draft.contentDeclaration = effective;
+    if (effective === 'ai-generated') draft.aiGenerated = true;
+  }
+}
+
 // Only the editor fields and the product image selection may be changed by a
 // form. Receipts and source IDs always come from the latest workspace record.
-export function saveDraft({ current, values, metrics, asNew = false, queued = false, id, now }) {
+export function saveDraft({ current, values, metrics, declarations, asNew = false, queued = false, id, now }) {
   const lock=draftIdentityLock(current,metrics,queued);
   if (!asNew && !sameDraftIdentity(current,values,lock))
     throw new Error('原稿已关联制作或投稿记录，请另存新草稿后再换片或更改平台。');
@@ -73,8 +97,10 @@ export function saveDraft({ current, values, metrics, asNew = false, queued = fa
       if (Object.hasOwn(source, key)) draft[key] = structuredClone(source[key]);
     }
     Object.assign(draft, { status: '待人工准备', publishedUrl: '', scheduledAt: '', ck1: false, ck2: false, ck3: false });
+    if (!fresh) applyDeclaration(draft, values, declarations, lock);
     return draft;
   }
+  applyDeclaration(draft, values, declarations, lock);
   if (current && current.status !== values.status) {
     if (publicationEvidence({ status: current.status }) === 'submission')
       draft.previousSubmission = { status: current.status, recordedAt: now };

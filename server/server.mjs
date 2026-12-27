@@ -25,8 +25,9 @@ import { assertDouyinVideoDraft } from '../shared/publish-target.mjs';
 import { OperationsService } from './operations-service.mjs';
 import { createBackupCheckHandler } from './runtime-backup-check.mjs';
 import { restoreRecords } from './record-recovery.mjs';
-import { motionRequests } from './motion-reference.mjs';
+import { checkedRender, checkedVersion, motionRequests } from './motion-reference.mjs';
 import { motionAudit } from './motion-audit.mjs';
+import { inspectPictureTiming } from './video-timing.mjs';
 import { exportMotionClip } from './motion-clip.mjs';
 import { exportMotionPack } from './motion-pack.mjs';
 import { operationReceipt, operationRunSummary, operationsPanel } from './operations-panel.mjs';
@@ -175,6 +176,7 @@ publicFiles.add('shared/workspace-backup.mjs');
 publicFiles.add('workbuddy/connector/lib/local-video.mjs');
 publicFiles.add('shared/studio-assembly.mjs');
 publicFiles.add('planner-model.js');
+publicFiles.add('planner-suggestions.js');
 publicFiles.add('planner-cache.js');
 publicFiles.add('form-memory.js');
 publicFiles.add('startup.js');
@@ -188,12 +190,23 @@ publicFiles.add('studio-cache.js');
 publicFiles.add('studio-import.js');
 publicFiles.add('studio-assembly.js');
 publicFiles.add('studio-clips.js');
+publicFiles.add('studio-library.js');
+publicFiles.add('studio-lengths.js');
 publicFiles.add('studio-trim.js');
 publicFiles.add('studio-review.js');
+publicFiles.add('studio-resume.js');
+publicFiles.add('studio-versions.js');
+publicFiles.add('shared/studio-versions.mjs');
+publicFiles.add('review-draft-copy.js');
+publicFiles.add('studio-rework.js');
 publicFiles.add('workbuddy/connector/lib/motion-reference.mjs');
 publicFiles.add('motion-timeline.js');
 publicFiles.add('motion-audit.js');
+publicFiles.add('film-comparison.js');
+publicFiles.add('film-notes.js');
 publicFiles.add('motion-io.js');
+publicFiles.add('motion-offset.js');
+publicFiles.add('film-rhythm.js');
 publicFiles.add('workbuddy/connector/lib/character-image.mjs');
 publicFiles.add('studio-reference.js');
 publicFiles.add('studio-motion.js');
@@ -246,7 +259,9 @@ async function addActivity(entry) {
 }
 
 const servePublic = await publicAssets(root, publicPaths, types);
-const handleMotion = motionRequests(uploadDir, bodyJson, sendJson, {download:exportMotionClip,pack:exportMotionPack,audit:motionAudit});
+const handleMotion = motionRequests(uploadDir, bodyJson, sendJson, {download:exportMotionClip,pack:exportMotionPack,audit:motionAudit,
+  prior:(query,signal)=>checkedVersion(stateStore,operations.media,query,signal),
+  render:(file,signal)=>checkedRender(stateStore,operations.media,file,signal)});
 const server = createServer(async (req, res) => {
   if (!localHosts.has(req.headers.host)) { sendJson(res, 403, { ok: false, message: '仅允许通过本机工作台地址访问。' }); return; }
   let url;
@@ -614,7 +629,7 @@ const server = createServer(async (req, res) => {
           const stop = () => controller.abort();
           res.once('close', stop);
           try {
-            const proof = await automation.reviewAsset(review[1], req.headers['if-match'], controller.signal, { suggestDeclaration: true });
+            const proof = await automation.reviewAsset(review[1], req.headers['if-match'], controller.signal, { suggestDeclaration: true, includeDraft:true });
             if (!controller.signal.aborted) sendJson(res, 200, { ok: true, ...proof });
           } catch (problem) {
             if (!controller.signal.aborted) throw problem;
@@ -790,7 +805,7 @@ const server = createServer(async (req, res) => {
         await addActivity({ type: 'browser-skill', action: input.action || 'status', ok: !!result.ok, message: result.message || result.stderr || '' });
         sendJson(res, result.ok || result.installed !== undefined ? 200 : 503, result); return;
       }
-      if (['/api/motion/scan','/api/motion/clip','/api/motion/pack','/api/motion/audit'].includes(url.pathname)) {
+      if (['/api/motion/scan','/api/motion/clip','/api/motion/pack','/api/motion/audit','/api/motion/rhythm'].includes(url.pathname)) {
         await handleMotion(req,res,url);return;
       }
       if (req.method === 'POST' && url.pathname === '/api/uploads') {
@@ -804,6 +819,13 @@ const server = createServer(async (req, res) => {
         }
         const motionSource = finishedVideo && req.headers['x-doufeng-motion-source']==='1';
         const uploaded = await receiveMedia(req, uploadDir, original, { inspectVideo, finishedVideo, coverRatio, character, motionSource });
+        if (finishedVideo && !motionSource && uploaded.size<=1024**3 && req.headers['x-doufeng-clip-timing']==='1') {
+          const controller=new AbortController(), stop=()=>controller.abort();
+          res.once('close',stop);
+          try { uploaded.timing=await inspectPictureTiming(uploaded.path,controller.signal); }
+          finally { res.off('close',stop); }
+          if(res.destroyed) return;
+        }
         let warning;
         try { await addActivity({ type: 'upload-prepared', label: original, path: uploaded.path, ok: true }); }
         catch (error) { warning = '素材已上传，但活动日志未写入。'; console.warn('活动日志写入失败：', error?.message || error); }

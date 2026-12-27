@@ -130,7 +130,7 @@ export function editorialReads(page,read) {
     panel('home','autopilot/home'),panel('today','autopilot/today')];
 }
 
-export function createEditorial({getState,notify,refreshWorkspace}) {
+export function createEditorial({getState,notify,refreshWorkspace,studioRows}) {
   const ui={filter:'all',search:'',list:false,date:dayOf(),dayIndex:0,reviewPage:1,agendaPage:1,expanded:false,bucket:'all'};
   let host, page, controller, snapshot, automation, production, operations, works, autopilot, pulse, today, timer;
   let scheduleCheckedAt = 0;
@@ -142,7 +142,7 @@ export function createEditorial({getState,notify,refreshWorkspace}) {
     if(page!=='home'||!autopilot||autopilot.account!==getState().account)return;
     const account=autopilot.account,day=autopilot.scheduler?.today;
     const id=query('[data-current]')?.dataset.current;
-    const open=['[data-day-plan]','[data-day-inbox]'].filter(k=>query(k)?.open);
+    const open=['[data-day-plan]','[data-day-inbox]','[data-studio-list]'].filter(k=>query(k)?.open);
     const field=query('[name=instruction]');
     const instruction=field?.value,editing=field&&field===document.activeElement;
     const selection=editing&&[field.selectionStart,field.selectionEnd];
@@ -189,7 +189,7 @@ export function createEditorial({getState,notify,refreshWorkspace}) {
       }
       const since=autopilot?.reviewSince ?? (automation?.config?.reviewWorkspace===state.account?automation?.config?.reviewSince:'');
       pulse=buildPulse({state,since,posts:snapshot?.posts,automation,production,operations,autopilot});
-      content=dashboard({pulse,automation,production,autopilot:pulse.available.autopilot?autopilot:null,
+      content=dashboard({pulse,automation,production,studio:studioRows?.(),autopilot:pulse.available.autopilot?autopilot:null,
         dayIndex:ui.dayIndex,reviewPage:ui.reviewPage,agendaPage:ui.agendaPage,expanded:ui.expanded,bucket:ui.bucket,today,selected:ui.pick});
     } else if (page==='douyin') {
       if(snapshot) content=gallery(ui,posts,automation);
